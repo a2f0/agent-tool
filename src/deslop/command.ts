@@ -184,7 +184,7 @@ export function render(reports: DeslopRepoReport[]): string {
     if (repo.more) out.push(`  ... ${repo.more} more (raise --limit)`);
     if (repo.duplicates.length > 0) {
       out.push("  Top duplicate blocks:");
-      for (const cluster of repo.duplicates.slice(0, 10)) {
+      for (const cluster of repo.duplicates) {
         const locs = cluster.locations.map(loc => `${loc.path}:${loc.start}-${loc.end}`).join(" <-> ");
         out.push(`    ${cluster.lines.toString().padStart(3)} lines  ${locs}`);
       }

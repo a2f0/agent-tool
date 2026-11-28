@@ -31,7 +31,7 @@ describe("deslop scan", () => {
     expect(isGeneratedSource("export const x = 1;\n")).toBe(false);
   });
 
-  test("detects cross-file and within-file duplicate code blocks as contiguous spans", () => {
+  test("detects cross-file and within-file duplicate code blocks and deduplicates shifted diagonals", () => {
     const { files, duplicates } = scanSources([
       { path: "src/a.ts", text: DUPLICATE_BODY, syntax: "c" },
       { path: "src/b.ts", text: `// leading comment\n\n${DUPLICATE_BODY}`, syntax: "c" },
@@ -59,20 +59,50 @@ describe("deslop scan", () => {
       { path: "src/dup.ts", start: 1, end: 8 },
       { path: "src/dup.ts", start: 11, end: 18 },
     ]);
+
+    // Shifted overlapping repeated sub-blocks in one file pair emit only the longest non-overlapping span.
+    const repeatA = [
+      "const stepAlpha = normalizeAccountIdentifier(record.alpha, context.tenantId);",
+      "const stepBeta = validateCustomerBoundary(stepAlpha, context.regionCode);",
+      "const stepAlpha = normalizeAccountIdentifier(record.alpha, context.tenantId);",
+      "const stepBeta = validateCustomerBoundary(stepAlpha, context.regionCode);",
+      "const stepAlpha = normalizeAccountIdentifier(record.alpha, context.tenantId);",
+      "const stepBeta = validateCustomerBoundary(stepAlpha, context.regionCode);",
+      "const stepAlpha = normalizeAccountIdentifier(record.alpha, context.tenantId);",
+      "const stepBeta = validateCustomerBoundary(stepAlpha, context.regionCode);",
+    ].join("\n");
+    const shifted = scanSources([
+      { path: "src/r1.ts", text: repeatA, syntax: "c" },
+      { path: "src/r2.ts", text: repeatA, syntax: "c" },
+    ]);
+    expect(shifted.duplicates).toEqual([
+      {
+        lines: 8,
+        locations: [
+          { path: "src/r1.ts", start: 1, end: 8 },
+          { path: "src/r2.ts", start: 1, end: 8 },
+        ],
+      },
+    ]);
   });
 
-  test("flags oversized files and long functions in C-style and Python sources", () => {
+  test("flags oversized files and long functions including multi-line object params and nested Python defs", () => {
     const tsBody = [
-      "export function massiveHandler(input: number): number {",
-      ...Array.from({ length: 125 }, (_, i) => `  const v${i} = input + ${i};`),
-      "  return v124;",
+      "export function massiveHandler(",
+      "  options: { tenantId: string; retryLimit: number },",
+      "  { force }: { force: boolean },",
+      "): number {",
+      ...Array.from({ length: 124 }, (_, i) => `  const v${i} = options.retryLimit + ${i};`),
+      "  return force ? v123 : v0;",
       "}",
       ...Array.from({ length: 400 }, (_, i) => `const c${i} = ${i};`),
     ].join("\n");
     const pyBody = [
       "def huge_worker(items):",
-      ...Array.from({ length: 122 }, (_, i) => `    x_${i} = len(items) + ${i}`),
-      "    return x_121",
+      "    def inner_helper(x):",
+      "        return x + 1",
+      ...Array.from({ length: 120 }, (_, i) => `    x_${i} = inner_helper(len(items) + ${i})`),
+      "    return x_119",
     ].join("\n");
 
     const { files } = scanSources([
@@ -81,13 +111,21 @@ describe("deslop scan", () => {
     ]);
     expect(files.map(file => file.path)).toEqual(["src/big.ts", "worker.py"]);
     expect(files[0]!.signals.map(signal => signal.kind)).toEqual(["oversized-file", "long-function"]);
-    expect(files[0]!.signals[1]).toMatchObject({ kind: "long-function", count: 1, details: ["massiveHandler (128 lines)"] });
+    expect(files[0]!.signals[1]).toMatchObject({ kind: "long-function", count: 1, details: ["massiveHandler (130 lines)"] });
     expect(files[1]!.signals).toEqual([
       { kind: "long-function", count: 1, lines: [1], details: ["huge_worker (124 lines)"] },
     ]);
   });
 
-  test("counts suppression clusters only in comments/attributes, not in string literals", () => {
+  test("handles long untrusted lines with repeated `):` sequences in linear time", () => {
+    const adversarial = `foo(${"a):".repeat(40_000)} {\n`;
+    const started = performance.now();
+    const { files } = scanSources([{ path: "src/longline.ts", text: adversarial, syntax: "c" }]);
+    expect(files).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
+  test("counts suppression clusters only in comments/attributes, not in string literals after block comments", () => {
     const realSuppressions = [
       "// @ts-ignore legacy",
       "const a = 1;",
@@ -98,8 +136,8 @@ describe("deslop scan", () => {
     ].join("\n");
     const stringMentions = [
       'const tokens = ["biome-ignore", "eslint-disable", "@ts-ignore", "@ts-expect-error"];',
-      'const msg = "// @ts-ignore inside string";',
-      'const other = "/* eslint-disable */";',
+      '/* harmless note */ const msg = "// @ts-ignore inside string";',
+      '/* note 1 */ const other = "/* eslint-disable */"; /* note 2 */ const third = "// biome-ignore";',
     ].join("\n");
 
     const { files } = scanSources([

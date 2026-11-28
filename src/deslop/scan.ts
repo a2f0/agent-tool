@@ -130,6 +130,7 @@ const LONG_FUNCTION_MIN = 80;
 const LONG_FUNCTION_HIGH = 120;
 const SUPPRESSION_MIN = 3;
 const THIN_WRAPPER_MIN = 2;
+const MAX_DECLARATION_LINE = 1024;
 const CLONE_WINDOW = 6;
 const CLONE_MIN_CHARS = 180;
 const CLONE_MAX_OCCURRENCES = 12;
@@ -162,9 +163,9 @@ const CONTROL_KEYWORDS = new Set([
   "with",
 ]);
 
-const C_FUNC_DECLARATION = /^\s*(?:export\s+)?(?:default\s+)?(?:public\s+|private\s+|protected\s+|internal\s+|fileprivate\s+|open\s+|static\s+|override\s+|suspend\s+|async\s+|pub(?:\([^)]*\))?\s+)*(?:function\*?|func|fun|fn)\s+([A-Za-z_$][\w$]*)\s*[<(]/;
-const C_ARROW_DECLARATION = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=>]+)?=>\s*\{/;
-const C_METHOD_DECLARATION = /^\s*(?:public\s+|private\s+|protected\s+|static\s+|override\s+|readonly\s+|async\s+)*([A-Za-z_$#][\w$]*)\s*\([^;]*\)\s*(?::[^{;]+)?\{\s*$/;
+const C_FUNC_DECLARATION = /^\s*(?:export\s+)?(?:default\s+)?(?:(?:public|private|protected|internal|fileprivate|open|static|override|suspend|async)\s+|pub(?:\([^()]*\))?\s+)*(?:function\*?|func|fun|fn)\s+([A-Za-z_$][\w$]*)\s*[<(]/;
+const C_ARROW_PREFIX = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/;
+const C_METHOD_PREFIX = /^(?:(?:public|private|protected|static|override|readonly|async)\s+)*([A-Za-z_$#][\w$]*)$/;
 const HASH_DEF_DECLARATION = /^(\s*)(?:async\s+)?def\s+([A-Za-z_][\w?!]*)\b/;
 
 interface FunctionSpan {
@@ -173,10 +174,17 @@ interface FunctionSpan {
   readonly length: number;
 }
 
-/** Count `{` and `}` outside single/double/backtick quotes on one already-comment-stripped line. */
-function braceDelta(line: string): { open: number; close: number } {
+interface LineDelimiters {
+  readonly open: number;
+  readonly close: number;
+  readonly firstOpenBraceCol: number;
+}
+
+/** Scans braces on one comment-stripped line in linear time, ignoring strings. */
+function scanLineBraces(line: string, fromCol = 0): LineDelimiters {
   let open = 0;
   let close = 0;
+  let firstOpenBraceCol = -1;
   let quote: string | undefined;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
@@ -185,29 +193,121 @@ function braceDelta(line: string): { open: number; close: number } {
       else if (ch === quote) quote = undefined;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
-    else if (ch === "{") open++;
-    else if (ch === "}") close++;
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+    } else if (ch === "{") {
+      open++;
+      if (i >= fromCol && firstOpenBraceCol === -1) firstOpenBraceCol = i;
+    } else if (ch === "}") {
+      close++;
+    }
   }
-  return { open, close };
+  return { open, close, firstOpenBraceCol };
 }
 
-function matchCFunctionName(line: string): string | undefined {
+/**
+ * Matches a C-family function, arrow function, or method header in linear time
+ * (no nested quantifiers or backtracking on untrusted long lines).
+ */
+function matchCFunctionHeader(line: string): { name: string; paramScanStart: number; isArrow: boolean } | undefined {
+  if (line.length > MAX_DECLARATION_LINE) return undefined;
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.endsWith(";")) return undefined;
+
   const fn = C_FUNC_DECLARATION.exec(line);
-  if (fn) return fn[1]!;
-  const arrow = C_ARROW_DECLARATION.exec(line);
-  if (arrow) return arrow[1]!;
-  const method = C_METHOD_DECLARATION.exec(line);
-  if (method && !CONTROL_KEYWORDS.has(method[1]!)) return method[1]!;
+  if (fn) return { name: fn[1]!, paramScanStart: fn.index + fn[0].length - 1, isArrow: false };
+
+  const arrow = C_ARROW_PREFIX.exec(line);
+  if (arrow) {
+    const eq = line.indexOf("=", arrow.index + arrow[0].length);
+    const arrowAt = eq >= 0 ? line.indexOf("=>", eq + 1) : -1;
+    if (arrowAt >= 0 && trimmed.endsWith("{") && line.indexOf("{", arrowAt + 2) >= 0) {
+      return { name: arrow[1]!, paramScanStart: arrowAt + 2, isArrow: true };
+    }
+  }
+
+  if (trimmed.endsWith("{")) {
+    const openParen = trimmed.indexOf("(");
+    if (openParen > 0) {
+      const prefix = trimmed.slice(0, openParen).trim();
+      const method = C_METHOD_PREFIX.exec(prefix);
+      if (method && !CONTROL_KEYWORDS.has(method[1]!)) {
+        // Confirm the balanced closing `)` has no `;` or extra `{` before the trailing `{`.
+        let parenDepth = 0;
+        let closeParen = -1;
+        for (let i = openParen; i < trimmed.length; i++) {
+          const ch = trimmed[i]!;
+          if (ch === "(") parenDepth++;
+          else if (ch === ")") {
+            parenDepth--;
+            if (parenDepth === 0) {
+              closeParen = i;
+              break;
+            }
+          }
+        }
+        if (closeParen > openParen) {
+          const between = trimmed.slice(closeParen + 1, -1);
+          if (!between.includes(";") && !between.includes("{")) {
+            return { name: method[1]!, paramScanStart: line.indexOf("("), isArrow: false };
+          }
+        }
+      }
+    }
+  }
   return undefined;
 }
 
-/** Lightweight brace/indent tracker for functions spanning at least `LONG_FUNCTION_MIN` lines. */
+/**
+ * Advances parenthesis tracking from `startCol` on `line`, returning whether
+ * the parameter list has closed and the column of the first body `{` after it.
+ */
+function advanceHeaderScan(
+  line: string,
+  startCol: number,
+  state: { sawOpenParen: boolean; parenDepth: number; paramsClosed: boolean },
+): number {
+  let quote: string | undefined;
+  for (let i = startCol; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (!state.paramsClosed) {
+      if (ch === "(") {
+        state.sawOpenParen = true;
+        state.parenDepth++;
+      } else if (ch === ")" && state.sawOpenParen) {
+        state.parenDepth--;
+        if (state.parenDepth === 0) state.paramsClosed = true;
+      }
+    } else if (ch === "{") {
+      return i;
+    } else if (ch === ";") {
+      return -2;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Lightweight brace/indent tracker for functions spanning at least `LONG_FUNCTION_MIN`
+ * lines. Waits for the parameter list's closing `)` before treating `{` as the body,
+ * so multi-line object-typed or destructured parameters do not close early.
+ */
 function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[] {
   if (syntax === "hash") return findHashLongFunctions(lines);
   const spans: FunctionSpan[] = [];
   const stack: Array<{ name: string; start: number; depth: number }> = [];
-  let pending: { name: string; start: number; baseDepth: number } | undefined;
+  let pending:
+    | { name: string; start: number; baseDepth: number; sawOpenParen: boolean; parenDepth: number; paramsClosed: boolean }
+    | undefined;
   let depth = 0;
 
   for (let index = 0; index < lines.length; index++) {
@@ -216,17 +316,45 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
     const trimmed = line.trim();
     if (!trimmed) continue;
 
+    let scanCol = 0;
     if (!pending) {
-      const name = matchCFunctionName(line);
-      if (name && !trimmed.endsWith(";")) pending = { name, start: at, baseDepth: depth };
+      const header = matchCFunctionHeader(line);
+      if (header) {
+        pending = {
+          name: header.name,
+          start: at,
+          baseDepth: depth,
+          sawOpenParen: false,
+          parenDepth: 0,
+          paramsClosed: header.isArrow,
+        };
+        scanCol = header.paramScanStart;
+      }
     }
 
-    const { open, close } = braceDelta(line);
-    if (pending && open > 0) {
-      stack.push({ name: pending.name, start: pending.start, depth: pending.baseDepth });
-      pending = undefined;
-    } else if (pending && (at - pending.start >= 25 || trimmed.endsWith(";"))) {
-      pending = undefined;
+    const { open, close } = scanLineBraces(line);
+    if (pending) {
+      const bodyBrace = advanceHeaderScan(line, scanCol, pending);
+      if (bodyBrace >= 0) {
+        // Depth right before the body `{` is current depth plus any net braces before it on this line.
+        let bodyDepth = depth;
+        let quote: string | undefined;
+        for (let i = 0; i < bodyBrace; i++) {
+          const ch = line[i]!;
+          if (quote) {
+            if (ch === "\\") i++;
+            else if (ch === quote) quote = undefined;
+            continue;
+          }
+          if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+          else if (ch === "{") bodyDepth++;
+          else if (ch === "}") bodyDepth = Math.max(0, bodyDepth - 1);
+        }
+        stack.push({ name: pending.name, start: pending.start, depth: bodyDepth });
+        pending = undefined;
+      } else if (bodyBrace === -2 || at - pending.start >= 25) {
+        pending = undefined;
+      }
     }
 
     depth = Math.max(0, depth + open - close);
@@ -239,15 +367,17 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
   return spans.sort((a, b) => b.length - a.length || a.start - b.start);
 }
 
+/** Tracks nested Python/Ruby `def` blocks on an indentation stack so inner helpers do not truncate outer functions. */
 function findHashLongFunctions(lines: string[]): FunctionSpan[] {
   const spans: FunctionSpan[] = [];
-  let active: { name: string; start: number; indent: number; lastCode: number } | undefined;
+  const stack: Array<{ name: string; start: number; indent: number; lastCode: number }> = [];
 
-  const finish = () => {
-    if (!active) return;
-    const length = active.lastCode - active.start + 1;
-    if (length >= LONG_FUNCTION_MIN) spans.push({ name: active.name, start: active.start, length });
-    active = undefined;
+  const popToIndent = (indent: number) => {
+    while (stack.length > 0 && indent <= stack.at(-1)!.indent) {
+      const finished = stack.pop()!;
+      const length = finished.lastCode - finished.start + 1;
+      if (length >= LONG_FUNCTION_MIN) spans.push({ name: finished.name, start: finished.start, length });
+    }
   };
 
   for (let index = 0; index < lines.length; index++) {
@@ -255,16 +385,12 @@ function findHashLongFunctions(lines: string[]): FunctionSpan[] {
     const at = index + 1;
     if (!line.trim()) continue;
     const indent = line.length - line.trimStart().length;
-    if (active && indent <= active.indent) finish();
+    popToIndent(indent);
+    for (const frame of stack) frame.lastCode = at;
     const def = HASH_DEF_DECLARATION.exec(line);
-    if (def) {
-      finish();
-      active = { name: def[2]!, start: at, indent: def[1]!.length, lastCode: at };
-    } else if (active) {
-      active.lastCode = at;
-    }
+    if (def) stack.push({ name: def[2]!, start: at, indent: def[1]!.length, lastCode: at });
   }
-  finish();
+  popToIndent(-1);
   return spans.sort((a, b) => b.length - a.length || a.start - b.start);
 }
 
@@ -273,7 +399,7 @@ const SUPPRESSION_ATTR = /^\s*(?:#\[allow\(|@Suppress(?:Warnings)?\()/;
 
 /**
  * Counts lint/type suppression directives in comments or attributes, ignoring
- * string literals that merely mention suppression names (as linters/scanners do).
+ * string literals that merely mention suppression names (even after inline `/* ... *\/` comments).
  */
 function findSuppressions(rawLines: string[], syntax: "c" | "hash"): number[] {
   const hitLines: number[] = [];
@@ -283,34 +409,49 @@ function findSuppressions(rawLines: string[], syntax: "c" | "hash"): number[] {
       hitLines.push(index + 1);
       continue;
     }
-    const comment = extractCommentPortion(line, syntax);
-    if (comment && SUPPRESSION_COMMENT.test(comment)) hitLines.push(index + 1);
+    const segments = extractCommentSegments(line, syntax);
+    if (segments.some(segment => SUPPRESSION_COMMENT.test(segment))) hitLines.push(index + 1);
   }
   return hitLines;
 }
 
-function extractCommentPortion(line: string, syntax: "c" | "hash"): string | undefined {
+function extractCommentSegments(line: string, syntax: "c" | "hash"): string[] {
+  const segments: string[] = [];
   let quote: string | undefined;
-  for (let i = 0; i < line.length; i++) {
+  let i = 0;
+  while (i < line.length) {
     const ch = line[i]!;
     if (quote) {
-      if (ch === "\\") i++;
-      else if (ch === quote) quote = undefined;
+      if (ch === "\\") i += 2;
+      else {
+        if (ch === quote) quote = undefined;
+        i++;
+      }
       continue;
     }
     if (ch === '"' || ch === "'" || (syntax === "c" && ch === "`")) {
       quote = ch;
+      i++;
     } else if (syntax === "hash" && ch === "#") {
-      return line.slice(i);
-    } else if (syntax === "c" && (line.startsWith("//", i) || line.startsWith("/*", i))) {
-      return line.slice(i);
+      segments.push(line.slice(i));
+      break;
+    } else if (syntax === "c" && line.startsWith("//", i)) {
+      segments.push(line.slice(i));
+      break;
+    } else if (syntax === "c" && line.startsWith("/*", i)) {
+      const close = line.indexOf("*/", i + 2);
+      const end = close >= 0 ? close + 2 : line.length;
+      segments.push(line.slice(i, end));
+      i = end;
+    } else {
+      i++;
     }
   }
-  return undefined;
+  return segments;
 }
 
-const EXPORT_FUNC_WRAPPER = /^\s*export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>{]+>)?\(([^)]*)\)(?:\s*:[^{]+)?\s*\{\s*return\s+(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^)]*)\)\s*;?\s*\}\s*$/;
-const EXPORT_ARROW_WRAPPER = /^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)(?:\s*:[^=>]+)?\s*=>\s*(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^)]*)\)\s*;?\s*$/;
+const EXPORT_FUNC_WRAPPER = /^\s*export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^<>{}]*>)?\(([^()]*)\)(?:\s*:[^{;]+)?\s*\{\s*return\s+(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^()]*)\)\s*;?\s*\}\s*$/;
+const EXPORT_ARROW_WRAPPER = /^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^()]*)\)(?:\s*:[^=>;]+)?\s*=>\s*(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^()]*)\)\s*;?\s*$/;
 
 function parseParamNames(raw: string): string[] | undefined {
   const trimmed = raw.trim();
@@ -348,6 +489,7 @@ function findThinWrappers(lines: string[], syntax: "c" | "hash"): Array<{ name: 
   const found: Array<{ name: string; line: number }> = [];
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
+    if (line.length > MAX_DECLARATION_LINE) continue;
     const match = EXPORT_FUNC_WRAPPER.exec(line) ?? EXPORT_ARROW_WRAPPER.exec(line);
     if (!match) continue;
     const [, name, rawParams, target, rawArgs] = match;
@@ -396,10 +538,15 @@ interface FileDuplicateSummary {
   readonly peers: string[];
 }
 
+function rangesOverlap(startA: number, endA: number, startB: number, endB: number): boolean {
+  return startA <= endB && startB <= endA;
+}
+
 /**
  * Finds contiguous duplicated normalized code blocks across and within files.
  * Each distinct window hash is capped at `CLONE_MAX_OCCURRENCES` so boilerplate
- * never triggers quadratic pair expansion.
+ * never triggers quadratic pair expansion, and overlapping shifted-diagonal
+ * sub-spans for the same file pair are filtered out, keeping the longest span.
  */
 function findDuplicates(
   sources: ScannedSource[],
@@ -450,7 +597,7 @@ function findDuplicates(
     }
   }
 
-  const spans: DuplicateSpan[] = [];
+  const rawSpans: DuplicateSpan[] = [];
   for (const [pairKey, matches] of pairStarts) {
     const [fileA, fileB] = pairKey.split(":").map(Number) as [number, number];
     const byDiag = new Map<number, number[]>();
@@ -471,20 +618,42 @@ function findDuplicates(
           runEnd = candidateEnd;
         } else {
           if (fileA !== fileB || runEnd < runStart + diag) {
-            spans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
+            rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
           }
           runStart = next;
           runEnd = next + CLONE_WINDOW - 1;
         }
       }
       if (fileA !== fileB || runEnd < runStart + diag) {
-        spans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
+        rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
       }
     }
   }
 
-  // Deduplicate overlapping spans per file pair, keeping the longest first.
-  spans.sort((x, y) => (y.normEndA - y.normStartA) - (x.normEndA - x.normStartA) || x.fileA - y.fileA || x.normStartA - y.normStartA);
+  // Keep the longest non-overlapping spans per file pair, suppressing shifted-diagonal sub-matches.
+  rawSpans.sort(
+    (x, y) =>
+      y.normEndA - y.normStartA - (x.normEndA - x.normStartA) ||
+      x.fileA - y.fileA ||
+      x.fileB - y.fileB ||
+      x.normStartA - y.normStartA ||
+      x.normStartB - y.normStartB,
+  );
+  const acceptedByPair = new Map<string, DuplicateSpan[]>();
+  const spans: DuplicateSpan[] = [];
+  for (const span of rawSpans) {
+    const key = `${span.fileA}:${span.fileB}`;
+    const accepted = acceptedByPair.get(key) ?? [];
+    const redundant = accepted.some(
+      kept =>
+        rangesOverlap(span.normStartA, span.normEndA, kept.normStartA, kept.normEndA) &&
+        rangesOverlap(span.normStartB, span.normEndB, kept.normStartB, kept.normEndB),
+    );
+    if (redundant) continue;
+    accepted.push(span);
+    acceptedByPair.set(key, accepted);
+    spans.push(span);
+  }
 
   const fileLineSets = new Map<number, Set<number>>();
   const fileStarts = new Map<number, Set<number>>();
