@@ -61,7 +61,7 @@ its layers. A test asserts the real configuration passes.
    import nothing above themselves.
 2. Configuration: `config.ts`, which parses `agent-tool.json` from the primitive
    schemas.
-3. Domains: `bun/`, `ci/`, `commands/`, `dependencies/`, `graph/`, `images/`, `perf/`,
+3. Domains: `bun/`, `ci/`, `commands/`, `dependencies/`, `deslop/`, `graph/`, `images/`, `perf/`,
    `permissions/`, `pr/`, `processes/`, `release/`, `review/`, `screenshots/`,
    `seo/`, `skills/`, `space/`, `stateMachines/`, `version/`, and `harnesses.ts`.
    Domains may use each other without cycles.
