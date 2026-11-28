@@ -5,6 +5,7 @@ import { doctor } from "./doctor";
 import { checkTerraformPlan } from "./dependencies/terraformPlan";
 import { dependencyDiff } from "./dependencies/diff";
 import { checkGraph } from "./graph/check";
+import { deslopCommand } from "./deslop/command";
 import { stateMachinesCommand } from "./stateMachines/command";
 import { seoCommand } from "./seo/probe";
 import { buildScreenshots, describeScreenshots } from "./screenshots/build";
@@ -99,6 +100,8 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   screenshots link [repo...] [--all] [--apply] [--supersede] [--json]  Point .screenshots at the shared store
   screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]  Run the screenshots script under the store lock and record it
   graph check                           Import cycles and layer violations per agent-tool.json
+  deslop [path...] [--limit N] [--min-score N] [--include-tests] [--json]
+                                        Rank files by simplification leads (duplicates, size, wrappers, suppressions)
   state-machines [path...] [--limit N] [--min-score N] [--json]  Rank files that look like implicit state machines
   seo probe [--page|--headers|--links|--sitemap] <host> [path...]  Live search and preview metadata of a site
   space [checkout-or-path...] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]
@@ -208,6 +211,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     const report = checkGraph(process.cwd(), loadConfig().graph);
     output(report); return report.ok ? 0 : 1;
   }
+  if (command === "deslop") return deslopCommand(args, process.cwd(), undefined, invoked);
   if (command === "state-machines") return stateMachinesCommand(args, process.cwd(), undefined, invoked);
   if (command === "seo") return seoCommand(args);
   if (command === "space") return spaceCommand(args);
