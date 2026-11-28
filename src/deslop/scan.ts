@@ -177,14 +177,12 @@ interface FunctionSpan {
 interface LineDelimiters {
   readonly open: number;
   readonly close: number;
-  readonly firstOpenBraceCol: number;
 }
 
 /** Scans braces on one comment-stripped line in linear time, ignoring strings. */
-function scanLineBraces(line: string, fromCol = 0): LineDelimiters {
+function scanLineBraces(line: string): LineDelimiters {
   let open = 0;
   let close = 0;
-  let firstOpenBraceCol = -1;
   let quote: string | undefined;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
@@ -193,16 +191,11 @@ function scanLineBraces(line: string, fromCol = 0): LineDelimiters {
       else if (ch === quote) quote = undefined;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === "`") {
-      quote = ch;
-    } else if (ch === "{") {
-      open++;
-      if (i >= fromCol && firstOpenBraceCol === -1) firstOpenBraceCol = i;
-    } else if (ch === "}") {
-      close++;
-    }
+    if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "{") open++;
+    else if (ch === "}") close++;
   }
-  return { open, close, firstOpenBraceCol };
+  return { open, close };
 }
 
 /**
@@ -258,15 +251,40 @@ function matchCFunctionHeader(line: string): { name: string; paramScanStart: num
   return undefined;
 }
 
-/**
- * Advances parenthesis tracking from `startCol` on `line`, returning whether
- * the parameter list has closed and the column of the first body `{` after it.
- */
-function advanceHeaderScan(
-  line: string,
-  startCol: number,
-  state: { sawOpenParen: boolean; parenDepth: number; paramsClosed: boolean },
-): number {
+type HeaderState =
+  | { readonly status: "idle" }
+  | { readonly status: "awaiting-params"; readonly name: string; readonly start: number }
+  | { readonly status: "in-params"; readonly name: string; readonly start: number; readonly parenDepth: number }
+  | { readonly status: "awaiting-body"; readonly name: string; readonly start: number }
+  | { readonly status: "body-found"; readonly name: string; readonly start: number; readonly braceCol: number }
+  | { readonly status: "aborted" };
+
+/** Pure single-character transition for locating a function header's body `{` past its parameter list. */
+function stepHeaderChar(state: HeaderState, ch: string, col: number): HeaderState {
+  switch (state.status) {
+    case "awaiting-params":
+      return ch === "(" ? { status: "in-params", name: state.name, start: state.start, parenDepth: 1 } : state;
+    case "in-params":
+      if (ch === "(") return { ...state, parenDepth: state.parenDepth + 1 };
+      if (ch === ")") {
+        return state.parenDepth === 1
+          ? { status: "awaiting-body", name: state.name, start: state.start }
+          : { ...state, parenDepth: state.parenDepth - 1 };
+      }
+      return state;
+    case "awaiting-body":
+      if (ch === "{") return { status: "body-found", name: state.name, start: state.start, braceCol: col };
+      if (ch === ";") return { status: "aborted" };
+      return state;
+    case "idle":
+    case "body-found":
+    case "aborted":
+      return state;
+  }
+}
+
+function advanceHeaderOnLine(initial: HeaderState, line: string, startCol: number): HeaderState {
+  let state = initial;
   let quote: string | undefined;
   for (let i = startCol; i < line.length; i++) {
     const ch = line[i]!;
@@ -279,21 +297,10 @@ function advanceHeaderScan(
       quote = ch;
       continue;
     }
-    if (!state.paramsClosed) {
-      if (ch === "(") {
-        state.sawOpenParen = true;
-        state.parenDepth++;
-      } else if (ch === ")" && state.sawOpenParen) {
-        state.parenDepth--;
-        if (state.parenDepth === 0) state.paramsClosed = true;
-      }
-    } else if (ch === "{") {
-      return i;
-    } else if (ch === ";") {
-      return -2;
-    }
+    state = stepHeaderChar(state, ch, i);
+    if (state.status === "body-found" || state.status === "aborted") break;
   }
-  return -1;
+  return state;
 }
 
 /**
@@ -305,9 +312,7 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
   if (syntax === "hash") return findHashLongFunctions(lines);
   const spans: FunctionSpan[] = [];
   const stack: Array<{ name: string; start: number; depth: number }> = [];
-  let pending:
-    | { name: string; start: number; baseDepth: number; sawOpenParen: boolean; parenDepth: number; paramsClosed: boolean }
-    | undefined;
+  let headerState: HeaderState = { status: "idle" };
   let depth = 0;
 
   for (let index = 0; index < lines.length; index++) {
@@ -317,29 +322,23 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
     if (!trimmed) continue;
 
     let scanCol = 0;
-    if (!pending) {
+    if (headerState.status === "idle") {
       const header = matchCFunctionHeader(line);
       if (header) {
-        pending = {
-          name: header.name,
-          start: at,
-          baseDepth: depth,
-          sawOpenParen: false,
-          parenDepth: 0,
-          paramsClosed: header.isArrow,
-        };
+        headerState = header.isArrow
+          ? { status: "awaiting-body", name: header.name, start: at }
+          : { status: "awaiting-params", name: header.name, start: at };
         scanCol = header.paramScanStart;
       }
     }
 
     const { open, close } = scanLineBraces(line);
-    if (pending) {
-      const bodyBrace = advanceHeaderScan(line, scanCol, pending);
-      if (bodyBrace >= 0) {
-        // Depth right before the body `{` is current depth plus any net braces before it on this line.
+    if (headerState.status !== "idle") {
+      headerState = advanceHeaderOnLine(headerState, line, scanCol);
+      if (headerState.status === "body-found") {
         let bodyDepth = depth;
         let quote: string | undefined;
-        for (let i = 0; i < bodyBrace; i++) {
+        for (let i = 0; i < headerState.braceCol; i++) {
           const ch = line[i]!;
           if (quote) {
             if (ch === "\\") i++;
@@ -350,10 +349,10 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
           else if (ch === "{") bodyDepth++;
           else if (ch === "}") bodyDepth = Math.max(0, bodyDepth - 1);
         }
-        stack.push({ name: pending.name, start: pending.start, depth: bodyDepth });
-        pending = undefined;
-      } else if (bodyBrace === -2 || at - pending.start >= 25) {
-        pending = undefined;
+        stack.push({ name: headerState.name, start: headerState.start, depth: bodyDepth });
+        headerState = { status: "idle" };
+      } else if (headerState.status === "aborted" || headerState.status === "idle" || at - headerState.start >= 25) {
+        headerState = { status: "idle" };
       }
     }
 
@@ -367,10 +366,32 @@ function findLongFunctions(lines: string[], syntax: "c" | "hash"): FunctionSpan[
   return spans.sort((a, b) => b.length - a.length || a.start - b.start);
 }
 
-/** Tracks nested Python/Ruby `def` blocks on an indentation stack so inner helpers do not truncate outer functions. */
+/** Counts net `(` / `)` outside quotes on one hash-language line. */
+function parenDelta(line: string): number {
+  let delta = 0;
+  let quote: string | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") delta++;
+    else if (ch === ")") delta--;
+  }
+  return delta;
+}
+
+/**
+ * Tracks nested Python/Ruby `def` blocks on an indentation stack so inner helpers
+ * do not truncate outer functions, and waits until multi-line `def (...) -> ...:`
+ * headers close before popping on indentation.
+ */
 function findHashLongFunctions(lines: string[]): FunctionSpan[] {
   const spans: FunctionSpan[] = [];
-  const stack: Array<{ name: string; start: number; indent: number; lastCode: number }> = [];
+  const stack: Array<{ name: string; start: number; indent: number; lastCode: number; headerParenDepth: number }> = [];
 
   const popToIndent = (indent: number) => {
     while (stack.length > 0 && indent <= stack.at(-1)!.indent) {
@@ -385,10 +406,19 @@ function findHashLongFunctions(lines: string[]): FunctionSpan[] {
     const at = index + 1;
     if (!line.trim()) continue;
     const indent = line.length - line.trimStart().length;
+    const top = stack.at(-1);
+    if (top && top.headerParenDepth > 0) {
+      top.headerParenDepth = Math.max(0, top.headerParenDepth + parenDelta(line));
+      for (const frame of stack) frame.lastCode = at;
+      continue;
+    }
     popToIndent(indent);
     for (const frame of stack) frame.lastCode = at;
     const def = HASH_DEF_DECLARATION.exec(line);
-    if (def) stack.push({ name: def[2]!, start: at, indent: def[1]!.length, lastCode: at });
+    if (def) {
+      const headerParenDepth = Math.max(0, parenDelta(line));
+      stack.push({ name: def[2]!, start: at, indent: def[1]!.length, lastCode: at, headerParenDepth });
+    }
   }
   popToIndent(-1);
   return spans.sort((a, b) => b.length - a.length || a.start - b.start);
@@ -451,7 +481,23 @@ function extractCommentSegments(line: string, syntax: "c" | "hash"): string[] {
 }
 
 const EXPORT_FUNC_WRAPPER = /^\s*export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^<>{}]*>)?\(([^()]*)\)(?:\s*:[^{;]+)?\s*\{\s*return\s+(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^()]*)\)\s*;?\s*\}\s*$/;
-const EXPORT_ARROW_WRAPPER = /^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^()]*)\)(?:\s*:[^=>;]+)?\s*=>\s*(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^()]*)\)\s*;?\s*$/;
+const EXPORT_ARROW_HEAD = /^\s*export\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:<[^<>{}]*>\s*)?\(([^()]*)\)/;
+const ARROW_FORWARD_BODY = /^(?:await\s+)?([A-Za-z_$][\w$.]*)\(([^()]*)\)\s*;?\s*$/;
+
+function matchThinWrapper(line: string): { name: string; rawParams: string; target: string; rawArgs: string } | undefined {
+  const fn = EXPORT_FUNC_WRAPPER.exec(line);
+  if (fn) return { name: fn[1]!, rawParams: fn[2]!, target: fn[3]!, rawArgs: fn[4]! };
+  const arrow = EXPORT_ARROW_HEAD.exec(line);
+  if (!arrow) return undefined;
+  const afterParams = line.slice(arrow.index + arrow[0].length);
+  const arrowAt = afterParams.indexOf("=>");
+  if (arrowAt < 0) return undefined;
+  const returnType = afterParams.slice(0, arrowAt).trim();
+  if (returnType && (!returnType.startsWith(":") || returnType.includes(";") || returnType.includes("{"))) return undefined;
+  const body = ARROW_FORWARD_BODY.exec(afterParams.slice(arrowAt + 2).trim());
+  if (!body) return undefined;
+  return { name: arrow[1]!, rawParams: arrow[2]!, target: body[1]!, rawArgs: body[2]! };
+}
 
 function parseParamNames(raw: string): string[] | undefined {
   const trimmed = raw.trim();
@@ -490,13 +536,11 @@ function findThinWrappers(lines: string[], syntax: "c" | "hash"): Array<{ name: 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]!;
     if (line.length > MAX_DECLARATION_LINE) continue;
-    const match = EXPORT_FUNC_WRAPPER.exec(line) ?? EXPORT_ARROW_WRAPPER.exec(line);
-    if (!match) continue;
-    const [, name, rawParams, target, rawArgs] = match;
-    if (name === target) continue;
-    const params = parseParamNames(rawParams!);
-    const args = parseArgNames(rawArgs!);
-    if (params && args && sameList(params, args)) found.push({ name: name!, line: index + 1 });
+    const match = matchThinWrapper(line);
+    if (!match || match.name === match.target) continue;
+    const params = parseParamNames(match.rawParams);
+    const args = parseArgNames(match.rawArgs);
+    if (params && args && sameList(params, args)) found.push({ name: match.name, line: index + 1 });
   }
   return found;
 }

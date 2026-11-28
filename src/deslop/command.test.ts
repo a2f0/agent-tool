@@ -74,6 +74,8 @@ describe("agent-tool deslop", () => {
     expect(() => parseOptions(["--bogus"])).toThrow("Unknown option --bogus.");
     expect(() => parseOptions(["--limit"])).toThrow("--limit needs a value.");
     expect(() => parseOptions(["--limit", "-1"])).toThrow("non-negative integer");
+    expect(() => parseOptions(["--limit", ""])).toThrow("non-negative integer");
+    expect(() => parseOptions(["--limit", "   "])).toThrow("non-negative integer");
     expect(() => parseOptions(["--min-score", "1.5"])).toThrow("non-negative integer");
     expect(run(["--bogus"], tempDir())).toMatchObject({ code: 2 });
     expect(run(["--help"], tempDir()).text).toContain("Usage: agent-tool deslop");
@@ -147,6 +149,12 @@ describe("agent-tool deslop", () => {
     rmSync(path.join(app, "src"));
     write(app, { "src/clean.ts": SUPPRESSED });
     expect(readInside(app, "src/clean.ts")).toBe(SUPPRESSED);
+    write(app, {
+      "src/too-big.ts": `${SUPPRESSED}${"a".repeat(512 * 1024)}`,
+      "src/binary.ts": `${SUPPRESSED}\u0000binary`,
+    });
+    expect(readInside(app, "src/too-big.ts")).toBeUndefined();
+    expect(readInside(app, "src/binary.ts")).toBeUndefined();
 
     expect(resolveTargets(home, ["app", "app/src", "lib"]).map(target => target.root)).toEqual([app, lib]);
     expect(() => resolveTargets(home, ["missing"])).toThrow("missing is not a path inside a git repository");

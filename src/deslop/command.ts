@@ -55,9 +55,8 @@ directory, or the repository holding each named path.
 
 function count(flag: string, value: string | undefined): number {
   if (value === undefined || value.startsWith("--")) throw new Error(`${flag} needs a value.`);
-  const number = Number(value);
-  if (!Number.isInteger(number) || number < 0) throw new Error(`${flag} must be a non-negative integer.`);
-  return number;
+  if (!/^\d+$/.test(value)) throw new Error(`${flag} must be a non-negative integer.`);
+  return Number(value);
 }
 
 export function parseOptions(argv: string[]): DeslopOptions {

@@ -98,7 +98,10 @@ describe("deslop scan", () => {
       ...Array.from({ length: 400 }, (_, i) => `const c${i} = ${i};`),
     ].join("\n");
     const pyBody = [
-      "def huge_worker(items):",
+      "def huge_worker(",
+      "    items: list[str],",
+      "    retries: int = 3,",
+      ") -> int:",
       "    def inner_helper(x):",
       "        return x + 1",
       ...Array.from({ length: 120 }, (_, i) => `    x_${i} = inner_helper(len(items) + ${i})`),
@@ -113,7 +116,7 @@ describe("deslop scan", () => {
     expect(files[0]!.signals.map(signal => signal.kind)).toEqual(["oversized-file", "long-function"]);
     expect(files[0]!.signals[1]).toMatchObject({ kind: "long-function", count: 1, details: ["massiveHandler (130 lines)"] });
     expect(files[1]!.signals).toEqual([
-      { kind: "long-function", count: 1, lines: [1], details: ["huge_worker (124 lines)"] },
+      { kind: "long-function", count: 1, lines: [1], details: ["huge_worker (127 lines)"] },
     ]);
   });
 
@@ -152,7 +155,7 @@ describe("deslop scan", () => {
   test("flags exported thin-wrapper cascades while ignoring transforming wrappers", () => {
     const wrappers = [
       "export function loadUser(id: string, ctx: Ctx) { return fetchUser(id, ctx); }",
-      "export const saveUser = (user: User, ctx: Ctx) => persistUser(user, ctx);",
+      "export const saveUser = (user: User, ctx: Ctx): Promise<User> => persistUser(user, ctx);",
       "export function deleteUser(id: string) { return removeUser(id, { hard: true }); }",
     ].join("\n");
     const single = "export function loadUser(id: string) { return fetchUser(id); }\n";
