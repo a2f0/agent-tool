@@ -5,47 +5,35 @@
  * person or agent to inspect and never edits anything.
  */
 import { codeLines, MAX_BYTES } from "../stateMachines/scan";
+import {
+  type CloneOccurrence,
+  collectAndSummarizeClones,
+  type DeslopDirectoryReport,
+  type DeslopFileReport,
+  type DeslopSignal,
+  type DeslopSignalKind,
+  type DuplicateCluster,
+  type DuplicateLocation,
+  type DuplicateSpan,
+  type FileDuplicateSummary,
+  findMicroFiles,
+  findParametricClones,
+  type NormalizedLine,
+  PARAMETRIC_WINDOW,
+  type ScannedSource,
+  summarizeDirectories,
+} from "./structural";
 
-export { MAX_BYTES };
-
-export type DeslopSignalKind =
-  | "duplicate-block"
-  | "oversized-file"
-  | "long-function"
-  | "suppressions"
-  | "thin-wrapper";
-
-export interface DeslopSignal {
-  readonly kind: DeslopSignalKind;
-  readonly count: number;
-  /** 1-based line numbers where the signal starts or appears. */
-  readonly lines: number[];
-  /** Optional function names, wrapper names, or peer clone locations. */
-  readonly details?: string[];
-}
-
-export interface DeslopFileReport {
-  readonly path: string;
-  readonly score: number;
-  readonly signals: DeslopSignal[];
-}
-
-export interface DuplicateLocation {
-  readonly path: string;
-  readonly start: number;
-  readonly end: number;
-}
-
-export interface DuplicateCluster {
-  readonly lines: number;
-  readonly locations: DuplicateLocation[];
-}
-
-export interface ScannedSource {
-  readonly path: string;
-  readonly text: string;
-  readonly syntax: "c" | "hash";
-}
+export {
+  MAX_BYTES,
+  type DeslopDirectoryReport,
+  type DeslopFileReport,
+  type DeslopSignal,
+  type DeslopSignalKind,
+  type DuplicateCluster,
+  type DuplicateLocation,
+  type ScannedSource,
+};
 
 const LANGUAGES: Record<string, "c" | "hash"> = {
   ".ts": "c",
@@ -102,6 +90,11 @@ function readsShebang(firstLine: string): boolean {
   return INTERPRETER.test(base(tokens[index]));
 }
 
+/** Whether a repository-relative path is classified as a test or fixture file. */
+export function isTestPath(file: string): boolean {
+  return TEST_SKIPPED.some(pattern => pattern.test(file));
+}
+
 /**
  * Comment syntax for a tracked source path. Test and fixture files are skipped
  * unless `includeTests` is true. Extensionless files return `"maybe"` until
@@ -109,7 +102,7 @@ function readsShebang(firstLine: string): boolean {
  */
 export function sourceLanguage(file: string, firstLine?: string, includeTests = false): "c" | "hash" | "maybe" | undefined {
   if (ALWAYS_SKIPPED.some(pattern => pattern.test(file))) return undefined;
-  if (!includeTests && TEST_SKIPPED.some(pattern => pattern.test(file))) return undefined;
+  if (!includeTests && isTestPath(file)) return undefined;
   const base = file.slice(file.lastIndexOf("/") + 1);
   const dot = base.lastIndexOf(".");
   if (dot > 0) return LANGUAGES[base.slice(dot).toLowerCase()];
@@ -545,45 +538,28 @@ function findThinWrappers(lines: string[], syntax: "c" | "hash"): Array<{ name: 
   return found;
 }
 
-interface NormalizedLine {
-  readonly line: number;
-  readonly text: string;
-}
-
 const SKIPPED_CLONE_LINE = /^(?:import\b|export\s+(?:type\s+)?\{|from\s+["']|package\s+|using\s+|use\s+|#include\b|[\s{}()[\];,]+$|else\s*\{?$|try\s*\{?$|finally\s*\{?$|break;?$|continue;?$)/;
+const MULTILINE_IMPORT_START = /^(?:import|export)\s+(?:type\s+)?(?:\*\s+as\s+[A-Za-z_$][\w$]*\s+from|[A-Za-z_$][\w$]*\s*,\s*\{|\{)/;
+const IMPORT_END_RE = /\bfrom\s+["'][^"']+["']\s*;?$|;\s*$/;
 
 function normalizedCodeLines(stripped: string[]): NormalizedLine[] {
   const result: NormalizedLine[] = [];
+  let inImportBlock = false;
   for (let index = 0; index < stripped.length; index++) {
     const collapsed = stripped[index]!.trim().replace(/\s+/g, " ");
-    if (!collapsed || SKIPPED_CLONE_LINE.test(collapsed)) continue;
+    if (!collapsed) continue;
+    if (inImportBlock) {
+      if (IMPORT_END_RE.test(collapsed) || collapsed.startsWith("}")) inImportBlock = false;
+      continue;
+    }
+    if (MULTILINE_IMPORT_START.test(collapsed) && !IMPORT_END_RE.test(collapsed) && !collapsed.includes("}")) {
+      inImportBlock = true;
+      continue;
+    }
+    if (SKIPPED_CLONE_LINE.test(collapsed)) continue;
     result.push({ line: index + 1, text: collapsed });
   }
   return result;
-}
-
-interface Occurrence {
-  readonly fileIndex: number;
-  readonly normIndex: number;
-}
-
-interface DuplicateSpan {
-  readonly fileA: number;
-  readonly normStartA: number;
-  readonly normEndA: number;
-  readonly fileB: number;
-  readonly normStartB: number;
-  readonly normEndB: number;
-}
-
-interface FileDuplicateSummary {
-  readonly duplicatedLines: number;
-  readonly startLines: number[];
-  readonly peers: string[];
-}
-
-function rangesOverlap(startA: number, endA: number, startB: number, endB: number): boolean {
-  return startA <= endB && startB <= endA;
 }
 
 /**
@@ -595,8 +571,8 @@ function rangesOverlap(startA: number, endA: number, startB: number, endB: numbe
 function findDuplicates(
   sources: ScannedSource[],
   normalizedByFile: NormalizedLine[][],
-): { perFile: Map<number, FileDuplicateSummary>; clusters: DuplicateCluster[] } {
-  const buckets = new Map<string, Occurrence[] | null>();
+): { perFile: Map<number, FileDuplicateSummary>; clusters: DuplicateCluster[]; spans: DuplicateSpan[] } {
+  const buckets = new Map<string, CloneOccurrence[] | null>();
 
   for (let fileIndex = 0; fileIndex < normalizedByFile.length; fileIndex++) {
     const lines = normalizedByFile[fileIndex]!;
@@ -624,142 +600,18 @@ function findDuplicates(
     }
   }
 
-  const pairStarts = new Map<string, Array<{ a: number; b: number }>>();
-  for (const occurrences of buckets.values()) {
-    if (!occurrences || occurrences.length < 2) continue;
-    for (let i = 0; i < occurrences.length; i++) {
-      for (let j = i + 1; j < occurrences.length; j++) {
-        const first = occurrences[i]!;
-        const second = occurrences[j]!;
-        if (first.fileIndex === second.fileIndex && second.normIndex - first.normIndex < CLONE_WINDOW) continue;
-        const key = `${first.fileIndex}:${second.fileIndex}`;
-        const list = pairStarts.get(key);
-        const item = { a: first.normIndex, b: second.normIndex };
-        if (list) list.push(item);
-        else pairStarts.set(key, [item]);
-      }
-    }
-  }
-
-  const rawSpans: DuplicateSpan[] = [];
-  for (const [pairKey, matches] of pairStarts) {
-    const [fileA, fileB] = pairKey.split(":").map(Number) as [number, number];
-    const byDiag = new Map<number, number[]>();
-    for (const { a, b } of matches) {
-      const diag = b - a;
-      const list = byDiag.get(diag);
-      if (list) list.push(a);
-      else byDiag.set(diag, [a]);
-    }
-    for (const [diag, starts] of byDiag) {
-      starts.sort((x, y) => x - y);
-      let runStart = starts[0]!;
-      let runEnd = runStart + CLONE_WINDOW - 1;
-      for (let i = 1; i < starts.length; i++) {
-        const next = starts[i]!;
-        const candidateEnd = Math.max(runEnd, next + CLONE_WINDOW - 1);
-        if (next <= runEnd + 1 && (fileA !== fileB || candidateEnd < runStart + diag)) {
-          runEnd = candidateEnd;
-        } else {
-          if (fileA !== fileB || runEnd < runStart + diag) {
-            rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
-          }
-          runStart = next;
-          runEnd = next + CLONE_WINDOW - 1;
-        }
-      }
-      if (fileA !== fileB || runEnd < runStart + diag) {
-        rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
-      }
-    }
-  }
-
-  // Keep the longest non-overlapping spans per file pair, suppressing shifted-diagonal sub-matches.
-  rawSpans.sort(
-    (x, y) =>
-      y.normEndA - y.normStartA - (x.normEndA - x.normStartA) ||
-      x.fileA - y.fileA ||
-      x.fileB - y.fileB ||
-      x.normStartA - y.normStartA ||
-      x.normStartB - y.normStartB,
-  );
-  const acceptedByPair = new Map<string, DuplicateSpan[]>();
-  const spans: DuplicateSpan[] = [];
-  for (const span of rawSpans) {
-    const key = `${span.fileA}:${span.fileB}`;
-    const accepted = acceptedByPair.get(key) ?? [];
-    const redundant = accepted.some(
-      kept =>
-        rangesOverlap(span.normStartA, span.normEndA, kept.normStartA, kept.normEndA) &&
-        rangesOverlap(span.normStartB, span.normEndB, kept.normStartB, kept.normEndB),
-    );
-    if (redundant) continue;
-    accepted.push(span);
-    acceptedByPair.set(key, accepted);
-    spans.push(span);
-  }
-
-  const fileLineSets = new Map<number, Set<number>>();
-  const fileStarts = new Map<number, Set<number>>();
-  const filePeers = new Map<number, Set<string>>();
-  const clusters: DuplicateCluster[] = [];
-
-  const record = (fileIndex: number, normStart: number, normEnd: number, peerIndex: number, peerStart: number, peerEnd: number) => {
-    const norm = normalizedByFile[fileIndex]!;
-    const peerNorm = normalizedByFile[peerIndex]!;
-    const covered = fileLineSets.get(fileIndex) ?? new Set<number>();
-    for (let i = normStart; i <= normEnd; i++) covered.add(norm[i]!.line);
-    fileLineSets.set(fileIndex, covered);
-    const starts = fileStarts.get(fileIndex) ?? new Set<number>();
-    starts.add(norm[normStart]!.line);
-    fileStarts.set(fileIndex, starts);
-    const peers = filePeers.get(fileIndex) ?? new Set<string>();
-    const peerLabel = peerIndex === fileIndex
-      ? `self:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`
-      : `${sources[peerIndex]!.path}:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`;
-    peers.add(peerLabel);
-    filePeers.set(fileIndex, peers);
-  };
-
-  for (const span of spans) {
-    const normA = normalizedByFile[span.fileA]!;
-    const normB = normalizedByFile[span.fileB]!;
-    const count = span.normEndA - span.normStartA + 1;
-    record(span.fileA, span.normStartA, span.normEndA, span.fileB, span.normStartB, span.normEndB);
-    record(span.fileB, span.normStartB, span.normEndB, span.fileA, span.normStartA, span.normEndA);
-    clusters.push({
-      lines: count,
-      locations: [
-        { path: sources[span.fileA]!.path, start: normA[span.normStartA]!.line, end: normA[span.normEndA]!.line },
-        { path: sources[span.fileB]!.path, start: normB[span.normStartB]!.line, end: normB[span.normEndB]!.line },
-      ],
-    });
-  }
-
-  const perFile = new Map<number, FileDuplicateSummary>();
-  for (const [fileIndex, covered] of fileLineSets) {
-    perFile.set(fileIndex, {
-      duplicatedLines: covered.size,
-      startLines: [...(fileStarts.get(fileIndex) ?? [])].sort((a, b) => a - b),
-      peers: [...(filePeers.get(fileIndex) ?? [])].sort().slice(0, 5),
-    });
-  }
-
-  clusters.sort(
-    (a, b) =>
-      b.lines - a.lines ||
-      a.locations[0]!.path.localeCompare(b.locations[0]!.path) ||
-      a.locations[0]!.start - b.locations[0]!.start,
-  );
-  return { perFile, clusters };
+  return collectAndSummarizeClones(sources, normalizedByFile, buckets, CLONE_WINDOW);
 }
 
-function scoreSignals(signals: DeslopSignal[], longFunctionMax: number): number {
+function scoreSignals(signals: DeslopSignal[], longFunctionMax: number, microIsReexportShim: boolean): number {
   let total = 0;
   for (const signal of signals) {
     switch (signal.kind) {
       case "duplicate-block":
         total += Math.min(8, Math.floor(signal.count / 4) + 2);
+        break;
+      case "parametric-clone":
+        total += Math.min(7, Math.floor(signal.count / 6) + 2);
         break;
       case "oversized-file":
         total += signal.count >= OVERSIZED_HIGH ? 7 : signal.count >= OVERSIZED_MEDIUM ? 5 : 3;
@@ -773,16 +625,32 @@ function scoreSignals(signals: DeslopSignal[], longFunctionMax: number): number 
       case "thin-wrapper":
         total += Math.min(6, 2 * signal.count - 1);
         break;
+      case "micro-file":
+        total += microIsReexportShim ? 3 : 2;
+        break;
     }
   }
   return total;
 }
 
-/** Scans a set of tracked source files and returns ranked file leads and top duplicate spans. */
-export function scanSources(sources: ScannedSource[], minScore = 3): { files: DeslopFileReport[]; duplicates: DuplicateCluster[] } {
+/** Scans a set of tracked source files and returns ranked file leads, duplicate spans, and directory hotspots. */
+export function scanSources(sources: ScannedSource[], minScore = 3, includeTests?: boolean): {
+  files: DeslopFileReport[];
+  duplicates: DuplicateCluster[];
+  parametricDuplicates: DuplicateCluster[];
+  directories: DeslopDirectoryReport[];
+} {
+  const hasTests = includeTests ?? sources.some(source => isTestPath(source.path));
   const strippedByFile = sources.map(source => codeLines(source.text, source.syntax));
+  const codeLineCounts = strippedByFile.map(stripped => stripped.filter(line => line.trim().length > 0).length);
   const normalizedByFile = strippedByFile.map(normalizedCodeLines);
-  const { perFile, clusters } = findDuplicates(sources, normalizedByFile);
+  const { perFile, clusters, spans: exactSpans } = findDuplicates(sources, normalizedByFile);
+  const { perFile: parametricPerFile, clusters: parametricClusters } = findParametricClones(
+    sources,
+    normalizedByFile,
+    exactSpans,
+  );
+  const microFiles = findMicroFiles(sources, strippedByFile, codeLineCounts, isTestPath);
 
   const files: DeslopFileReport[] = [];
   for (let index = 0; index < sources.length; index++) {
@@ -801,7 +669,17 @@ export function scanSources(sources: ScannedSource[], minScore = 3): { files: De
       });
     }
 
-    const nonBlankCode = stripped.filter(line => line.trim().length > 0).length;
+    const parametric = parametricPerFile.get(index);
+    if (parametric && parametric.duplicatedLines >= PARAMETRIC_WINDOW) {
+      signals.push({
+        kind: "parametric-clone",
+        count: parametric.duplicatedLines,
+        lines: parametric.startLines,
+        details: parametric.peers,
+      });
+    }
+
+    const nonBlankCode = codeLineCounts[index]!;
     if (nonBlankCode >= OVERSIZED_LOW) {
       signals.push({ kind: "oversized-file", count: nonBlankCode, lines: [1] });
     }
@@ -832,11 +710,22 @@ export function scanSources(sources: ScannedSource[], minScore = 3): { files: De
       });
     }
 
+    const micro = microFiles.get(index);
+    if (micro) {
+      signals.push({
+        kind: "micro-file",
+        count: micro.codeLines,
+        lines: [1],
+        details: [micro.detail],
+      });
+    }
+
     if (signals.length === 0) continue;
-    const score = scoreSignals(signals, maxLongFn);
+    const score = scoreSignals(signals, maxLongFn, micro?.isReexportShim ?? false);
     if (score >= minScore) files.push({ path: source.path, score, signals });
   }
 
   files.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-  return { files, duplicates: clusters };
+  const directories = summarizeDirectories(sources, codeLineCounts, files, isTestPath, hasTests);
+  return { files, duplicates: clusters, parametricDuplicates: parametricClusters, directories };
 }

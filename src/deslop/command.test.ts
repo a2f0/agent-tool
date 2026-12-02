@@ -64,12 +64,13 @@ const SUPPRESSED = "// @ts-ignore 1\n// @ts-ignore 2\n// @ts-ignore 3\nexport co
 
 describe("agent-tool deslop", () => {
   test("parses options and rejects unknown or invalid ones", () => {
-    expect(parseOptions(["app", "--limit", "0", "--min-score", "5", "--include-tests", "--json"])).toEqual({
+    expect(parseOptions(["app", "--limit", "0", "--min-score", "5", "--include-tests", "--by-dir", "--json"])).toEqual({
       names: ["app"],
       json: true,
       limit: 0,
       minScore: 5,
       includeTests: true,
+      byDir: true,
     });
     expect(() => parseOptions(["--bogus"])).toThrow("Unknown option --bogus.");
     expect(() => parseOptions(["--limit"])).toThrow("--limit needs a value.");
@@ -124,6 +125,65 @@ describe("agent-tool deslop", () => {
     expect(rendered.text).toContain("Top duplicate blocks:");
     expect(rendered.text).toContain("src/a.ts:1-7 <-> src/b.ts:1-7");
     expect(rendered.text).toContain("deslopify-refactor skill");
+
+    const byDirText = run(["--by-dir", "--include-tests"], root);
+    expect(byDirText.code).toBe(0);
+    expect(byDirText.text).toContain("Directory hotspots:");
+    expect(byDirText.text).toContain("src");
+    const byDirJson = JSON.parse(run(["--by-dir", "--include-tests", "--json"], root).text).repos[0];
+    expect(byDirJson.directories).toHaveLength(1);
+    expect(byDirJson.directories[0]).toMatchObject({
+      directory: "src",
+      sourceFiles: 3,
+      testFiles: 1,
+      candidateFiles: 4,
+    });
+
+    const byDirNoTests = run(["--by-dir"], root);
+    expect(byDirNoTests.text).toContain("ratio:        -");
+    expect(JSON.parse(run(["--by-dir", "--json"], root).text).repos[0].directories[0].testRatio).toBeNull();
+  }, 20_000);
+
+  test("renders parametric clones, micro-file leads, and directory truncation", () => {
+    const flowA = [
+      "export function verifyOrderPayload(orderId: string, orderStore: Store, orderCtx: Ctx) {",
+      "  const cleanedOrder = orderId.trim().toLowerCase();",
+      "  if (!cleanedOrder) throw new Error('Order identifier is required');",
+      "  const orderKey = `${orderCtx.tenantId}:${cleanedOrder}`;",
+      "  const orderRows = orderStore.loadEntries(orderKey, orderCtx.maxRows);",
+      "  if (orderRows.length === 0) return { ok: false, key: orderKey, count: 0 };",
+      "  orderCtx.telemetry.record('order_verified', orderRows.length);",
+      "  return { ok: true, key: orderKey, count: orderRows.length };",
+      "}",
+    ].join("\n");
+    const flowB = [
+      "export function verifyInvoicePayload(invoiceId: string, invoiceStore: Store, invoiceCtx: Ctx) {",
+      "  const cleanedInvoice = invoiceId.trim().toLowerCase();",
+      "  if (!cleanedInvoice) throw new Error('Invoice identifier is required');",
+      "  const invoiceKey = `${invoiceCtx.tenantId}:${cleanedInvoice}`;",
+      "  const invoiceRows = invoiceStore.loadEntries(invoiceKey, invoiceCtx.maxRows);",
+      "  if (invoiceRows.length === 0) return { ok: false, key: invoiceKey, count: 0 };",
+      "  invoiceCtx.telemetry.record('invoice_verified', invoiceRows.length);",
+      "  return { ok: true, key: invoiceKey, count: invoiceRows.length };",
+      "}",
+    ].join("\n");
+    const root = repo(path.join(tempDir(), "structural"), {
+      "src/orders/verify.ts": flowA,
+      "src/invoices/verify.ts": flowB,
+      "src/shims/legacy.ts": "export { verifyOrderPayload } from '../orders/verify';\n",
+    });
+
+    const rendered = run(["--by-dir", "--limit", "1"], root);
+    expect(rendered.code).toBe(0);
+    expect(rendered.text).toContain("Directory hotspots:");
+    expect(rendered.text).toContain("... 2 more directories (raise --limit)");
+    expect(rendered.text).toContain("parametric-clone");
+    expect(rendered.text).toContain("Top parametric clones:");
+
+    const fullRendered = run(["--by-dir", "--limit", "0"], root);
+    expect(fullRendered.code).toBe(0);
+    expect(fullRendered.text).toContain("micro-file");
+    expect(fullRendered.text).toContain("re-export shim");
   }, 20_000);
 
   test("resolves multiple repository targets, refuses symlinked files and parent dirs, and reports listing failure", () => {

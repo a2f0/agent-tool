@@ -172,4 +172,156 @@ describe("deslop scan", () => {
       },
     ]);
   });
+
+  test("detects parametric clones with renamed identifiers while skipping exact duplicates and multi-line imports", () => {
+    const importsBlock = [
+      "import {",
+      "  alphaHelperName,",
+      "  betaHelperName,",
+      "  gammaHelperName,",
+      "  deltaHelperName,",
+      "  epsilonHelperName,",
+      "  zetaHelperName,",
+      "  etaHelperName,",
+      "  thetaHelperName,",
+      "} from './helpers';",
+    ].join("\n");
+    const docFlow = [
+      importsBlock,
+      "export function verifyDocumentBundle(documentId: string, docStore: DocStore, docContext: Context): DocumentResult {",
+      "  const trimmedDocId = documentId.trim().toLowerCase();",
+      "  if (!trimmedDocId) throw new Error('Document identifier must not be empty');",
+      "  const docKey = `${docContext.orgId}:${trimmedDocId}`;",
+      "  const docRows = docStore.loadPendingRecords(docKey, docContext.cursorLimit);",
+      "  if (docRows.length === 0) return { accepted: false, key: docKey, total: 0 };",
+      "  docContext.metrics.increment('document_bundle_verified', docRows.length);",
+      "  return { accepted: true, key: docKey, total: docRows.length };",
+      "}",
+    ].join("\n");
+    const containerFlow = [
+      importsBlock.replaceAll("HelperName", "OtherName"),
+      "export function verifyContainerBundle(containerId: string, boxStore: BoxStore, boxContext: Context): ContainerResult {",
+      "  const trimmedBoxId = containerId.trim().toLowerCase();",
+      "  if (!trimmedBoxId) throw new Error('Container identifier must not be empty');",
+      "  const boxKey = `${boxContext.orgId}:${trimmedBoxId}`;",
+      "  const boxRows = boxStore.loadPendingRecords(boxKey, boxContext.cursorLimit);",
+      "  if (boxRows.length === 0) return { accepted: false, key: boxKey, total: 0 };",
+      "  boxContext.metrics.increment('container_bundle_verified', boxRows.length);",
+      "  return { accepted: true, key: boxKey, total: boxRows.length };",
+      "}",
+    ].join("\n");
+
+    const { files, duplicates, parametricDuplicates } = scanSources([
+      { path: "src/doc.ts", text: docFlow, syntax: "c" },
+      { path: "src/box.ts", text: containerFlow, syntax: "c" },
+    ]);
+    expect(duplicates).toEqual([]);
+    expect(parametricDuplicates).toEqual([
+      {
+        lines: 8,
+        locations: [
+          { path: "src/doc.ts", start: 11, end: 18 },
+          { path: "src/box.ts", start: 11, end: 18 },
+        ],
+      },
+    ]);
+    expect(files.map(file => file.path)).toEqual(["src/box.ts", "src/doc.ts"]);
+    expect(files[0]!.signals).toEqual([
+      { kind: "parametric-clone", count: 8, lines: [11], details: ["src/doc.ts:11-18"] },
+    ]);
+
+    // Exact duplicates are not double-reported as parametric clones.
+    const exactOnly = scanSources([
+      { path: "src/e1.ts", text: docFlow, syntax: "c" },
+      { path: "src/e2.ts", text: docFlow, syntax: "c" },
+    ]);
+    expect(exactOnly.duplicates).toHaveLength(1);
+    expect(exactOnly.parametricDuplicates).toEqual([]);
+
+    // A long renamed clone containing a shorter identical sub-block is kept rather than dropped.
+    const sharedTail = [
+      "  const auditTimestamp = Date.now();",
+      "  const checksumHeader = computeCanonicalDigest(auditTimestamp, 'v1');",
+      "  if (!checksumHeader.startsWith('sha256:')) throw new Error('Invalid checksum header');",
+      "  const serializedPayload = JSON.stringify({ checksumHeader, auditTimestamp });",
+      "  const byteLength = Buffer.byteLength(serializedPayload, 'utf8');",
+      "  if (byteLength > 65536) throw new Error('Serialized payload exceeds limit');",
+    ].join("\n");
+    const mixedA = `${docFlow.slice(0, -1)}\n${sharedTail}\n  return { accepted: true, key: docKey, total: docRows.length };\n}`;
+    const mixedB = `${containerFlow.slice(0, -1)}\n${sharedTail}\n  return { accepted: true, key: boxKey, total: boxRows.length };\n}`;
+    const mixed = scanSources([
+      { path: "src/m1.ts", text: mixedA, syntax: "c" },
+      { path: "src/m2.ts", text: mixedB, syntax: "c" },
+    ]);
+    expect(mixed.duplicates).toHaveLength(1);
+    expect(mixed.parametricDuplicates).toHaveLength(1);
+    expect(mixed.parametricDuplicates[0]!.lines).toBeGreaterThanOrEqual(14);
+  });
+
+  test("flags single-caller micro-files (score 2) and non-index re-export shims (score 3) while ignoring barrels and multi-caller helpers", () => {
+    const sources = [
+      { path: "src/mod/index.ts", text: "export { runWork } from './worker';\n", syntax: "c" as const },
+      {
+        path: "src/mod/worker.ts",
+        text: [
+          "import { tinyOnce } from './tinyOnce';",
+          "import { shared } from './shared';",
+          "export function runWork(x: number) { return tinyOnce(shared(x)); }",
+        ].join("\n"),
+        syntax: "c" as const,
+      },
+      {
+        path: "src/mod/other.ts",
+        text: "import { shared } from './shared';\nexport const twice = (x: number) => shared(x) * 2;\n",
+        syntax: "c" as const,
+      },
+      { path: "src/mod/tinyOnce.ts", text: "export function tinyOnce(x: number) { return x + 1; }\n", syntax: "c" as const },
+      { path: "src/mod/shared.ts", text: "export function shared(x: number) { return x * 2; }\n", syntax: "c" as const },
+      { path: "src/mod/legacyShim.ts", text: "export { shared } from './shared';\n", syntax: "c" as const },
+      { path: "src/mod/worker.test.ts", text: "import { runWork } from './worker';\nexport const ok = runWork(1);\n", syntax: "c" as const },
+    ];
+
+    // At default minScore (3), only the re-export shim surfaces; single-caller micro-files score 2.
+    const defaultScan = scanSources(sources);
+    expect(defaultScan.files).toEqual([
+      {
+        path: "src/mod/legacyShim.ts",
+        score: 3,
+        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, re-export shim"] }],
+      },
+    ]);
+
+    const lowerScan = scanSources(sources, 2, true);
+    expect(lowerScan.files).toEqual([
+      {
+        path: "src/mod/legacyShim.ts",
+        score: 3,
+        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, re-export shim"] }],
+      },
+      {
+        path: "src/mod/tinyOnce.ts",
+        score: 2,
+        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, 1 relative importer (src/mod/worker.ts)"] }],
+      },
+    ]);
+    expect(lowerScan.directories).toEqual([
+      {
+        directory: "src/mod",
+        sourceFiles: 6,
+        sourceLines: 9,
+        testFiles: 1,
+        testLines: 2,
+        testRatio: 0.22,
+        candidateFiles: 2,
+        duplicateLines: 0,
+        parametricLines: 0,
+        microFiles: 2,
+        totalScore: 5,
+      },
+    ]);
+
+    // When tests are excluded, testRatio is null rather than 0.
+    const noTests = scanSources(sources.slice(0, 6), 3, false);
+    expect(noTests.directories[0]?.testRatio).toBeNull();
+  });
 });
