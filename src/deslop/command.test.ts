@@ -64,12 +64,13 @@ const SUPPRESSED = "// @ts-ignore 1\n// @ts-ignore 2\n// @ts-ignore 3\nexport co
 
 describe("agent-tool deslop", () => {
   test("parses options and rejects unknown or invalid ones", () => {
-    expect(parseOptions(["app", "--limit", "0", "--min-score", "5", "--include-tests", "--json"])).toEqual({
+    expect(parseOptions(["app", "--limit", "0", "--min-score", "5", "--include-tests", "--by-dir", "--json"])).toEqual({
       names: ["app"],
       json: true,
       limit: 0,
       minScore: 5,
       includeTests: true,
+      byDir: true,
     });
     expect(() => parseOptions(["--bogus"])).toThrow("Unknown option --bogus.");
     expect(() => parseOptions(["--limit"])).toThrow("--limit needs a value.");
@@ -124,6 +125,19 @@ describe("agent-tool deslop", () => {
     expect(rendered.text).toContain("Top duplicate blocks:");
     expect(rendered.text).toContain("src/a.ts:1-7 <-> src/b.ts:1-7");
     expect(rendered.text).toContain("deslopify-refactor skill");
+
+    const byDirText = run(["--by-dir", "--include-tests"], root);
+    expect(byDirText.code).toBe(0);
+    expect(byDirText.text).toContain("Directory hotspots:");
+    expect(byDirText.text).toContain("src");
+    const byDirJson = JSON.parse(run(["--by-dir", "--include-tests", "--json"], root).text).repos[0];
+    expect(byDirJson.directories).toHaveLength(1);
+    expect(byDirJson.directories[0]).toMatchObject({
+      directory: "src",
+      sourceFiles: 3,
+      testFiles: 1,
+      candidateFiles: 4,
+    });
   }, 20_000);
 
   test("resolves multiple repository targets, refuses symlinked files and parent dirs, and reports listing failure", () => {

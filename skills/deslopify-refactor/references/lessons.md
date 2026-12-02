@@ -5,6 +5,24 @@ PR to `a2f0/agent-tool` when a pass discovers a trap, false positive, or scanner
 improvement that future repositories need; keep repository-specific conventions
 in that repository's `AGENTS.md`.
 
+## Scale reduction with multi-wave campaigns and test-suite consolidation, not mega-PRs
+
+In `tearleads`, keeping single PRs focused avoided regressions, but stopping
+after one or two ~100-line source tweaks could not outrun feature growth in a
+1.5M-line monorepo where nearly half the code lived in tests and `test/helpers`
+and exact-line scanning missed parametric sibling clones. Separate PR size from
+campaign throughput: survey with `agent-tool deslop --by-dir --include-tests`,
+treat test-fixture consolidation as a first-class phase, and run multi-wave
+campaigns over disjoint slices so each PR stays reviewable while cumulative
+reductions scale.
+
+## Skip multi-line import blocks when scanning for clones
+
+Single-line `import` filters miss the inner identifier lines of multi-line
+`import { ... } from ...` statements, creating noisy clone matches across
+unrelated modules. `agent-tool deslop` skips complete multi-line import and
+re-export blocks before computing both exact and parametric clone windows.
+
 ## Do not commit a running ledger into the target repository
 
 Early passes in `tearleads` maintained `.codex/deslopify-ledger.md` inside the
