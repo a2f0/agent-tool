@@ -37,7 +37,7 @@ Splitting `tearleads` `packages/client-sdk` one module or lever per PR (20
 file-split PRs, each cleanly reviewed) landed smoothly, whereas a 258-file
 package-wide `packages/app` PR hid two infinite-render loops and two Major
 closure/scoping regressions until independent cross-agent review caught them.
-Aim for one theme or module (~600 lines) per PR.
+Aim for one theme or module (~600–1,200 lines) per PR.
 
 ## Independent review catches subtle lifecycle and closure regressions
 

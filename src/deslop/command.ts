@@ -58,7 +58,7 @@ repository holding each named path.
   --limit N         files, directories, and clone clusters listed per repository (default 25; 0 lists all)
   --min-score N     skip files scoring below N (default 3)
   --include-tests   include test and fixture files (skipped by default)
-  --by-dir          include directory-level hotspot and test/source ratio rankings
+  --by-dir          include directory-level hotspot rankings and test/source ratios
   --json            JSON output for agents`;
 
 function count(flag: string, value: string | undefined): number {
@@ -174,7 +174,7 @@ export function scanRepository(
     sources.push({ path: file, text, syntax });
   }
 
-  const { files, duplicates, parametricDuplicates, directories } = scanSources(sources, options.minScore);
+  const { files, duplicates, parametricDuplicates, directories } = scanSources(sources, options.minScore, options.includeTests);
   const shownFiles = options.limit === 0 ? files : files.slice(0, options.limit);
   const shownDuplicates = options.limit === 0 ? duplicates : duplicates.slice(0, options.limit);
   const shownParametric = options.limit === 0 ? parametricDuplicates : parametricDuplicates.slice(0, options.limit);

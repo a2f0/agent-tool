@@ -181,7 +181,8 @@ increase **wave throughput** rather than PR size:
     LOC delta).
   - Candidates inspected and left alone or deferred, with reasons.
   - For multi-PR campaigns, track the remaining backlog in a GitHub issue via
-    [open-issue](../open-issue/SKILL.md).
+    [open-issue](../open-issue/SKILL.md) (when explicitly requested) or in the
+    campaign summary report.
 - **Make the skill self-improving**:
   - When a pass uncovers a repository-specific idiom, trap, or file-budget
     constraint, record it in that repository's `AGENTS.md` or an inline comment

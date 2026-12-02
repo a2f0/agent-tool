@@ -237,11 +237,30 @@ describe("deslop scan", () => {
     ]);
     expect(exactOnly.duplicates).toHaveLength(1);
     expect(exactOnly.parametricDuplicates).toEqual([]);
+
+    // A long renamed clone containing a shorter identical sub-block is kept rather than dropped.
+    const sharedTail = [
+      "  const auditTimestamp = Date.now();",
+      "  const checksumHeader = computeCanonicalDigest(auditTimestamp, 'v1');",
+      "  if (!checksumHeader.startsWith('sha256:')) throw new Error('Invalid checksum header');",
+      "  const serializedPayload = JSON.stringify({ checksumHeader, auditTimestamp });",
+      "  const byteLength = Buffer.byteLength(serializedPayload, 'utf8');",
+      "  if (byteLength > 65536) throw new Error('Serialized payload exceeds limit');",
+    ].join("\n");
+    const mixedA = `${docFlow.slice(0, -1)}\n${sharedTail}\n  return { accepted: true, key: docKey, total: docRows.length };\n}`;
+    const mixedB = `${containerFlow.slice(0, -1)}\n${sharedTail}\n  return { accepted: true, key: boxKey, total: boxRows.length };\n}`;
+    const mixed = scanSources([
+      { path: "src/m1.ts", text: mixedA, syntax: "c" },
+      { path: "src/m2.ts", text: mixedB, syntax: "c" },
+    ]);
+    expect(mixed.duplicates).toHaveLength(1);
+    expect(mixed.parametricDuplicates).toHaveLength(1);
+    expect(mixed.parametricDuplicates[0]!.lines).toBeGreaterThanOrEqual(14);
   });
 
-  test("flags single-caller micro-files and non-index re-export shims while ignoring barrels and multi-caller helpers", () => {
-    const { files, directories } = scanSources([
-      { path: "src/mod/index.ts", text: "export { runWork } from './worker';\n", syntax: "c" },
+  test("flags single-caller micro-files (score 2) and non-index re-export shims (score 3) while ignoring barrels and multi-caller helpers", () => {
+    const sources = [
+      { path: "src/mod/index.ts", text: "export { runWork } from './worker';\n", syntax: "c" as const },
       {
         path: "src/mod/worker.ts",
         text: [
@@ -249,20 +268,31 @@ describe("deslop scan", () => {
           "import { shared } from './shared';",
           "export function runWork(x: number) { return tinyOnce(shared(x)); }",
         ].join("\n"),
-        syntax: "c",
+        syntax: "c" as const,
       },
       {
         path: "src/mod/other.ts",
         text: "import { shared } from './shared';\nexport const twice = (x: number) => shared(x) * 2;\n",
-        syntax: "c",
+        syntax: "c" as const,
       },
-      { path: "src/mod/tinyOnce.ts", text: "export function tinyOnce(x: number) { return x + 1; }\n", syntax: "c" },
-      { path: "src/mod/shared.ts", text: "export function shared(x: number) { return x * 2; }\n", syntax: "c" },
-      { path: "src/mod/legacyShim.ts", text: "export { shared } from './shared';\n", syntax: "c" },
-      { path: "src/mod/worker.test.ts", text: "import { runWork } from './worker';\nexport const ok = runWork(1);\n", syntax: "c" },
+      { path: "src/mod/tinyOnce.ts", text: "export function tinyOnce(x: number) { return x + 1; }\n", syntax: "c" as const },
+      { path: "src/mod/shared.ts", text: "export function shared(x: number) { return x * 2; }\n", syntax: "c" as const },
+      { path: "src/mod/legacyShim.ts", text: "export { shared } from './shared';\n", syntax: "c" as const },
+      { path: "src/mod/worker.test.ts", text: "import { runWork } from './worker';\nexport const ok = runWork(1);\n", syntax: "c" as const },
+    ];
+
+    // At default minScore (3), only the re-export shim surfaces; single-caller micro-files score 2.
+    const defaultScan = scanSources(sources);
+    expect(defaultScan.files).toEqual([
+      {
+        path: "src/mod/legacyShim.ts",
+        score: 3,
+        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, re-export shim"] }],
+      },
     ]);
 
-    expect(files).toEqual([
+    const lowerScan = scanSources(sources, 2, true);
+    expect(lowerScan.files).toEqual([
       {
         path: "src/mod/legacyShim.ts",
         score: 3,
@@ -270,11 +300,11 @@ describe("deslop scan", () => {
       },
       {
         path: "src/mod/tinyOnce.ts",
-        score: 3,
-        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, sole caller src/mod/worker.ts"] }],
+        score: 2,
+        signals: [{ kind: "micro-file", count: 1, lines: [1], details: ["1 lines, 1 relative importer (src/mod/worker.ts)"] }],
       },
     ]);
-    expect(directories).toEqual([
+    expect(lowerScan.directories).toEqual([
       {
         directory: "src/mod",
         sourceFiles: 6,
@@ -286,8 +316,12 @@ describe("deslop scan", () => {
         duplicateLines: 0,
         parametricLines: 0,
         microFiles: 2,
-        totalScore: 6,
+        totalScore: 5,
       },
     ]);
+
+    // When tests are excluded, testRatio is null rather than 0.
+    const noTests = scanSources(sources.slice(0, 6), 3, false);
+    expect(noTests.directories[0]?.testRatio).toBeNull();
   });
 });

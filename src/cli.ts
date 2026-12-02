@@ -101,7 +101,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]  Run the screenshots script under the store lock and record it
   graph check                           Import cycles and layer violations per agent-tool.json
   deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]
-                                        Rank files by simplification leads (duplicates, size, wrappers, suppressions)
+                                        Rank files and directories by simplification leads (duplicates, parametric clones, size, wrappers, micro-files, suppressions)
   state-machines [path...] [--limit N] [--min-score N] [--json]  Rank files that look like implicit state machines
   seo probe [--page|--headers|--links|--sitemap] <host> [path...]  Live search and preview metadata of a site
   space [checkout-or-path...] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]

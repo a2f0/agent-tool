@@ -138,6 +138,52 @@ describe("agent-tool deslop", () => {
       testFiles: 1,
       candidateFiles: 4,
     });
+
+    const byDirNoTests = run(["--by-dir"], root);
+    expect(byDirNoTests.text).toContain("ratio:        -");
+    expect(JSON.parse(run(["--by-dir", "--json"], root).text).repos[0].directories[0].testRatio).toBeNull();
+  }, 20_000);
+
+  test("renders parametric clones, micro-file leads, and directory truncation", () => {
+    const flowA = [
+      "export function verifyOrderPayload(orderId: string, orderStore: Store, orderCtx: Ctx) {",
+      "  const cleanedOrder = orderId.trim().toLowerCase();",
+      "  if (!cleanedOrder) throw new Error('Order identifier is required');",
+      "  const orderKey = `${orderCtx.tenantId}:${cleanedOrder}`;",
+      "  const orderRows = orderStore.loadEntries(orderKey, orderCtx.maxRows);",
+      "  if (orderRows.length === 0) return { ok: false, key: orderKey, count: 0 };",
+      "  orderCtx.telemetry.record('order_verified', orderRows.length);",
+      "  return { ok: true, key: orderKey, count: orderRows.length };",
+      "}",
+    ].join("\n");
+    const flowB = [
+      "export function verifyInvoicePayload(invoiceId: string, invoiceStore: Store, invoiceCtx: Ctx) {",
+      "  const cleanedInvoice = invoiceId.trim().toLowerCase();",
+      "  if (!cleanedInvoice) throw new Error('Invoice identifier is required');",
+      "  const invoiceKey = `${invoiceCtx.tenantId}:${cleanedInvoice}`;",
+      "  const invoiceRows = invoiceStore.loadEntries(invoiceKey, invoiceCtx.maxRows);",
+      "  if (invoiceRows.length === 0) return { ok: false, key: invoiceKey, count: 0 };",
+      "  invoiceCtx.telemetry.record('invoice_verified', invoiceRows.length);",
+      "  return { ok: true, key: invoiceKey, count: invoiceRows.length };",
+      "}",
+    ].join("\n");
+    const root = repo(path.join(tempDir(), "structural"), {
+      "src/orders/verify.ts": flowA,
+      "src/invoices/verify.ts": flowB,
+      "src/shims/legacy.ts": "export { verifyOrderPayload } from '../orders/verify';\n",
+    });
+
+    const rendered = run(["--by-dir", "--limit", "1"], root);
+    expect(rendered.code).toBe(0);
+    expect(rendered.text).toContain("Directory hotspots:");
+    expect(rendered.text).toContain("... 2 more directories (raise --limit)");
+    expect(rendered.text).toContain("parametric-clone");
+    expect(rendered.text).toContain("Top parametric clones:");
+
+    const fullRendered = run(["--by-dir", "--limit", "0"], root);
+    expect(fullRendered.code).toBe(0);
+    expect(fullRendered.text).toContain("micro-file");
+    expect(fullRendered.text).toContain("re-export shim");
   }, 20_000);
 
   test("resolves multiple repository targets, refuses symlinked files and parent dirs, and reports listing failure", () => {

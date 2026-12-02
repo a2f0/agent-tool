@@ -1,7 +1,9 @@
 /**
- * Structural simplification detectors for `agent-tool deslop`:
+ * Structural simplification detectors and shared clone-span aggregation for
+ * `agent-tool deslop`:
+ * - shared pair expansion, diagonal merging, and per-file clone summaries
  * - parametric clones (identical token structure with renamed identifiers/literals)
- * - over-fragmented single-caller micro-files and non-index re-export shims
+ * - over-fragmented micro-files (1 relative importer or non-index re-export shims)
  * - directory-level hotspot rollups (duplication, candidate scores, and test/source ratios)
  */
 import path from "node:path";
@@ -52,6 +54,11 @@ export interface NormalizedLine {
   readonly text: string;
 }
 
+export interface CloneOccurrence {
+  readonly fileIndex: number;
+  readonly normIndex: number;
+}
+
 export interface DuplicateSpan {
   readonly fileA: number;
   readonly normStartA: number;
@@ -69,6 +76,7 @@ export interface FileDuplicateSummary {
 
 export interface MicroFileLead {
   readonly codeLines: number;
+  readonly isReexportShim: boolean;
   readonly detail: string;
 }
 
@@ -91,6 +99,153 @@ const PARAMETRIC_MIN_CHARS = 220;
 const PARAMETRIC_MAX_OCCURRENCES = 12;
 export const MICRO_FILE_MAX_LINES = 35;
 const REEXPORT_SHIM_MAX_LINES = 15;
+
+export function rangesOverlap(startA: number, endA: number, startB: number, endB: number): boolean {
+  return startA <= endB && startB <= endA;
+}
+
+/**
+ * Expands bucketed window occurrences into merged diagonal spans, keeps the
+ * longest non-overlapping spans per file pair, and aggregates per-file
+ * duplicate summaries and sorted clone clusters.
+ */
+export function collectAndSummarizeClones(
+  sources: ScannedSource[],
+  normalizedByFile: NormalizedLine[][],
+  buckets: Map<string, CloneOccurrence[] | null>,
+  windowSize: number,
+  shouldSkipSpan?: (span: DuplicateSpan) => boolean,
+): { perFile: Map<number, FileDuplicateSummary>; clusters: DuplicateCluster[]; spans: DuplicateSpan[] } {
+  const pairStarts = new Map<string, Array<{ a: number; b: number }>>();
+  for (const occurrences of buckets.values()) {
+    if (!occurrences || occurrences.length < 2) continue;
+    for (let i = 0; i < occurrences.length; i++) {
+      for (let j = i + 1; j < occurrences.length; j++) {
+        const first = occurrences[i]!;
+        const second = occurrences[j]!;
+        if (first.fileIndex === second.fileIndex && second.normIndex - first.normIndex < windowSize) continue;
+        const key = `${first.fileIndex}:${second.fileIndex}`;
+        const list = pairStarts.get(key);
+        const item = { a: first.normIndex, b: second.normIndex };
+        if (list) list.push(item);
+        else pairStarts.set(key, [item]);
+      }
+    }
+  }
+
+  const rawSpans: DuplicateSpan[] = [];
+  for (const [pairKey, matches] of pairStarts) {
+    const [fileA, fileB] = pairKey.split(":").map(Number) as [number, number];
+    const byDiag = new Map<number, number[]>();
+    for (const { a, b } of matches) {
+      const diag = b - a;
+      const list = byDiag.get(diag);
+      if (list) list.push(a);
+      else byDiag.set(diag, [a]);
+    }
+    for (const [diag, starts] of byDiag) {
+      starts.sort((x, y) => x - y);
+      let runStart = starts[0]!;
+      let runEnd = runStart + windowSize - 1;
+      for (let i = 1; i < starts.length; i++) {
+        const next = starts[i]!;
+        const candidateEnd = Math.max(runEnd, next + windowSize - 1);
+        if (next <= runEnd + 1 && (fileA !== fileB || candidateEnd < runStart + diag)) {
+          runEnd = candidateEnd;
+        } else {
+          if (fileA !== fileB || runEnd < runStart + diag) {
+            rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
+          }
+          runStart = next;
+          runEnd = next + windowSize - 1;
+        }
+      }
+      if (fileA !== fileB || runEnd < runStart + diag) {
+        rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
+      }
+    }
+  }
+
+  rawSpans.sort(
+    (x, y) =>
+      y.normEndA - y.normStartA - (x.normEndA - x.normStartA) ||
+      x.fileA - y.fileA ||
+      x.fileB - y.fileB ||
+      x.normStartA - y.normStartA ||
+      x.normStartB - y.normStartB,
+  );
+
+  const acceptedByPair = new Map<string, DuplicateSpan[]>();
+  const spans: DuplicateSpan[] = [];
+  for (const span of rawSpans) {
+    if (shouldSkipSpan?.(span)) continue;
+    const key = `${span.fileA}:${span.fileB}`;
+    const accepted = acceptedByPair.get(key) ?? [];
+    const redundant = accepted.some(
+      kept =>
+        rangesOverlap(span.normStartA, span.normEndA, kept.normStartA, kept.normEndA) &&
+        rangesOverlap(span.normStartB, span.normEndB, kept.normStartB, kept.normEndB),
+    );
+    if (redundant) continue;
+    accepted.push(span);
+    acceptedByPair.set(key, accepted);
+    spans.push(span);
+  }
+
+  const fileLineSets = new Map<number, Set<number>>();
+  const fileStarts = new Map<number, Set<number>>();
+  const filePeers = new Map<number, Set<string>>();
+  const clusters: DuplicateCluster[] = [];
+
+  const record = (fileIndex: number, normStart: number, normEnd: number, peerIndex: number, peerStart: number, peerEnd: number) => {
+    const norm = normalizedByFile[fileIndex]!;
+    const peerNorm = normalizedByFile[peerIndex]!;
+    const covered = fileLineSets.get(fileIndex) ?? new Set<number>();
+    for (let i = normStart; i <= normEnd; i++) covered.add(norm[i]!.line);
+    fileLineSets.set(fileIndex, covered);
+    const starts = fileStarts.get(fileIndex) ?? new Set<number>();
+    starts.add(norm[normStart]!.line);
+    fileStarts.set(fileIndex, starts);
+    const peers = filePeers.get(fileIndex) ?? new Set<string>();
+    const peerLabel = peerIndex === fileIndex
+      ? `self:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`
+      : `${sources[peerIndex]!.path}:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`;
+    peers.add(peerLabel);
+    filePeers.set(fileIndex, peers);
+  };
+
+  for (const span of spans) {
+    const normA = normalizedByFile[span.fileA]!;
+    const normB = normalizedByFile[span.fileB]!;
+    const count = span.normEndA - span.normStartA + 1;
+    record(span.fileA, span.normStartA, span.normEndA, span.fileB, span.normStartB, span.normEndB);
+    record(span.fileB, span.normStartB, span.normEndB, span.fileA, span.normStartA, span.normEndA);
+    clusters.push({
+      lines: count,
+      locations: [
+        { path: sources[span.fileA]!.path, start: normA[span.normStartA]!.line, end: normA[span.normEndA]!.line },
+        { path: sources[span.fileB]!.path, start: normB[span.normStartB]!.line, end: normB[span.normEndB]!.line },
+      ],
+    });
+  }
+
+  const perFile = new Map<number, FileDuplicateSummary>();
+  for (const [fileIndex, covered] of fileLineSets) {
+    perFile.set(fileIndex, {
+      duplicatedLines: covered.size,
+      startLines: [...(fileStarts.get(fileIndex) ?? [])].sort((a, b) => a - b),
+      peers: [...(filePeers.get(fileIndex) ?? [])].sort().slice(0, 5),
+    });
+  }
+
+  clusters.sort(
+    (a, b) =>
+      b.lines - a.lines ||
+      a.locations[0]!.path.localeCompare(b.locations[0]!.path) ||
+      a.locations[0]!.start - b.locations[0]!.start,
+  );
+  return { perFile, clusters, spans };
+}
 
 const PRESERVED_KEYWORDS = new Set([
   "abstract",
@@ -181,18 +336,13 @@ const PRESERVED_KEYWORDS = new Set([
   "yield",
 ]);
 
-interface StructuralToken {
-  readonly kind: "fixed" | "ident";
-  readonly value: string;
-}
-
 /**
- * Tokenizes one comment-stripped line in linear time, replacing string and
- * numeric literals with placeholders while tagging non-keyword identifiers so a
- * multi-line window can alpha-rename them consistently.
+ * Compact per-line token encoding: fixed tokens are prefixed with `=` and
+ * non-keyword identifiers are prefixed with `~` so window alpha-renaming avoids
+ * per-token object allocations.
  */
-function tokenizeStructuralLine(line: string, syntax: "c" | "hash"): StructuralToken[] {
-  const tokens: StructuralToken[] = [];
+function tokenizeStructuralLine(line: string, syntax: "c" | "hash"): string[] {
+  const tokens: string[] = [];
   let i = 0;
   while (i < line.length) {
     const ch = line[i]!;
@@ -213,13 +363,13 @@ function tokenizeStructuralLine(line: string, syntax: "c" | "hash"): StructuralT
           i++;
         }
       }
-      tokens.push({ kind: "fixed", value: "$S" });
+      tokens.push("=$S");
       continue;
     }
     if (ch >= "0" && ch <= "9") {
       i++;
       while (i < line.length && /[0-9A-Fa-fxXbBoO_.]/.test(line[i]!)) i++;
-      tokens.push({ kind: "fixed", value: "$N" });
+      tokens.push("=$N");
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -227,13 +377,12 @@ function tokenizeStructuralLine(line: string, syntax: "c" | "hash"): StructuralT
       i++;
       while (i < line.length && /[\w$]/.test(line[i]!)) i++;
       const word = line.slice(start, i);
-      if (PRESERVED_KEYWORDS.has(word)) tokens.push({ kind: "fixed", value: word });
-      else tokens.push({ kind: "ident", value: word });
+      tokens.push(PRESERVED_KEYWORDS.has(word) ? `=${word}` : `~${word}`);
       continue;
     }
     const three = line.slice(i, i + 3);
     if (three === "===" || three === "!==" || three === "..." || three === ">>>" || three === "**=") {
-      tokens.push({ kind: "fixed", value: three });
+      tokens.push(`=${three}`);
       i += 3;
       continue;
     }
@@ -255,17 +404,17 @@ function tokenizeStructuralLine(line: string, syntax: "c" | "hash"): StructuralT
       two === "::" ||
       two === "->"
     ) {
-      tokens.push({ kind: "fixed", value: two });
+      tokens.push(`=${two}`);
       i += 2;
       continue;
     }
-    tokens.push({ kind: "fixed", value: ch });
+    tokens.push(`=${ch}`);
     i++;
   }
   return tokens;
 }
 
-function windowFingerprint(tokenizedLines: StructuralToken[][], start: number): { key: string; distinctLines: number; distinctIdents: number } {
+function windowFingerprint(tokenizedLines: string[][], start: number): { key: string; distinctLines: number; distinctIdents: number } {
   const identMap = new Map<string, string>();
   let nextId = 0;
   const rendered: string[] = [];
@@ -274,13 +423,14 @@ function windowFingerprint(tokenizedLines: StructuralToken[][], start: number): 
     const lineTokens = tokenizedLines[start + offset]!;
     const parts: string[] = [];
     for (const token of lineTokens) {
-      if (token.kind === "fixed") {
-        parts.push(token.value);
+      if (token.startsWith("=")) {
+        parts.push(token.slice(1));
       } else {
-        let mapped = identMap.get(token.value);
+        const name = token.slice(1);
+        let mapped = identMap.get(name);
         if (!mapped) {
           mapped = `$${nextId++}`;
-          identMap.set(token.value, mapped);
+          identMap.set(name, mapped);
         }
         parts.push(mapped);
       }
@@ -290,10 +440,6 @@ function windowFingerprint(tokenizedLines: StructuralToken[][], start: number): 
     distinct.add(lineText);
   }
   return { key: rendered.join("\n"), distinctLines: distinct.size, distinctIdents: identMap.size };
-}
-
-function rangesOverlap(startA: number, endA: number, startB: number, endB: number): boolean {
-  return startA <= endB && startB <= endA;
 }
 
 function isTextuallyIdentical(
@@ -310,9 +456,29 @@ function isTextuallyIdentical(
 }
 
 /**
+ * Counts how many lines of `span` are not already covered by exact duplicate
+ * spans on the same file pair, so a long renamed clone containing a short
+ * identical sub-block is kept rather than dropped.
+ */
+function uncoveredLinesCount(span: DuplicateSpan, exactSpans: DuplicateSpan[] | undefined): number {
+  const total = span.normEndA - span.normStartA + 1;
+  if (!exactSpans || exactSpans.length === 0) return total;
+  let uncovered = 0;
+  for (let offset = 0; offset < total; offset++) {
+    const posA = span.normStartA + offset;
+    const posB = span.normStartB + offset;
+    const covered = exactSpans.some(
+      kept => posA >= kept.normStartA && posA <= kept.normEndA && posB >= kept.normStartB && posB <= kept.normEndB,
+    );
+    if (!covered) uncovered++;
+  }
+  return uncovered;
+}
+
+/**
  * Finds structurally identical multi-line blocks whose identifiers or literals
- * differ (alpha-renamed per window), skipping any span already covered by an
- * exact `duplicate-block` on the same file pair.
+ * differ (alpha-renamed per window), skipping spans already covered by exact
+ * `duplicate-block` matches on the same file pair.
  */
 export function findParametricClones(
   sources: ScannedSource[],
@@ -331,7 +497,7 @@ export function findParametricClones(
     normalizedByFile[fileIndex]!.map(entry => tokenizeStructuralLine(entry.text, source.syntax)),
   );
 
-  const buckets = new Map<string, Array<{ fileIndex: number; normIndex: number }> | null>();
+  const buckets = new Map<string, CloneOccurrence[] | null>();
   for (let fileIndex = 0; fileIndex < normalizedByFile.length; fileIndex++) {
     const lines = normalizedByFile[fileIndex]!;
     const tokenized = tokenizedByFile[fileIndex]!;
@@ -355,147 +521,18 @@ export function findParametricClones(
     }
   }
 
-  const pairStarts = new Map<string, Array<{ a: number; b: number }>>();
-  for (const occurrences of buckets.values()) {
-    if (!occurrences || occurrences.length < 2) continue;
-    for (let i = 0; i < occurrences.length; i++) {
-      for (let j = i + 1; j < occurrences.length; j++) {
-        const first = occurrences[i]!;
-        const second = occurrences[j]!;
-        if (first.fileIndex === second.fileIndex && second.normIndex - first.normIndex < PARAMETRIC_WINDOW) continue;
-        const key = `${first.fileIndex}:${second.fileIndex}`;
-        const list = pairStarts.get(key);
-        const item = { a: first.normIndex, b: second.normIndex };
-        if (list) list.push(item);
-        else pairStarts.set(key, [item]);
-      }
-    }
-  }
-
-  const rawSpans: DuplicateSpan[] = [];
-  for (const [pairKey, matches] of pairStarts) {
-    const [fileA, fileB] = pairKey.split(":").map(Number) as [number, number];
-    const byDiag = new Map<number, number[]>();
-    for (const { a, b } of matches) {
-      const diag = b - a;
-      const list = byDiag.get(diag);
-      if (list) list.push(a);
-      else byDiag.set(diag, [a]);
-    }
-    for (const [diag, starts] of byDiag) {
-      starts.sort((x, y) => x - y);
-      let runStart = starts[0]!;
-      let runEnd = runStart + PARAMETRIC_WINDOW - 1;
-      for (let i = 1; i < starts.length; i++) {
-        const next = starts[i]!;
-        const candidateEnd = Math.max(runEnd, next + PARAMETRIC_WINDOW - 1);
-        if (next <= runEnd + 1 && (fileA !== fileB || candidateEnd < runStart + diag)) {
-          runEnd = candidateEnd;
-        } else {
-          if (fileA !== fileB || runEnd < runStart + diag) {
-            rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
-          }
-          runStart = next;
-          runEnd = next + PARAMETRIC_WINDOW - 1;
-        }
-      }
-      if (fileA !== fileB || runEnd < runStart + diag) {
-        rawSpans.push({ fileA, normStartA: runStart, normEndA: runEnd, fileB, normStartB: runStart + diag, normEndB: runEnd + diag });
-      }
-    }
-  }
-
-  rawSpans.sort(
-    (x, y) =>
-      y.normEndA - y.normStartA - (x.normEndA - x.normStartA) ||
-      x.fileA - y.fileA ||
-      x.fileB - y.fileB ||
-      x.normStartA - y.normStartA ||
-      x.normStartB - y.normStartB,
-  );
-
-  const acceptedByPair = new Map<string, DuplicateSpan[]>();
-  const spans: DuplicateSpan[] = [];
-  for (const span of rawSpans) {
-    const normA = normalizedByFile[span.fileA]!;
-    const normB = normalizedByFile[span.fileB]!;
-    if (isTextuallyIdentical(normA, span.normStartA, span.normEndA, normB, span.normStartB)) continue;
-
-    const key = `${span.fileA}:${span.fileB}`;
-    const exact = exactByPair.get(key);
-    if (
-      exact?.some(
-        kept =>
-          rangesOverlap(span.normStartA, span.normEndA, kept.normStartA, kept.normEndA) &&
-          rangesOverlap(span.normStartB, span.normEndB, kept.normStartB, kept.normEndB),
-      )
-    ) {
-      continue;
-    }
-
-    const accepted = acceptedByPair.get(key) ?? [];
-    const redundant = accepted.some(
-      kept =>
-        rangesOverlap(span.normStartA, span.normEndA, kept.normStartA, kept.normEndA) &&
-        rangesOverlap(span.normStartB, span.normEndB, kept.normStartB, kept.normEndB),
-    );
-    if (redundant) continue;
-    accepted.push(span);
-    acceptedByPair.set(key, accepted);
-    spans.push(span);
-  }
-
-  const fileLineSets = new Map<number, Set<number>>();
-  const fileStarts = new Map<number, Set<number>>();
-  const filePeers = new Map<number, Set<string>>();
-  const clusters: DuplicateCluster[] = [];
-
-  const record = (fileIndex: number, normStart: number, normEnd: number, peerIndex: number, peerStart: number, peerEnd: number) => {
-    const norm = normalizedByFile[fileIndex]!;
-    const peerNorm = normalizedByFile[peerIndex]!;
-    const covered = fileLineSets.get(fileIndex) ?? new Set<number>();
-    for (let i = normStart; i <= normEnd; i++) covered.add(norm[i]!.line);
-    fileLineSets.set(fileIndex, covered);
-    const starts = fileStarts.get(fileIndex) ?? new Set<number>();
-    starts.add(norm[normStart]!.line);
-    fileStarts.set(fileIndex, starts);
-    const peers = filePeers.get(fileIndex) ?? new Set<string>();
-    const peerLabel = peerIndex === fileIndex
-      ? `self:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`
-      : `${sources[peerIndex]!.path}:${peerNorm[peerStart]!.line}-${peerNorm[peerEnd]!.line}`;
-    peers.add(peerLabel);
-    filePeers.set(fileIndex, peers);
-  };
-
-  for (const span of spans) {
-    const normA = normalizedByFile[span.fileA]!;
-    const normB = normalizedByFile[span.fileB]!;
-    const count = span.normEndA - span.normStartA + 1;
-    record(span.fileA, span.normStartA, span.normEndA, span.fileB, span.normStartB, span.normEndB);
-    record(span.fileB, span.normStartB, span.normEndB, span.fileA, span.normStartA, span.normEndA);
-    clusters.push({
-      lines: count,
-      locations: [
-        { path: sources[span.fileA]!.path, start: normA[span.normStartA]!.line, end: normA[span.normEndA]!.line },
-        { path: sources[span.fileB]!.path, start: normB[span.normStartB]!.line, end: normB[span.normEndB]!.line },
-      ],
-    });
-  }
-
-  const perFile = new Map<number, FileDuplicateSummary>();
-  for (const [fileIndex, covered] of fileLineSets) {
-    perFile.set(fileIndex, {
-      duplicatedLines: covered.size,
-      startLines: [...(fileStarts.get(fileIndex) ?? [])].sort((a, b) => a - b),
-      peers: [...(filePeers.get(fileIndex) ?? [])].sort().slice(0, 5),
-    });
-  }
-
-  clusters.sort(
-    (a, b) =>
-      b.lines - a.lines ||
-      a.locations[0]!.path.localeCompare(b.locations[0]!.path) ||
-      a.locations[0]!.start - b.locations[0]!.start,
+  const { perFile, clusters } = collectAndSummarizeClones(
+    sources,
+    normalizedByFile,
+    buckets,
+    PARAMETRIC_WINDOW,
+    span => {
+      const normA = normalizedByFile[span.fileA]!;
+      const normB = normalizedByFile[span.fileB]!;
+      if (isTextuallyIdentical(normA, span.normStartA, span.normEndA, normB, span.normStartB)) return true;
+      const exact = exactByPair.get(`${span.fileA}:${span.fileB}`);
+      return uncoveredLinesCount(span, exact) < PARAMETRIC_WINDOW;
+    },
   );
   return { perFile, clusters };
 }
@@ -535,7 +572,8 @@ function isPureReexportShim(stripped: string[]): boolean {
 /**
  * Flags over-fragmented production micro-files: tiny JS/TS modules (<= 35 code
  * lines, excluding entrypoints/barrels/type files and tests) that have exactly
- * one non-test caller in the scanned tree, or non-index pure re-export shims.
+ * one relative importer in the scanned JS/TS tree (excluding `index.*` barrels),
+ * or non-index pure re-export shims.
  */
 export function findMicroFiles(
   sources: ScannedSource[],
@@ -574,7 +612,7 @@ export function findMicroFiles(
     if (lines === 0 || lines > MICRO_FILE_MAX_LINES) continue;
 
     if (isPureReexportShim(strippedByFile[index]!)) {
-      leads.set(index, { codeLines: lines, detail: `${lines} lines, re-export shim` });
+      leads.set(index, { codeLines: lines, isReexportShim: true, detail: `${lines} lines, re-export shim` });
       continue;
     }
 
@@ -582,7 +620,7 @@ export function findMicroFiles(
     if (callers && callers.size === 1) {
       const soleCaller = [...callers][0]!;
       if (!/^index\.[^.]+$/i.test(path.posix.basename(soleCaller))) {
-        leads.set(index, { codeLines: lines, detail: `${lines} lines, sole caller ${soleCaller}` });
+        leads.set(index, { codeLines: lines, isReexportShim: false, detail: `${lines} lines, 1 relative importer (${soleCaller})` });
       }
     }
   }
@@ -591,13 +629,15 @@ export function findMicroFiles(
 
 /**
  * Rolls up per-file metrics and candidate signals by parent directory to expose
- * duplication clusters, over-fragmented modules, and high test-to-source hotspots.
+ * duplication clusters, over-fragmented modules, and test-to-source ratios when
+ * tests are included in the scan.
  */
 export function summarizeDirectories(
   sources: ScannedSource[],
   codeLineCounts: number[],
   reports: DeslopFileReport[],
   isTestPath: (file: string) => boolean,
+  includeTests: boolean,
 ): DeslopDirectoryReport[] {
   const reportByPath = new Map(reports.map(report => [report.path, report]));
   const buckets = new Map<
@@ -655,7 +695,7 @@ export function summarizeDirectories(
   const summaries: DeslopDirectoryReport[] = [];
   for (const [directory, entry] of buckets) {
     if (entry.candidateFiles === 0 && entry.testLines < 200) continue;
-    const testRatio = entry.sourceLines > 0
+    const testRatio = includeTests && entry.sourceLines > 0
       ? Math.round((entry.testLines / entry.sourceLines) * 100) / 100
       : null;
     summaries.push({ directory, ...entry, testRatio });
