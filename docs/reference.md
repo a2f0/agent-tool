@@ -870,8 +870,9 @@ cannot hide text from the diff, and content decides what is binary: a changed
 path with a blob on either side holding a NUL byte in its first 8000 bytes,
 Git's own test, is left out of the patch and listed after it with its status,
 and each side's kind, size, and blob or submodule commit; text or a submodule
-commit that replaces binary content follows as a new file. A committed image
-cannot exhaust the reviewer's prompt. Snapshots are
+commit that replaces binary content follows as a new file. Committed images
+and other binary assets stay out of the reviewer's prompt; a file whose first
+NUL comes later is text by Git's test and is patched in full. Snapshots are
 cleaned up, output must end in a verdict, and an incomplete but successful run
 is retried once. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a

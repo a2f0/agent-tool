@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -236,6 +237,32 @@ describe("withPinnedReviewInput", () => {
       expect(input.diff).toMatch(
         /diff --git a\/converted\.bin b\/converted\.bin\nnew file mode 100644\n[^]*\+now text$/,
       );
+    });
+  });
+
+  test("patches text under a path that is a binary file on the other side", async () => {
+    const { rootDir } = createRepository();
+    git(rootDir, "switch", "--quiet", "main");
+    writeFileSync(path.join(rootDir, "foo"), Buffer.from([0x00, 0x01]));
+    mkdirSync(path.join(rootDir, "dir"));
+    writeFileSync(path.join(rootDir, "dir", "a.ts"), "removed text\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: base paths");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    git(rootDir, "rm", "--quiet", "-r", "foo", "dir");
+    mkdirSync(path.join(rootDir, "foo"));
+    writeFileSync(path.join(rootDir, "foo", "evil.ts"), "added text\n");
+    writeFileSync(path.join(rootDir, "dir"), Buffer.from([0x00, 0x02]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: swap files and directories");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toContain("+added text");
+      expect(input.diff).toContain("-removed text");
+      expect(input.diff).toMatch(/^D "foo": binary 2 bytes \(blob [0-9a-f]+\) -> absent$/m);
+      expect(input.diff).toMatch(/^A "dir": absent -> binary 2 bytes \(blob [0-9a-f]+\)$/m);
+      expect(input.diff).not.toContain("\0");
     });
   });
 

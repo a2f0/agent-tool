@@ -83,11 +83,13 @@ type Side =
       readonly binary: boolean;
     };
 
-interface BinaryChange {
+interface Change {
   readonly path: string;
   readonly status: string;
   readonly before: Side | null;
   readonly after: Side | null;
+  /** Either side is a blob that fails Git's binary test. */
+  readonly binary: boolean;
 }
 
 /**
@@ -135,15 +137,15 @@ function readBlobs(
 }
 
 /**
- * Changed paths with binary content on either side, by Git's NUL test on the
- * blobs themselves: content decides, never attributes, so a branch cannot
- * mark text binary to keep it out of the review.
+ * Every changed path, marked binary by Git's NUL test on the blobs
+ * themselves: content decides, never attributes, so a branch cannot mark text
+ * binary to keep it out of the review.
  */
-function binaryChanges(
+function changes(
   rootDir: string,
   baseCommit: string,
   headCommit: string,
-): BinaryChange[] {
+): Change[] {
   // `-z` raw records alternate `:<modes> <oids> <status>` and the path.
   const fields = gitOutput(rootDir, [
     "diff",
@@ -190,20 +192,18 @@ function binaryChanges(
       : mode === "160000"
         ? { kind: "submodule", oid }
         : { kind: "blob", oid, ...blobs.get(oid)! };
-  return entries.flatMap(({ path, status, sides }) => {
+  const binary = (value: Side | null) =>
+    value?.kind === "blob" && value.binary;
+  return entries.map(({ path, status, sides }) => {
     const before = side(sides[0]);
     const after = side(sides[1]);
-    const binary = (value: Side | null) =>
-      value?.kind === "blob" && value.binary;
-    return binary(before) || binary(after)
-      ? [{ path, status, before, after }]
-      : [];
+    return { path, status, before, after, binary: binary(before) || binary(after) };
   });
 }
 
 /** One line per binary path, with quoted paths, so the reviewer still sees every change. */
-function binarySummary(changes: BinaryChange[]): string {
-  if (changes.length === 0) {
+function binarySummary(binaries: Change[]): string {
+  if (binaries.length === 0) {
     return "";
   }
   const describe = (value: Side | null) =>
@@ -213,8 +213,8 @@ function binarySummary(changes: BinaryChange[]): string {
         ? `submodule commit ${value.oid}`
         : `${value.binary ? "binary" : "text"} ${value.size} bytes (blob ${value.oid})`;
   return [
-    `# Binary files: ${changes.length} changed path(s) with binary content (a NUL byte in a blob's first ${SNIFF_BYTES} bytes, read from the blob, not attributes), left out of the patch above. Review each path, size, and purpose; the bytes are in the snapshot. Text or a submodule commit that replaces binary content follows as a new file.`,
-    ...changes.map(
+    `# Binary files: ${binaries.length} changed path(s) with binary content (a NUL byte in a blob's first ${SNIFF_BYTES} bytes, read from the blob, not attributes), left out of the patch above. Review each path, size, and purpose; the bytes are in the snapshot. Text or a submodule commit that replaces binary content follows as a new file.`,
+    ...binaries.map(
       ({ path, status, before, after }) =>
         `${status} ${JSON.stringify(path)}: ${describe(before)} -> ${describe(after)}`,
     ),
@@ -226,34 +226,44 @@ function binarySummary(changes: BinaryChange[]): string {
  * branch's attributes from hiding text; then the binary paths, listed; then
  * any text or submodule commit replacing binary content, as a new file, so
  * no old binary bytes reach the prompt.
+ *
+ * A pathspec also matches everything under its path, so excluding binary
+ * `foo` hides text `foo/bar` when `foo` is a file on one side and a
+ * directory on the other. That hidden text is patched again by exact path;
+ * no binary can sit under it, because the side holding the text has `foo`
+ * as a directory and the other has `foo` as a file.
  */
 export function reviewDiff(
   rootDir: string,
   baseCommit: string,
   headCommit: string,
 ): string {
-  const binaries = binaryChanges(rootDir, baseCommit, headCommit);
+  const changed = changes(rootDir, baseCommit, headCommit);
+  const binaries = changed.filter(({ binary }) => binary);
   const patch = (...args: string[]) =>
     git(rootDir, ["diff", "--text", "--no-textconv", "--no-ext-diff", ...args]);
+  const range = `${baseCommit}...${headCommit}`;
+  const hidden = changed.filter(
+    ({ path, binary }) =>
+      !binary && binaries.some((entry) => path.startsWith(`${entry.path}/`)),
+  );
   const replaced = binaries.filter(
     ({ after }) => after !== null && !(after.kind === "blob" && after.binary),
   );
-  const emptyTree = gitOutput(
-    rootDir,
-    ["hash-object", "-t", "tree", "--stdin"],
-    "",
-  ).trim();
   return [
     patch(
-      `${baseCommit}...${headCommit}`,
+      range,
       "--",
       ...binaries.map(({ path }) => `:(top,literal,exclude)${path}`),
     ),
+    hidden.length === 0
+      ? ""
+      : patch(range, "--", ...hidden.map(({ path }) => `:(top,literal)${path}`)),
     binarySummary(binaries),
     replaced.length === 0
       ? ""
       : patch(
-          emptyTree,
+          gitOutput(rootDir, ["hash-object", "-t", "tree", "--stdin"], "").trim(),
           headCommit,
           "--",
           ...replaced.map(({ path }) => `:(top,literal)${path}`),
