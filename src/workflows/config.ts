@@ -35,9 +35,15 @@ export function validateWorkflowConfig(config: WorkflowConfig): void {
     if (!entry || typeof entry !== "object" || Object.keys(entry).some(key => !["source", "target", "executable"].includes(key)) || !relativeFile(entry.source) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(entry.target) || typeof entry.executable !== "boolean" || targets.has(entry.target.toLowerCase())) fail("hooks.files");
     targets.add(entry.target.toLowerCase());
   }
-  if (!strings(config.binaries.allow) || config.binaries.allow.some(pattern => pattern.startsWith("/") || pattern.includes("..") || !relativeFile(pattern))) fail("binaries.allow");
-  const broad = config.binaries.allow.find(pattern => !specificBinaryPattern(pattern));
+  validateBinaryAllow(config.binaries.allow);
+}
+
+/** `binaries.allow` as configured, or an error naming the entry that is not a specific, repository-relative pattern. */
+export function validateBinaryAllow(allow: unknown): string[] {
+  if (!Array.isArray(allow) || allow.some(pattern => typeof pattern !== "string" || pattern.startsWith("/") || pattern.includes("..") || !relativeFile(pattern))) throw new Error("Invalid config setting 'binaries.allow'.");
+  const broad = (allow as string[]).find(pattern => !specificBinaryPattern(pattern));
   if (broad !== undefined) throw new Error(`Invalid config setting 'binaries.allow': '${broad}' must name a folder before any wildcard, or name one file.`);
+  return allow as string[];
 }
 
 /** Bun glob syntax; `!` is syntax only at the start, where it negates the whole pattern. */

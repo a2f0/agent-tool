@@ -492,6 +492,10 @@ test("an allowlist widened in an earlier push of the branch does not approve its
   result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]]);
   expect(result.status).toBe(1);
   expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ details: { policy: { from: f.git(["rev-parse", "main"]) } } });
+  // Pushed to a URL with no HEAD and no tracking refs, nothing is allowed.
+  result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]], f.remote, f.remote);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"], policy: { from: null, allow: [] } } });
 }, 60_000);
 
 test("a clone that lacks the destination's HEAD judges by its tracking ref of the default branch", () => {

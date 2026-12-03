@@ -141,14 +141,15 @@ branch (`origin/$GITHUB_BASE_REF`, `origin/HEAD`, then `main` or `master` on
 in the push gate, where each pushed tip meets the destination's default
 branch: the HEAD its listing advertises, else this clone's
 `refs/remotes/<remote>/HEAD`, `main`, or `master`, never the pushed branch's
-own old tip. No such commit, no `agent-tool.json` there, or one that does not
-parse allows nothing, while a change that adds no binary can still repair it.
-The JSON output names that commit and its list as `policy`, with a `hint` when
-a file is refused. The list is always the repository root's `agent-tool.json`
-at that commit; `AGENT_TOOL_CONFIG` and the working directory do not change
-it. A `--range` of `A...B` with more than one merge base is refused rather
-than guessed; the default mode and the push gate take the merge base Git
-chooses, which is already on the default branch.
+own old tip. Only `binaries.allow` is read there, so settings another
+agent-tool version knows do not hide it. No such commit, no `agent-tool.json`
+there, or an allowlist that does not parse allows nothing, while a change that
+adds no binary can still repair it. The JSON output names that commit and its
+list as `policy`, with a `hint` when a file is refused. The list is always the
+repository root's `agent-tool.json` at that commit; `AGENT_TOOL_CONFIG` and
+the working directory do not change it. A `--range` of `A...B` with more than
+one merge base is refused rather than guessed; the default mode and the push
+gate take the merge base Git chooses, which is already on the default branch.
 
 The list is the repository owner's decision. An agent adds a path only when
 the user names it, and a widening lands in its own change before the files it

@@ -14,7 +14,7 @@ const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 function fixture(config: Record<string, unknown> = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "workflow-tests-")); directories.push(root);
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", AGENT_TOOL_CONFIG: "" };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", AGENT_TOOL_CONFIG: "", GITHUB_BASE_REF: "" };
   const git = (args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}, stdio: StdioOptions = "pipe") => spawnSync(process.execPath, [cli, ...args], { cwd: root, env: { ...env, ...extra }, encoding: "utf8", timeout: 15000, stdio });
   git(["init", "-b", "main"]); git(["config", "user.name", "Test"]); git(["config", "user.email", "test@example.com"]); git(["config", "commit.gpgsign", "false"]);
@@ -136,14 +136,17 @@ test("the default branch may be master, or only what origin/HEAD names", () => {
   writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
   const master = f.git(["rev-parse", "master"]);
   expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
-  // With neither main nor master, origin/HEAD names the default branch.
+  // origin/HEAD names the default branch ahead of origin/main, and the PR base in CI ahead of both.
   f.git(["update-ref", "refs/remotes/origin/trunk", "master"]); f.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]); f.git(["branch", "-q", "-D", "master"]);
+  f.git(["update-ref", "refs/remotes/origin/main", "pushed"]);
   expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
+  expect(JSON.parse(f.run(["checks", "binaries"], { GITHUB_BASE_REF: "main" }).stdout)).toMatchObject({ ok: true, policy: { from: f.git(["rev-parse", "pushed"]), allow: ["icon.png"] } });
 });
 test("a range is judged by the commit it starts from, a three-dot range by the merge base", () => {
   const f = fixture(); const start = f.git(["rev-parse", "HEAD"]);
   f.git(["switch", "-q", "-c", "allowing"]);
-  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  // A setting this version does not know does not hide the allowlist.
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, future: { setting: true }, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
   f.git(["switch", "-q", "-c", "adding", start]);
   writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
   // Diverged branches: the merge base, not the left side, holds the allowlist for A...B.

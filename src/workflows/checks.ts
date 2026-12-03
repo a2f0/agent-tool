@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { loadConfig, parseConfig, type AgentToolConfig } from "../config";
+import { loadConfig, type AgentToolConfig } from "../config";
+import { validateBinaryAllow } from "./config";
 import { validateCommitSubject } from "../pr/validateCommitSubject";
 import { stripPrNumberSuffix } from "../pr/prNumberSuffix";
 import { assert, git, option, flag, output } from "./core";
@@ -86,15 +87,21 @@ export function mergeBase(left: string, right: string): string | null {
 }
 
 /**
- * `binaries.allow` as committed at the commit a change starts from. No commit,
- * no agent-tool.json there, or one that does not parse allows nothing, so a
- * change that adds no binary can still repair it.
+ * `binaries.allow` as committed at the commit a change starts from. Only that
+ * setting is read, so settings another agent-tool version knows do not hide it.
+ * No commit, no agent-tool.json there, or an allowlist that does not parse
+ * allows nothing, so a change that adds no binary can still repair it.
  */
 export function binaryPolicyAt(commit: string | null): BinaryPolicy {
   if (!commit) return { from: null, allow: [] };
   const shown = spawnSync("git", ["cat-file", "blob", `${commit}:agent-tool.json`], { encoding: "utf8", env: gitEnvironment(), maxBuffer: 16 * 1024 * 1024 });
   if (shown.status !== 0) return { from: commit, allow: [] };
-  try { return { from: commit, allow: parseConfig(shown.stdout).binaries.allow }; }
+  try {
+    const config: unknown = JSON.parse(shown.stdout);
+    const binaries = config && typeof config === "object" ? (config as { binaries?: unknown }).binaries : undefined;
+    const allow = binaries && typeof binaries === "object" ? (binaries as { allow?: unknown }).allow : undefined;
+    return { from: commit, allow: binaries === undefined || allow === undefined ? [] : validateBinaryAllow(allow) };
+  }
   catch (error) { return { from: commit, allow: [], error: (error as Error).message }; }
 }
 
