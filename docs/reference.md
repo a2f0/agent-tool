@@ -865,14 +865,15 @@ running release installs, so a hand-edited skill or rules file or a forged
 manifest entry stays under normal review; past 30 paths the skill files are
 counted under their manifest, and a missing or malformed manifest adds nothing.
 Files are materialized from raw Git blobs with collision and path
-validation, and diffs are text-only without external drivers. Attributes
-cannot hide text from the diff, and content decides what is binary: a changed
-path with a blob on either side holding a NUL byte in its first 8000 bytes,
-Git's own test, is left out of the patch and listed after it with its status,
-and each side's kind, size, and blob or submodule commit; text or a submodule
-commit that replaces binary content follows as a new file. Committed images
-and other binary assets stay out of the reviewer's prompt; a file whose first
-NUL comes later is text by Git's test and is patched in full. Snapshots are
+validation, and diffs are text-only without external drivers, so attributes
+cannot hide text. Committed media, fonts, PDFs, and archives stay out of the
+prompt: a changed path with such an extension and a blob on either side
+holding a NUL byte in its first 8000 bytes (Git's own test, read from the
+blob) is listed after the patch with its status and each side's kind, size,
+and blob or submodule commit, and any text or submodule commit on its other
+side follows as a deletion or new file. Every other path, including a source
+file holding a NUL and an asset path that is a directory on one side, is
+patched in full. Snapshots are
 cleaned up, output must end in a verdict, and an incomplete but successful run
 is retried once. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a
