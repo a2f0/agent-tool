@@ -95,6 +95,7 @@ export function mergeBase(left: string, right: string): string | null {
 export function binaryPolicyAt(commit: string | null): BinaryPolicy {
   if (!commit) return { from: null, allow: [] };
   const shown = spawnSync("git", ["cat-file", "blob", `${commit}:agent-tool.json`], { encoding: "utf8", env: gitEnvironment(), maxBuffer: 16 * 1024 * 1024 });
+  if (shown.error) return { from: commit, allow: [], error: shown.error.message };
   if (shown.status !== 0) return { from: commit, allow: [] };
   try {
     const config: unknown = JSON.parse(shown.stdout);
