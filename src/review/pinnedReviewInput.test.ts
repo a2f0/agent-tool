@@ -153,6 +153,64 @@ describe("withPinnedReviewInput", () => {
     });
   });
 
+  test("lists binary content by path, size, and blob instead of patching its bytes", async () => {
+    const { rootDir } = createRepository();
+    const image = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]),
+      Buffer.from("BINARY-PAYLOAD-MARKER"),
+    ]);
+    writeFileSync(path.join(rootDir, "image.png"), image);
+    // A branch cannot force binary bytes into the prompt by calling them text.
+    writeFileSync(path.join(rootDir, ".gitattributes"), "image.png text diff\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: add image");
+    const blob = git(rootDir, "rev-parse", "HEAD:image.png");
+
+    const context: PrContext = {
+      branch: "feature",
+      repo: "owner/repository",
+      prNumber: "",
+      title: "",
+      baseRef: "main",
+    };
+    await withPinnedReviewInput(rootDir, context, (input) => {
+      expect(input.diff).toContain("+reviewed");
+      expect(input.diff).toContain("+image.png text diff");
+      expect(input.diff).not.toContain("BINARY-PAYLOAD-MARKER");
+      expect(input.diff).toContain(
+        `A "image.png": absent -> ${image.length} bytes (blob ${blob})`,
+      );
+    });
+  });
+
+  test("keeps text that replaces binary content and lists deleted binaries", async () => {
+    const { rootDir } = createRepository();
+    git(rootDir, "switch", "--quiet", "main");
+    writeFileSync(path.join(rootDir, "removed.bin"), Buffer.from([0x00, 0x01]));
+    writeFileSync(path.join(rootDir, "converted.bin"), Buffer.from([0x00, 0x02]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: add binaries");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    git(rootDir, "rm", "--quiet", "removed.bin");
+    writeFileSync(path.join(rootDir, "converted.bin"), "now text\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: replace binaries");
+
+    const context: PrContext = {
+      branch: "feature",
+      repo: "owner/repository",
+      prNumber: "",
+      title: "",
+      baseRef: "main",
+    };
+    await withPinnedReviewInput(rootDir, context, (input) => {
+      expect(input.diff).toContain("+now text");
+      expect(input.diff).toMatch(/^D "removed\.bin": 2 bytes \(blob [0-9a-f]+\) -> absent$/m);
+      expect(input.diff).not.toContain('"converted.bin"');
+    });
+  });
+
   test("names the generated files the reviewed commit changes, from its own manifests", async () => {
     const { rootDir } = createRepository();
     installSkills(rootDir, "claude", true);
