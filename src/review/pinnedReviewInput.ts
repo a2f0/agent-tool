@@ -232,11 +232,17 @@ function isAssetPath(path: string): boolean {
  * it, compared byte for byte, which excluding it would also hide.
  */
 function binaryAssets(rootDir: string, changed: RawChange[]): Asset[] {
-  const keys = changed.map(({ path }) => pathKey(path));
+  // Every directory a changed path sits in, as `dir/`, byte for byte.
+  const parents = new Set(
+    changed.flatMap(({ path }) => {
+      const key = pathKey(path);
+      return [...key.matchAll(/\//g)].map((slash) => key.slice(0, slash.index + 1));
+    }),
+  );
   const candidates = changed.flatMap((change) => {
     const path = exactUtf8(change.path);
     const under = pathKey(Buffer.concat([change.path, Buffer.from("/")]));
-    return path !== null && isAssetPath(path) && !keys.some((key) => key.startsWith(under))
+    return path !== null && isAssetPath(path) && !parents.has(under)
       ? [{ ...change, path }]
       : [];
   });

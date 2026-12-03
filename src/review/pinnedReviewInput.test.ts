@@ -323,7 +323,7 @@ describe("withPinnedReviewInput", () => {
 
   test("compares paths byte for byte, so text under an asset with a non-UTF-8 name stays in the patch", () => {
     const { rootDir } = createRepository();
-    const asset = Buffer.from("é.png");
+    const asset = Buffer.from("\u00e9.png");
     const child = Buffer.concat([asset, Buffer.from([0x2f, 0xff]), Buffer.from(".ts")]);
     const binary = plumbingCommit(rootDir, [[asset, Buffer.from([0x00, 0x01])]]);
     const text = plumbingCommit(rootDir, [[child, "hidden text\n"]], binary);
@@ -336,14 +336,14 @@ describe("withPinnedReviewInput", () => {
   test("keeps pathspecs byte-exact where macOS would precompose them", () => {
     const { rootDir } = createRepository();
     git(rootDir, "config", "core.precomposeUnicode", "true");
-    const decomposed = "é.png";
+    const decomposed = "e\u0301.png";
     const base = plumbingCommit(rootDir, [[Buffer.from("base.txt"), "base\n"]]);
     const head = plumbingCommit(
       rootDir,
       [
         [Buffer.from("base.txt"), "base\n"],
         [Buffer.from(decomposed), Buffer.from("\0BINARY-PAYLOAD-MARKER")],
-        [Buffer.from("é.png"), "composed text\n"],
+        [Buffer.from("\u00e9.png"), "composed text\n"],
       ],
       base,
     );
