@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -15,7 +16,7 @@ import type { PrContext } from "../git/prContext";
 import { installPermissions } from "../permissions/install";
 import { installSkills } from "../skills/install";
 import { bundledSkillFiles } from "../skills/manifest";
-import { withPinnedReviewInput } from "./pinnedReviewInput";
+import { reviewDiff, withPinnedReviewInput } from "./pinnedReviewInput";
 
 const repositories: string[] = [];
 
@@ -52,6 +53,57 @@ function createRepository(): {
     baseCommit,
     headCommit: git(rootDir, "rev-parse", "HEAD"),
   };
+}
+
+/** Git reads this many bytes to decide whether content is binary. */
+const SNIFF = 8000;
+
+const featureContext: PrContext = {
+  branch: "feature",
+  repo: "owner/repository",
+  prNumber: "",
+  title: "",
+  baseRef: "main",
+};
+
+/** Commit files on main, as the reviewed base, and merge them into feature. */
+function commitOnMain(rootDir: string, files: Record<string, string | Buffer>): void {
+  git(rootDir, "switch", "--quiet", "main");
+  for (const [name, contents] of Object.entries(files)) {
+    writeFileSync(path.join(rootDir, name), contents);
+  }
+  git(rootDir, "add", ".");
+  git(rootDir, "commit", "--quiet", "-m", "test: base files");
+  git(rootDir, "switch", "--quiet", "feature");
+  git(rootDir, "merge", "--quiet", "--no-edit", "main");
+}
+
+/**
+ * Commit raw-byte paths through a private index, without the worktree, whose
+ * filesystem may refuse names that are not UTF-8.
+ */
+function plumbingCommit(
+  rootDir: string,
+  files: [Buffer, Buffer | string][],
+  parent?: string,
+): string {
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(rootDir, ".git", "plumbing-index") };
+  rmSync(env.GIT_INDEX_FILE, { force: true });
+  const records = files.map(([file, contents]) => {
+    const oid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: rootDir,
+      input: contents,
+      encoding: "utf8",
+    }).trim();
+    return Buffer.concat([Buffer.from(`100644 ${oid}\t`), file, Buffer.from([0])]);
+  });
+  execFileSync("git", ["update-index", "-z", "--index-info"], {
+    cwd: rootDir,
+    env,
+    input: Buffer.concat(records),
+  });
+  const tree = execFileSync("git", ["write-tree"], { cwd: rootDir, env, encoding: "utf8" }).trim();
+  return git(rootDir, "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "test: plumbing");
 }
 
 afterEach(() => {
@@ -150,6 +202,206 @@ describe("withPinnedReviewInput", () => {
     await withPinnedReviewInput(rootDir, context, (input) => {
       expect(input.diff).toContain("+reviewed");
       expect(input.diff).not.toContain("Binary files");
+    });
+  });
+
+  test("lists binary asset files by path, size, and blob instead of patching their bytes", async () => {
+    const { rootDir } = createRepository();
+    const pointer = "version https://git-lfs.github.com/spec/v1\n";
+    commitOnMain(rootDir, {
+      "photo.png": Buffer.from([0x00, 0x01]),
+      "logo.png": pointer,
+    });
+    const image = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]),
+      Buffer.from("BINARY-PAYLOAD-MARKER"),
+    ]);
+    writeFileSync(path.join(rootDir, "image.png"), image);
+    writeFileSync(path.join(rootDir, "photo.png"), Buffer.from([0x00, 0x01, 0x02]));
+    writeFileSync(path.join(rootDir, "logo.png"), Buffer.from([0x00, 0x03]));
+    // Literal pathspecs: as a glob, `[t]racked.png` would also hide tracked.png.
+    writeFileSync(path.join(rootDir, "[t]racked.png"), Buffer.from([0x00, 0x04]));
+    writeFileSync(path.join(rootDir, "tracked.png"), "text named png\n");
+    writeFileSync(path.join(rootDir, "line\nbreak.png"), Buffer.from([0x00, 0x05]));
+    // A branch cannot force binary bytes into the prompt by calling them text.
+    writeFileSync(path.join(rootDir, ".gitattributes"), "*.png text diff\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: change binaries");
+    const blob = (file: string) => git(rootDir, "rev-parse", `HEAD:${file}`);
+    const based = (file: string) => git(rootDir, "rev-parse", `main:${file}`);
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toContain("+reviewed");
+      expect(input.diff).toContain("+*.png text diff");
+      expect(input.diff).toContain("+text named png");
+      expect(input.diff).not.toContain("BINARY-PAYLOAD-MARKER");
+      expect(input.diff).not.toContain("\0");
+      expect(input.diff).toContain("# Binary files: 5 changed");
+      for (const line of [
+        `A "image.png": absent -> binary ${image.length} bytes (blob ${blob("image.png")})`,
+        `M "photo.png": binary 2 bytes (blob ${based("photo.png")}) -> binary 3 bytes (blob ${blob("photo.png")})`,
+        `M "logo.png": text ${pointer.length} bytes (blob ${based("logo.png")}) -> binary 2 bytes (blob ${blob("logo.png")})`,
+        `A "[t]racked.png": absent -> binary 2 bytes (blob ${blob("[t]racked.png")})`,
+        `A "line\\nbreak.png": absent -> binary 2 bytes (blob ${blob("line\nbreak.png")})`,
+      ]) {
+        expect(input.diff).toContain(line);
+      }
+      // The text the binary replaced follows as a deletion.
+      expect(input.diff).toMatch(
+        /diff --git a\/logo\.png b\/logo\.png\ndeleted file mode 100644\n[^]*-version https:\/\/git-lfs/,
+      );
+    });
+  });
+
+  test("patches source files whatever their bytes, so a NUL byte cannot hide code", async () => {
+    const { rootDir } = createRepository();
+    writeFileSync(path.join(rootDir, "hidden.ts"), "// \0\nconst hidden = 1;\n");
+    writeFileSync(path.join(rootDir, "late.png"), `${"a".repeat(SNIFF)}\0LATE-MARKER\n`);
+    writeFileSync(path.join(rootDir, "edge.png"), `${"a".repeat(SNIFF - 1)}\0EDGE-MARKER\n`);
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: add NUL-bearing files");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toContain("+const hidden = 1;");
+      // Git's test reads only the first 8000 bytes: a later NUL is text.
+      expect(input.diff).toContain("LATE-MARKER");
+      expect(input.diff).not.toContain("EDGE-MARKER");
+      expect(input.diff).toMatch(/^A "edge\.png": absent -> binary 8012 bytes \(blob [0-9a-f]+\)$/m);
+      expect(input.diff).toContain("# Binary files: 1 changed");
+    });
+  });
+
+  test("shows text that replaces a binary asset as a new file and lists deleted assets", async () => {
+    const { rootDir } = createRepository();
+    commitOnMain(rootDir, {
+      "removed.png": Buffer.from([0x00, 0x01]),
+      "converted.png": Buffer.from([0x00, 0x02]),
+    });
+    git(rootDir, "rm", "--quiet", "removed.png");
+    writeFileSync(path.join(rootDir, "converted.png"), "now text\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: replace binaries");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).not.toContain("\0");
+      expect(input.diff).toMatch(
+        /^D "removed\.png": binary 2 bytes \(blob [0-9a-f]+\) -> absent$/m,
+      );
+      expect(input.diff).toMatch(
+        /^M "converted\.png": binary 2 bytes \(blob [0-9a-f]+\) -> text 9 bytes \(blob [0-9a-f]+\)$/m,
+      );
+      expect(input.diff).toMatch(
+        /diff --git a\/converted\.png b\/converted\.png\nnew file mode 100644\n[^]*\+now text$/,
+      );
+    });
+  });
+
+  test("patches an asset path that is a file on one side and a directory on the other", async () => {
+    const { rootDir } = createRepository();
+    git(rootDir, "switch", "--quiet", "main");
+    writeFileSync(path.join(rootDir, "foo.png"), Buffer.from([0x00, 0x01]));
+    mkdirSync(path.join(rootDir, "dir.png"));
+    writeFileSync(path.join(rootDir, "dir.png", "a.ts"), "removed text\n");
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: base paths");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    git(rootDir, "rm", "--quiet", "-r", "foo.png", "dir.png");
+    mkdirSync(path.join(rootDir, "foo.png"));
+    writeFileSync(path.join(rootDir, "foo.png", "evil.ts"), "added text\n");
+    writeFileSync(path.join(rootDir, "dir.png"), Buffer.from([0x00, 0x02]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: swap files and directories");
+
+    // Excluding either asset would also hide the text under it.
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toContain("+added text");
+      expect(input.diff).toContain("-removed text");
+      expect(input.diff).not.toContain("# Binary files");
+    });
+  });
+
+  test("compares paths byte for byte, so text under an asset with a non-UTF-8 name stays in the patch", () => {
+    const { rootDir } = createRepository();
+    const asset = Buffer.from("\u00e9.png");
+    const child = Buffer.concat([asset, Buffer.from([0x2f, 0xff]), Buffer.from(".ts")]);
+    const binary = plumbingCommit(rootDir, [[asset, Buffer.from([0x00, 0x01])]]);
+    const text = plumbingCommit(rootDir, [[child, "hidden text\n"]], binary);
+    const again = plumbingCommit(rootDir, [[asset, Buffer.from([0x00, 0x02])]], text);
+
+    expect(reviewDiff(rootDir, binary, text)).toContain("+hidden text");
+    expect(reviewDiff(rootDir, text, again)).toContain("-hidden text");
+  });
+
+  test("keeps pathspecs byte-exact where macOS would precompose them", () => {
+    const { rootDir } = createRepository();
+    git(rootDir, "config", "core.precomposeUnicode", "true");
+    const decomposed = "e\u0301.png";
+    const base = plumbingCommit(rootDir, [[Buffer.from("base.txt"), "base\n"]]);
+    const head = plumbingCommit(
+      rootDir,
+      [
+        [Buffer.from("base.txt"), "base\n"],
+        [Buffer.from(decomposed), Buffer.from("\0BINARY-PAYLOAD-MARKER")],
+        [Buffer.from("\u00e9.png"), "composed text\n"],
+      ],
+      base,
+    );
+
+    const diff = reviewDiff(rootDir, base, head);
+    expect(diff).toContain("+composed text");
+    expect(diff).not.toContain("BINARY-PAYLOAD-MARKER");
+    expect(diff).toContain(`A ${JSON.stringify(decomposed)}: absent -> binary 22 bytes`);
+  });
+
+  test("lists a change with only binary content without an empty patch", async () => {
+    const { rootDir } = createRepository();
+    writeFileSync(path.join(rootDir, "only.png"), Buffer.from([0x00, 0x01]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: add only a binary");
+
+    await withPinnedReviewInput(rootDir, { ...featureContext, baseRef: "HEAD~1" }, (input) => {
+      expect(input.diff).toMatch(
+        /^# Binary files: 1 changed[^\n]*\nA "only\.png": absent -> binary 2 bytes \(blob [0-9a-f]+\)$/,
+      );
+    });
+  });
+
+  test("shows the submodule commit that replaces a binary asset", () => {
+    // The snapshot refuses a head with a submodule, so this diff is built directly.
+    const { rootDir, baseCommit } = createRepository();
+    commitOnMain(rootDir, { "vendor.zip": Buffer.from([0x00, 0x01]) });
+    git(rootDir, "rm", "--quiet", "vendor.zip");
+    git(rootDir, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},vendor.zip`);
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a submodule");
+
+    const diff = reviewDiff(rootDir, git(rootDir, "rev-parse", "main"), git(rootDir, "rev-parse", "HEAD"));
+    expect(diff).toMatch(
+      new RegExp(`^T "vendor\\.zip": binary 2 bytes \\(blob [0-9a-f]+\\) -> submodule commit ${baseCommit}$`, "m"),
+    );
+    expect(diff).toContain(`+Subproject commit ${baseCommit}`);
+    expect(diff).not.toContain("\0");
+  });
+
+  test("lists a binary asset that replaces a submodule", async () => {
+    const { rootDir, baseCommit } = createRepository();
+    git(rootDir, "switch", "--quiet", "main");
+    git(rootDir, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},vendor.zip`);
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a submodule");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    git(rootDir, "rm", "--quiet", "--cached", "vendor.zip");
+    rmSync(path.join(rootDir, "vendor.zip"), { recursive: true, force: true });
+    writeFileSync(path.join(rootDir, "vendor.zip"), Buffer.from([0x00, 0x01]));
+    git(rootDir, "add", "vendor.zip");
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a binary");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toMatch(
+        new RegExp(`^T "vendor\\.zip": submodule commit ${baseCommit} -> binary 2 bytes \\(blob [0-9a-f]+\\)$`, "m"),
+      );
+      expect(input.diff).toContain(`-Subproject commit ${baseCommit}`);
+      expect(input.diff).not.toContain("\0");
     });
   });
 
