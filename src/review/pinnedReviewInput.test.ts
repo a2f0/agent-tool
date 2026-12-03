@@ -78,6 +78,34 @@ function commitOnMain(rootDir: string, files: Record<string, string | Buffer>): 
   git(rootDir, "merge", "--quiet", "--no-edit", "main");
 }
 
+/**
+ * Commit raw-byte paths through a private index, without the worktree, whose
+ * filesystem may refuse names that are not UTF-8.
+ */
+function plumbingCommit(
+  rootDir: string,
+  files: [Buffer, Buffer | string][],
+  parent?: string,
+): string {
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(rootDir, ".git", "plumbing-index") };
+  rmSync(env.GIT_INDEX_FILE, { force: true });
+  const records = files.map(([file, contents]) => {
+    const oid = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: rootDir,
+      input: contents,
+      encoding: "utf8",
+    }).trim();
+    return Buffer.concat([Buffer.from(`100644 ${oid}\t`), file, Buffer.from([0])]);
+  });
+  execFileSync("git", ["update-index", "-z", "--index-info"], {
+    cwd: rootDir,
+    env,
+    input: Buffer.concat(records),
+  });
+  const tree = execFileSync("git", ["write-tree"], { cwd: rootDir, env, encoding: "utf8" }).trim();
+  return git(rootDir, "commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "test: plumbing");
+}
+
 afterEach(() => {
   for (const repository of repositories.splice(0)) {
     rmSync(repository, { recursive: true, force: true });
@@ -291,6 +319,39 @@ describe("withPinnedReviewInput", () => {
       expect(input.diff).toContain("-removed text");
       expect(input.diff).not.toContain("# Binary files");
     });
+  });
+
+  test("compares paths byte for byte, so text under an asset with a non-UTF-8 name stays in the patch", () => {
+    const { rootDir } = createRepository();
+    const asset = Buffer.from("é.png");
+    const child = Buffer.concat([asset, Buffer.from([0x2f, 0xff]), Buffer.from(".ts")]);
+    const binary = plumbingCommit(rootDir, [[asset, Buffer.from([0x00, 0x01])]]);
+    const text = plumbingCommit(rootDir, [[child, "hidden text\n"]], binary);
+    const again = plumbingCommit(rootDir, [[asset, Buffer.from([0x00, 0x02])]], text);
+
+    expect(reviewDiff(rootDir, binary, text)).toContain("+hidden text");
+    expect(reviewDiff(rootDir, text, again)).toContain("-hidden text");
+  });
+
+  test("keeps pathspecs byte-exact where macOS would precompose them", () => {
+    const { rootDir } = createRepository();
+    git(rootDir, "config", "core.precomposeUnicode", "true");
+    const decomposed = "é.png";
+    const base = plumbingCommit(rootDir, [[Buffer.from("base.txt"), "base\n"]]);
+    const head = plumbingCommit(
+      rootDir,
+      [
+        [Buffer.from("base.txt"), "base\n"],
+        [Buffer.from(decomposed), Buffer.from("\0BINARY-PAYLOAD-MARKER")],
+        [Buffer.from("é.png"), "composed text\n"],
+      ],
+      base,
+    );
+
+    const diff = reviewDiff(rootDir, base, head);
+    expect(diff).toContain("+composed text");
+    expect(diff).not.toContain("BINARY-PAYLOAD-MARKER");
+    expect(diff).toContain(`A ${JSON.stringify(decomposed)}: absent -> binary 22 bytes`);
   });
 
   test("lists a change with only binary content without an empty patch", async () => {

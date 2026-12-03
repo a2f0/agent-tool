@@ -873,7 +873,9 @@ blob) is listed after the patch with its status and each side's kind, size,
 and blob or submodule commit, and any text or submodule commit on its other
 side follows as a deletion or new file. Every other path, including a source
 file holding a NUL and an asset path that is a directory on one side, is
-patched in full. Snapshots are
+patched in full. Git first reports the exact paths each pathspec selects,
+with Unicode precomposition off; if they differ from the intended set,
+nothing is listed and every change is patched in full. Snapshots are
 cleaned up, output must end in a verdict, and an incomplete but successful run
 is retried once. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a

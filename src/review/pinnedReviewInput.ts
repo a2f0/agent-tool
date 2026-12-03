@@ -83,7 +83,10 @@ const ASSET_EXTENSIONS = new Set([
   "flac", "m4a", "mp3", "ogg", "opus", "wav", "m4v", "mov", "mp4", "webm",
   "7z", "bz2", "gz", "tgz", "xz", "zip", "zst",
 ]);
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+/** Keeps a leading BOM, so decoding and re-encoding a path round-trips. */
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** macOS Git rewrites pathspec arguments to NFC unless told not to. */
+const PATHSPEC_GIT = ["-c", "core.precomposeUnicode=false"];
 
 /** One side of a changed path, absent when null. */
 type Side =
@@ -100,6 +103,66 @@ interface Asset {
   readonly status: string;
   readonly before: Side | null;
   readonly after: Side | null;
+}
+
+/** A changed path from `git diff --raw -z`, its bytes kept exact. */
+interface RawChange {
+  readonly path: Buffer;
+  readonly status: string;
+  readonly sides: readonly [readonly [string, string], readonly [string, string]];
+}
+
+/** Byte-exact string form of a path, for comparing paths Git reports. */
+const pathKey = (path: Buffer) => path.toString("latin1");
+
+/** The changed paths `git diff --raw` reports for these revisions and pathspecs. */
+function rawChanges(rootDir: string, args: string[]): RawChange[] {
+  // `-z` raw records alternate `:<modes> <oids> <status>` and the path.
+  const output = execFileSync(
+    "git",
+    [
+      ...PATHSPEC_GIT,
+      "diff",
+      "--raw",
+      "-z",
+      "--no-renames",
+      "--no-abbrev",
+      "--no-ext-diff",
+      "--no-textconv",
+      ...args,
+    ],
+    { cwd: rootDir, env: gitEnv, maxBuffer: MAX_BUFFER_BYTES, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  const fields: Buffer[] = [];
+  for (let start = 0; start < output.length; ) {
+    const end = output.indexOf(0, start);
+    if (end < 0) {
+      throw new Error("Malformed raw diff from git.");
+    }
+    fields.push(output.subarray(start, end));
+    start = end + 1;
+  }
+  if (fields.length % 2 !== 0) {
+    throw new Error("Malformed raw diff from git.");
+  }
+  const changes: RawChange[] = [];
+  for (let index = 0; index < fields.length; index += 2) {
+    const match = RAW_RECORD.exec(fields[index]!.toString("ascii"));
+    const path = fields[index + 1]!;
+    if (match === null || path.length === 0) {
+      throw new Error(`Malformed raw diff record: ${fields[index]}`);
+    }
+    const [, oldMode, newMode, oldOid, newOid, status] = match;
+    changes.push({
+      path,
+      status: status!,
+      sides: [
+        [oldMode!, oldOid!],
+        [newMode!, newOid!],
+      ],
+    });
+  }
+  return changes;
 }
 
 /**
@@ -146,6 +209,16 @@ function readBlobs(
   return blobs;
 }
 
+/** The path as a string that encodes back to the same bytes, or null. */
+function exactUtf8(path: Buffer): string | null {
+  try {
+    const decoded = utf8.decode(path);
+    return Buffer.from(decoded, "utf8").equals(path) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
 function isAssetPath(path: string): boolean {
   const name = path.slice(path.lastIndexOf("/") + 1);
   const dot = name.lastIndexOf(".");
@@ -155,71 +228,18 @@ function isAssetPath(path: string): boolean {
 /**
  * Changed asset files to list instead of patch: an asset extension, a blob on
  * either side that fails Git's NUL test (read from the blob, so attributes
- * cannot decide), a UTF-8 path its literal pathspec names exactly, and no
- * other changed path under it, which excluding it would also hide.
+ * cannot decide), a path that is exact UTF-8, and no other changed path under
+ * it, compared byte for byte, which excluding it would also hide.
  */
-function binaryAssets(
-  rootDir: string,
-  baseCommit: string,
-  headCommit: string,
-): Asset[] {
-  // `-z` raw records alternate `:<modes> <oids> <status>` and the path.
-  const output = execFileSync(
-    "git",
-    [
-      "diff",
-      "--raw",
-      "-z",
-      "--no-renames",
-      "--no-abbrev",
-      "--no-ext-diff",
-      "--no-textconv",
-      `${baseCommit}...${headCommit}`,
-    ],
-    { cwd: rootDir, env: gitEnv, maxBuffer: MAX_BUFFER_BYTES, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  const fields: Buffer[] = [];
-  for (let start = 0; start < output.length; ) {
-    const end = output.indexOf(0, start);
-    if (end < 0) {
-      throw new Error("Malformed raw diff from git.");
-    }
-    fields.push(output.subarray(start, end));
-    start = end + 1;
-  }
-  if (fields.length % 2 !== 0) {
-    throw new Error("Malformed raw diff from git.");
-  }
-  const entries = [];
-  const paths: string[] = [];
-  for (let index = 0; index < fields.length; index += 2) {
-    const match = RAW_RECORD.exec(fields[index]!.toString("ascii"));
-    if (match === null || fields[index + 1]!.length === 0) {
-      throw new Error(`Malformed raw diff record: ${fields[index]}`);
-    }
-    let path: string | null;
-    try {
-      path = utf8.decode(fields[index + 1]!);
-    } catch {
-      path = null;
-    }
-    paths.push(path ?? fields[index + 1]!.toString("latin1"));
-    if (path === null || !isAssetPath(path)) {
-      continue;
-    }
-    const [, oldMode, newMode, oldOid, newOid, status] = match;
-    entries.push({
-      path,
-      status: status!,
-      sides: [
-        [oldMode!, oldOid!],
-        [newMode!, newOid!],
-      ] as const,
-    });
-  }
-  const candidates = entries.filter(
-    ({ path }) => !paths.some((other) => other.startsWith(`${path}/`)),
-  );
+function binaryAssets(rootDir: string, changed: RawChange[]): Asset[] {
+  const keys = changed.map(({ path }) => pathKey(path));
+  const candidates = changed.flatMap((change) => {
+    const path = exactUtf8(change.path);
+    const under = pathKey(Buffer.concat([change.path, Buffer.from("/")]));
+    return path !== null && isAssetPath(path) && !keys.some((key) => key.startsWith(under))
+      ? [{ ...change, path }]
+      : [];
+  });
   const blobs = readBlobs(rootDir, [
     ...new Set(
       candidates.flatMap(({ sides }) =>
@@ -266,54 +286,84 @@ function assetSummary(assets: Asset[]): string {
   ].join("\n");
 }
 
+/** A `--text` patch for these revisions, limited by the pathspecs when given. */
+function textPatch(rootDir: string, revisions: string[], pathspecs: string[]): string {
+  return git(rootDir, [
+    ...PATHSPEC_GIT,
+    "diff",
+    "--text",
+    "--no-textconv",
+    "--no-ext-diff",
+    ...revisions,
+    "--",
+    ...pathspecs,
+  ]);
+}
+
+const literal = (assets: Asset[], magic: string) =>
+  assets.map(({ path }) => `:(top,literal${magic})${path}`);
+
 /**
  * The review patch: every change through `--text`, which keeps a branch's
  * attributes from hiding text, except binary asset files, which are listed;
  * then, for those, any text or submodule commit on either side, patched
  * against the empty tree, so no binary bytes reach the prompt.
+ *
+ * Before any pathspec shapes the patch, Git reports the exact paths it
+ * selects. When they differ from what is meant, as a path Git rewrites or a
+ * pathspec that reaches further would cause, nothing is listed and every
+ * change is patched in full.
  */
 export function reviewDiff(
   rootDir: string,
   baseCommit: string,
   headCommit: string,
 ): string {
-  const assets = binaryAssets(rootDir, baseCommit, headCommit);
-  const patch = (from: string, to: string, files: Asset[]) =>
-    git(rootDir, [
-      "diff",
-      "--text",
-      "--no-textconv",
-      "--no-ext-diff",
-      from,
-      to,
-      "--",
-      ...files.map(({ path }) => `:(top,literal)${path}`),
-    ]);
+  const range = `${baseCommit}...${headCommit}`;
+  const changed = rawChanges(rootDir, [range]);
+  const listed = binaryAssets(rootDir, changed);
   const readable = (value: Side | null) =>
     value !== null && !(value.kind === "blob" && value.binary);
-  const removed = assets.filter(({ before }) => readable(before));
-  const added = assets.filter(({ after }) => readable(after));
+  const removed = listed.filter(({ before }) => readable(before));
+  const added = listed.filter(({ after }) => readable(after));
   const emptyTree =
     removed.length + added.length === 0
       ? ""
       : gitOutput(rootDir, ["hash-object", "-t", "tree", "--stdin"], "").trim();
+  const mergeBase =
+    removed.length === 0 ? "" : git(rootDir, ["merge-base", baseCommit, headCommit]);
+  const keysOf = (assets: Asset[]) =>
+    assets.map(({ path }) => pathKey(Buffer.from(path, "utf8")));
+  const listedKeys = new Set(keysOf(listed));
+  const selects = (revisions: string[], pathspecs: string[], expected: string[]) => {
+    const selected = rawChanges(rootDir, [...revisions, "--", ...pathspecs])
+      .map(({ path }) => pathKey(path))
+      .sort();
+    return selected.join("\0") === [...expected].sort().join("\0");
+  };
+  const exact =
+    listed.length === 0 ||
+    (selects(
+      [range],
+      literal(listed, ",exclude"),
+      changed.map(({ path }) => pathKey(path)).filter((key) => !listedKeys.has(key)),
+    ) &&
+      (removed.length === 0 ||
+        selects([mergeBase, emptyTree], literal(removed, ""), keysOf(removed))) &&
+      (added.length === 0 ||
+        selects([emptyTree, headCommit], literal(added, ""), keysOf(added))));
+  if (!exact) {
+    return textPatch(rootDir, [range], []);
+  }
   return [
-    git(rootDir, [
-      "diff",
-      "--text",
-      "--no-textconv",
-      "--no-ext-diff",
-      `${baseCommit}...${headCommit}`,
-      "--",
-      // One argument per asset: past roughly ten thousand, the OS argument
-      // limit (E2BIG) fails the review rather than patching their bytes.
-      ...assets.map(({ path }) => `:(top,literal,exclude)${path}`),
-    ]),
-    assetSummary(assets),
+    // One argument per asset: past roughly ten thousand, the OS argument
+    // limit (E2BIG) fails the review rather than patching their bytes.
+    textPatch(rootDir, [range], literal(listed, ",exclude")),
+    assetSummary(listed),
     removed.length === 0
       ? ""
-      : patch(git(rootDir, ["merge-base", baseCommit, headCommit]), emptyTree, removed),
-    added.length === 0 ? "" : patch(emptyTree, headCommit, added),
+      : textPatch(rootDir, [mergeBase, emptyTree], literal(removed, "")),
+    added.length === 0 ? "" : textPatch(rootDir, [emptyTree, headCommit], literal(added, "")),
   ]
     .filter((part) => part.length > 0)
     .join("\n\n");
