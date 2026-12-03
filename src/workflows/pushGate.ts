@@ -168,7 +168,7 @@ function guard(guards: Guard[], name: string, ref: string | undefined, check: ()
  * of the branch could have widened the allowlist.
  */
 function binaryPolicyBase(ref: PushedRef, destination: { name: string | null; head: string | null }): string | null {
-  const tracking = destination.name ? [`refs/remotes/${destination.name}/HEAD`, `refs/remotes/${destination.name}/main`] : [];
+  const tracking = destination.name ? ["HEAD", "main", "master"].map(branch => `refs/remotes/${destination.name}/${branch}`) : [];
   const target = destination.head ?? tracking.find(commitExists);
   return target ? mergeBase(ref.localOid, target) : null;
 }

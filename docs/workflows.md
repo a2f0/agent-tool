@@ -121,12 +121,12 @@ titles always use the full subject policy. These explicit checks do not execute
 commitlint configuration; keep any additional project commitlint rules locally.
 
 Binary checks use Git's binary numstat classification and NUL-delimited names,
-including rename destinations and type changes (a symlink replaced by a
-binary file). Deleted files are excluded. `--all` checks the
-entire index; `--staged` checks its delta. The default `--from-upstream` finds
-upstream, then `origin/$GITHUB_BASE_REF`, `origin/main`, or local `main`, and
-compares the merge base to HEAD. Pass `--range` in CI or hooks when the exact
-base is already known.
+including rename destinations and type changes (a symlink replaced by a binary
+file). Deleted files are excluded. `--all` checks the entire index; `--staged`
+checks its delta. The default `--from-upstream` finds upstream, then
+`origin/$GITHUB_BASE_REF`, `origin/main`, `origin/master`, or local `main` or
+`master`, and compares the merge base to HEAD. Pass `--range` in CI or hooks
+when the exact base is already known.
 
 `binaries.allow` is an array of repository-relative Bun globs, defaulting to
 empty. Each entry names a folder before any wildcard (`assets/fonts/*/*.ttf`,
@@ -136,14 +136,18 @@ fails to load, so narrow such entries before upgrading. A change is judged by
 the allowlist committed at the commit it starts from, never by its own copy:
 HEAD's for `--staged` and `--all`; the range's base for `--range` (`A` in
 `A..B`, their merge base in `A...B`); by default, where HEAD meets the default
-branch (`origin/$GITHUB_BASE_REF`, `origin/HEAD`, `origin/main`, or `main`),
-not the upstream a branch may already have widened; and in the push gate,
-where each pushed tip meets the destination's default branch: the HEAD its
-listing advertises, else this clone's `refs/remotes/<remote>/HEAD` or
-`refs/remotes/<remote>/main`, never the pushed branch's own old tip. No such
-commit, no `agent-tool.json` there, or one that does not parse allows nothing,
-while a change that adds no binary can still repair it. The JSON output names
-that commit and its list as `policy`, with a `hint` when a file is refused.
+branch (`origin/$GITHUB_BASE_REF`, `origin/HEAD`, then `main` or `master` on
+`origin` or locally), not the upstream a branch may already have widened; and
+in the push gate, where each pushed tip meets the destination's default
+branch: the HEAD its listing advertises, else this clone's
+`refs/remotes/<remote>/HEAD`, `main`, or `master`, never the pushed branch's
+own old tip. No such commit, no `agent-tool.json` there, or one that does not
+parse allows nothing, while a change that adds no binary can still repair it.
+The JSON output names that commit and its list as `policy`, with a `hint` when
+a file is refused. The list is always the repository root's `agent-tool.json`
+at that commit; `AGENT_TOOL_CONFIG` and the working directory do not change
+it. A `--range` of `A...B` with more than one merge base is refused rather
+than guessed.
 
 The list is the repository owner's decision. An agent adds a path only when
 the user names it, and a widening lands in its own change before the files it

@@ -128,6 +128,19 @@ test("by default the allowlist comes from where HEAD meets the default branch, n
   f.git(["update-ref", "-d", "refs/remotes/origin/main"]); f.git(["branch", "-q", "-m", "main", "trunk"]);
   expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: null, allow: [] } });
 });
+test("a range is judged by the commit it starts from, a three-dot range by the merge base", () => {
+  const f = fixture(); const start = f.git(["rev-parse", "HEAD"]);
+  f.git(["switch", "-q", "-c", "allowing"]);
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  f.git(["switch", "-q", "-c", "adding", start]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
+  // Diverged branches: the merge base, not the left side, holds the allowlist for A...B.
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing...adding"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: start, allow: [] } });
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing..adding"]).stdout)).toMatchObject({ ok: true, policy: { from: f.git(["rev-parse", "allowing"]), allow: ["icon.png"] } });
+  // One revision compares it to the working tree and reads its allowlist.
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing"]).stdout)).toMatchObject({ ok: true, binaries: ["icon.png"], policy: { from: f.git(["rev-parse", "allowing"]) } });
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", start]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: start } });
+});
 test("allowlist entries name a folder before any wildcard, or one file", () => {
   const allow = (patterns: string[]) => parseConfig(JSON.stringify({ schemaVersion: 1, binaries: { allow: patterns } })).binaries.allow;
   const accepted = ["src/skyline.jpg", "skyline.jpg", "a!.png", "assets/a!b/*.png", "assets/fonts/*/*.ttf", "docs/fidelity/**/*.png", "genesis/{avatars,photos}/*.jpg"];

@@ -98,7 +98,7 @@ export function binaryPolicyAt(commit: string | null): BinaryPolicy {
   catch (error) { return { from: commit, allow: [], error: (error as Error).message }; }
 }
 
-/** The commit a range starts from: `A` in `A..B`, their merge base in `A...B`, or the one revision a diff against the working tree names. */
+/** The commit a range starts from: `A` in `A..B`, their one merge base in `A...B`, or the one revision a diff against the working tree names. */
 function rangeBase(range: string): string {
   const revisions = git(["rev-parse", range]).split("\n").filter(Boolean);
   const bases = revisions.filter(line => line.startsWith("^")).map(line => line.slice(1));
@@ -116,7 +116,7 @@ export function binariesCommand(args: string[]): number {
   // The index is judged by HEAD's committed allowlist, a range by its base's.
   let policyCommit = staged || all ? (commitExists("HEAD") ? git(["rev-parse", "HEAD"]) : null) : range ? rangeBase(range) : null;
   if (!revisions.length) {
-    const targets = [...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main"];
+    const targets = [...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"];
     const base = ["@{upstream}", ...targets.filter(ref => ref !== "refs/remotes/origin/HEAD")].find(commitExists);
     assert(base, "No upstream/base ref is available; pass --range explicitly."); revisions = [`${base}...HEAD`];
     // The allowlist comes from where HEAD meets the default branch, never from an upstream this branch may already have widened; without one, nothing is allowed.
