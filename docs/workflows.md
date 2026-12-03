@@ -121,13 +121,45 @@ titles always use the full subject policy. These explicit checks do not execute
 commitlint configuration; keep any additional project commitlint rules locally.
 
 Binary checks use Git's binary numstat classification and NUL-delimited names,
-including rename destinations and type changes (a symlink replaced by a
-binary file). Deleted files are excluded. `--all` checks the
-entire index; `--staged` checks its delta. The default `--from-upstream` finds
-upstream, then `origin/$GITHUB_BASE_REF`, `origin/main`, or local `main`, and
-compares the merge base to HEAD. Pass `--range` in CI or hooks when the exact
-base is already known. `binaries.allow` is an array of repository-relative Bun
-globs, defaulting to empty. Keep existing generated binary allowlists explicit.
+including rename destinations and type changes (a symlink replaced by a binary
+file). Deleted files are excluded. `--all` checks the entire index; `--staged`
+checks its delta. The default `--from-upstream` finds upstream, then
+`origin/$GITHUB_BASE_REF`, `origin/main`, `origin/master`, or local `main` or
+`master`, and compares the merge base to HEAD. Pass `--range` in CI or hooks
+when the exact base is already known.
+
+`binaries.allow` is an array of repository-relative Bun globs, defaulting to
+empty. Each entry names a folder before any wildcard (`assets/fonts/*/*.ttf`,
+`docs/fidelity/**/*.png`) or names one file (`src/skyline.jpg`); `*.png`,
+`**/*.png`, `**`, and a leading `!` are refused, and a config holding one
+fails to load, so narrow such entries before upgrading. A change is judged by
+the allowlist committed at the commit it starts from, never by its own copy:
+HEAD's for `--staged` and `--all`; the range's base for `--range` (`A` in
+`A..B`, their merge base in `A...B`); by default, where HEAD meets the default
+branch (`origin/$GITHUB_BASE_REF`, `origin/HEAD`, then `main` or `master` on
+`origin` or locally), not the upstream a branch may already have widened; and
+in the push gate, where each pushed tip meets the destination's default
+branch: the HEAD its listing advertises, else this clone's
+`refs/remotes/<remote>/HEAD`, `main`, or `master`, never the pushed branch's
+own old tip. Only `binaries.allow` is read there, so settings another
+agent-tool version knows do not hide it. No such commit, no `agent-tool.json`
+there, or an allowlist that does not parse allows nothing, while a change that
+adds no binary can still repair it. The JSON output names that commit and its
+list as `policy`, with a `hint` when a file is refused. The list is always the
+repository root's `agent-tool.json` at that commit; `AGENT_TOOL_CONFIG` and
+the working directory do not change it. A `--range` of `A...B` with more than
+one merge base is refused rather than guessed; the default mode and the push
+gate take the merge base Git chooses, which is already on the default branch.
+`--staged` and `--all` trust HEAD's committed list, which a branch's own
+earlier commits may have widened, so CI enforces the rule with the default
+mode or `--range <base>...HEAD` against the PR base; the push gate only
+refuses sooner. A first push to an empty destination, with no tracking ref of
+it either, has no default branch to read, so it refuses every binary in the
+pushed history.
+
+The list is the repository owner's decision. An agent adds a path only when
+the user names it, and a widening lands in its own change before the files it
+allows; a refused binary is a reason to stop and ask, not to widen the list.
 
 ## Installed hooks
 
@@ -271,6 +303,10 @@ failure that matters. When the listing fails, only the remote's old tip that
 Git reported is subtracted, when this clone has it. Binaries are checked per
 commit against its parent; a merge counts only paths that differ from every
 parent, so a binary a merged base already carried is not charged to the push.
+They are judged by the allowlist where the pushed tip meets the destination's
+default branch, from the HEAD its listing advertises or this clone's tracking
+ref of it, so neither the push nor an earlier push of the same branch can
+allow its own binaries.
 
 Steps check the working tree. CI is the authority, so the gate does not refuse
 a push whose pushed commit is not the checked-out HEAD, or whose tree has

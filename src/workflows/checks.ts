@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { loadConfig, type AgentToolConfig } from "../config";
+import { validateBinaryAllow } from "./config";
 import { validateCommitSubject } from "../pr/validateCommitSubject";
 import { stripPrNumberSuffix } from "../pr/prNumberSuffix";
 import { assert, git, option, flag, output } from "./core";
@@ -72,6 +73,47 @@ export function binaryPaths(source: string): string[] {
   return result;
 }
 
+/** Where `checks binaries` and the push gate's guard read the allowlist from, and what it allows. */
+export interface BinaryPolicy { from: string | null; allow: string[]; error?: string }
+
+export const BINARY_HINT = "binaries.allow is read from agent-tool.json at policy.from: the commit a range or push starts from, or HEAD for --staged and --all, never from the files being checked. Its paths are the repository owner's decision: ask before adding one, and land the addition in its own change before the files it allows.";
+
+export const commitExists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore", env: gitEnvironment() }).status === 0;
+
+/** The merge base of two commits, or null when they share no history. */
+export function mergeBase(left: string, right: string): string | null {
+  const result = spawnSync("git", ["merge-base", left, right], { encoding: "utf8", env: gitEnvironment() });
+  return result.status === 0 ? result.stdout.trim() || null : null;
+}
+
+/**
+ * `binaries.allow` as committed at the commit a change starts from. Only that
+ * setting is read, so settings another agent-tool version knows do not hide it.
+ * No commit, no agent-tool.json there, or an allowlist that does not parse
+ * allows nothing, so a change that adds no binary can still repair it.
+ */
+export function binaryPolicyAt(commit: string | null): BinaryPolicy {
+  if (!commit) return { from: null, allow: [] };
+  const shown = spawnSync("git", ["cat-file", "blob", `${commit}:agent-tool.json`], { encoding: "utf8", env: gitEnvironment(), maxBuffer: 16 * 1024 * 1024 });
+  if (shown.error) return { from: commit, allow: [], error: shown.error.message };
+  if (shown.status !== 0) return { from: commit, allow: [] };
+  try {
+    const config: unknown = JSON.parse(shown.stdout);
+    const binaries = config && typeof config === "object" ? (config as { binaries?: unknown }).binaries : undefined;
+    const allow = binaries && typeof binaries === "object" ? (binaries as { allow?: unknown }).allow : undefined;
+    return { from: commit, allow: binaries === undefined || allow === undefined ? [] : validateBinaryAllow(allow) };
+  }
+  catch (error) { return { from: commit, allow: [], error: (error as Error).message }; }
+}
+
+/** The commit a range starts from: `A` in `A..B`, their one merge base in `A...B`, or the one revision a diff against the working tree names. */
+function rangeBase(range: string): string {
+  const revisions = git(["rev-parse", range]).split("\n").filter(Boolean);
+  const bases = revisions.filter(line => line.startsWith("^")).map(line => line.slice(1));
+  assert(bases.length === 1 || (bases.length === 0 && revisions.length === 1), "Pass --range as <base>..<head>, <base>...<head>, or one revision, so the commit the allowlist is read from is known.");
+  return bases[0] ?? revisions[0]!;
+}
+
 export function binariesCommand(args: string[]): number {
   const staged = flag(args, "--staged");
   const all = flag(args, "--all");
@@ -79,22 +121,28 @@ export function binariesCommand(args: string[]): number {
   const range = option(args, "--range");
   assert(!args.length && [staged, all, upstream, !!range].filter(Boolean).length <= 1 && !range?.startsWith("-"), "Usage: checks binaries [--staged|--all|--range <range>|--from-upstream]");
   let revisions = staged ? ["--cached"] : all ? ["--cached", git(["hash-object", "-t", "tree", "--stdin"])] : range ? [range] : [];
+  // The index is judged by HEAD's committed allowlist, a range by its base's.
+  let policyCommit = staged || all ? (commitExists("HEAD") ? git(["rev-parse", "HEAD"]) : null) : range ? rangeBase(range) : null;
   if (!revisions.length) {
-    const candidates = ["@{upstream}", ...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/main", "refs/heads/main"];
-    const base = candidates.find(ref => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore" }).status === 0);
+    const targets = [...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"];
+    const base = ["@{upstream}", ...targets.filter(ref => ref !== "refs/remotes/origin/HEAD")].find(commitExists);
     assert(base, "No upstream/base ref is available; pass --range explicitly."); revisions = [`${base}...HEAD`];
+    // The allowlist comes from where HEAD meets the default branch, never from an upstream this branch may already have widened; without one, nothing is allowed.
+    const target = targets.find(commitExists);
+    policyCommit = target ? mergeBase(target, "HEAD") : null;
   }
   const files = diffBinaries(revisions);
-  const rejected = rejectedBinaries(files, loadConfig());
-  output({ ok: !rejected.length, binaries: files, rejected }); return rejected.length ? 1 : 0;
+  const policy = binaryPolicyAt(policyCommit);
+  const rejected = rejectedBinaries(files, policy.allow);
+  output({ ok: !rejected.length, binaries: files, rejected, policy, ...(rejected.length ? { hint: BINARY_HINT } : {}) }); return rejected.length ? 1 : 0;
 }
 
 function diffBinaries(revisions: string[]): string[] {
   return binaryPaths(git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--diff-filter=ACMRT", ...revisions, "--"]));
 }
 
-export function rejectedBinaries(files: string[], config: AgentToolConfig): string[] {
-  const allowed = config.binaries.allow.map(pattern => new Bun.Glob(pattern));
+export function rejectedBinaries(files: string[], allow: string[]): string[] {
+  const allowed = allow.map(pattern => new Bun.Glob(pattern));
   return files.filter(file => !allowed.some(pattern => pattern.match(file)));
 }
 

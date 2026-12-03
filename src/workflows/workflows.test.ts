@@ -14,7 +14,7 @@ const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 function fixture(config: Record<string, unknown> = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "workflow-tests-")); directories.push(root);
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", AGENT_TOOL_CONFIG: "" };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", AGENT_TOOL_CONFIG: "", GITHUB_BASE_REF: "" };
   const git = (args: string[]) => execFileSync("git", args, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const run = (args: string[], extra: NodeJS.ProcessEnv = {}, stdio: StdioOptions = "pipe") => spawnSync(process.execPath, [cli, ...args], { cwd: root, env: { ...env, ...extra }, encoding: "utf8", timeout: 15000, stdio });
   git(["init", "-b", "main"]); git(["config", "user.name", "Test"]); git(["config", "user.email", "test@example.com"]); git(["config", "commit.gpgsign", "false"]);
@@ -79,9 +79,90 @@ test("commit checking rejects unsigned commits, trailers and invalid revisions",
   const f = fixture({ commits: { signatures: "present" } }); expect(f.run(["commits", "check", "--range", "HEAD"]).status).toBe(1); expect(f.run(["commits", "check", "--range", "missing"]).status).toBe(1); expect(f.run(["commits", "check", "--range", "HEAD", "--exclude", "HEAD"]).status).toBe(0);
   writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1 })); f.git(["add", "."]); f.git(["commit", "-m", "chore: adjust\n\nCo-authored-by: Someone <a@example.com>"]); expect(f.run(["commits", "check", "--range", "HEAD^..HEAD"]).status).toBe(1);
 });
-test("binary staged/all checks honor allowlist", () => {
-  const f = fixture(); writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1, 2, 3])); f.git(["add", "icon.png"]); expect(f.run(["checks", "binaries", "--staged"]).status).toBe(1);
-  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["*.png"] } })); expect(f.run(["checks", "binaries", "--all"]).status).toBe(0);
+test("binary checks read the allowlist from the commit a change starts from", () => {
+  const f = fixture(); const allowIcon = JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } });
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1, 2, 3])); f.git(["add", "icon.png"]);
+  // Neither a working-tree nor a staged allowlist approves: the index is judged by HEAD's committed one.
+  writeFileSync(path.join(f.root, "agent-tool.json"), allowIcon);
+  expect(f.run(["checks", "binaries", "--staged"]).status).toBe(1);
+  f.git(["add", "agent-tool.json"]);
+  let result = f.run(["checks", "binaries", "--staged"]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "HEAD"]), allow: [] }, hint: expect.stringContaining("ask before adding one") });
+  // Committed together, the widening and the binary are one change, judged by its base.
+  f.git(["commit", "-qm", "feat: allow and add the icon"]);
+  expect(f.run(["checks", "binaries", "--range", "HEAD^..HEAD"]).status).toBe(1);
+  expect(f.run(["checks", "binaries", "--range", "HEAD^...HEAD"]).status).toBe(1);
+  // Once the allowlist is in the base, the files it allows pass, and others do not.
+  result = f.run(["checks", "binaries", "--all"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, policy: { allow: ["icon.png"] } });
+  expect(JSON.parse(result.stdout).hint).toBeUndefined();
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 4, 5])); writeFileSync(path.join(f.root, "other.png"), Buffer.from([0, 6]));
+  f.git(["add", "."]); f.git(["commit", "-qm", "feat: change the icon"]);
+  result = f.run(["checks", "binaries", "--range", "HEAD^..HEAD"]);
+  expect(JSON.parse(result.stdout)).toMatchObject({ binaries: ["icon.png", "other.png"], rejected: ["other.png"] });
+  // A base without agent-tool.json, or with one that does not parse, allows nothing.
+  f.git(["rm", "-q", "agent-tool.json"]); f.git(["commit", "-qm", "chore: drop the policy"]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 7])); f.git(["add", "."]); f.git(["commit", "-qm", "feat: icon again"]);
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "HEAD^..HEAD"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { allow: [] } });
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["*.png"] } })); f.git(["add", "."]); f.git(["commit", "-qm", "chore: broad policy"]);
+  // The change that repairs a broken base allowlist cannot use its own repair.
+  writeFileSync(path.join(f.root, "agent-tool.json"), allowIcon); writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 8])); f.git(["add", "."]); f.git(["commit", "-qm", "fix: repair the policy"]);
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "HEAD^..HEAD"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { allow: [], error: expect.stringContaining("'*.png' must name a folder") } });
+  // A range whose base is ambiguous is refused rather than guessed.
+  f.git(["switch", "-q", "-c", "side", "HEAD^"]); f.git(["commit", "-q", "--allow-empty", "-m", "chore: side"]); f.git(["merge", "-q", "--no-edit", "main"]);
+  expect(f.run(["checks", "binaries", "--range", "HEAD^!"]).stderr).toContain("so the commit the allowlist is read from is known");
+});
+test("by default the allowlist comes from where HEAD meets the default branch, not from its upstream", () => {
+  const f = fixture(); f.git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  f.git(["switch", "-q", "-c", "feat/icon"]);
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  // The widening was pushed earlier, so the branch's upstream already carries it.
+  f.git(["branch", "-q", "pushed", "HEAD"]); f.git(["config", "branch.feat/icon.remote", "."]); f.git(["config", "branch.feat/icon.merge", "refs/heads/pushed"]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
+  const result = f.run(["checks", "binaries"]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ binaries: ["icon.png"], rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] } });
+  // Without any default-branch ref, nothing is allowed rather than the upstream's widening.
+  f.git(["update-ref", "-d", "refs/remotes/origin/main"]); f.git(["branch", "-q", "-m", "main", "trunk"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: null, allow: [] } });
+});
+test("the default branch may be master, or only what origin/HEAD names", () => {
+  const f = fixture(); f.git(["branch", "-q", "-m", "main", "master"]);
+  f.git(["switch", "-q", "-c", "feat/icon"]);
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  f.git(["branch", "-q", "pushed", "HEAD"]); f.git(["config", "branch.feat/icon.remote", "."]); f.git(["config", "branch.feat/icon.merge", "refs/heads/pushed"]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
+  const master = f.git(["rev-parse", "master"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
+  // origin/HEAD names the default branch ahead of origin/main, and the PR base in CI ahead of both.
+  f.git(["update-ref", "refs/remotes/origin/trunk", "master"]); f.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]); f.git(["branch", "-q", "-D", "master"]);
+  f.git(["update-ref", "refs/remotes/origin/main", "pushed"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
+  expect(JSON.parse(f.run(["checks", "binaries"], { GITHUB_BASE_REF: "main" }).stdout)).toMatchObject({ ok: true, policy: { from: f.git(["rev-parse", "pushed"]), allow: ["icon.png"] } });
+});
+test("a range is judged by the commit it starts from, a three-dot range by the merge base", () => {
+  const f = fixture(); const start = f.git(["rev-parse", "HEAD"]);
+  f.git(["switch", "-q", "-c", "allowing"]);
+  // A setting this version does not know does not hide the allowlist.
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, future: { setting: true }, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  f.git(["switch", "-q", "-c", "adding", start]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
+  // Diverged branches: the merge base, not the left side, holds the allowlist for A...B.
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing...adding"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: start, allow: [] } });
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing..adding"]).stdout)).toMatchObject({ ok: true, policy: { from: f.git(["rev-parse", "allowing"]), allow: ["icon.png"] } });
+  // One revision compares it to the working tree and reads its allowlist.
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", "allowing"]).stdout)).toMatchObject({ ok: true, binaries: ["icon.png"], policy: { from: f.git(["rev-parse", "allowing"]) } });
+  expect(JSON.parse(f.run(["checks", "binaries", "--range", start]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: start } });
+});
+test("allowlist entries name a folder before any wildcard, or one file", () => {
+  const allow = (patterns: string[]) => parseConfig(JSON.stringify({ schemaVersion: 1, binaries: { allow: patterns } })).binaries.allow;
+  const accepted = ["src/skyline.jpg", "skyline.jpg", "a!.png", "assets/a!b/*.png", "assets/fonts/*/*.ttf", "docs/fidelity/**/*.png", "genesis/{avatars,photos}/*.jpg"];
+  expect(allow(accepted)).toEqual(accepted);
+  for (const pattern of ["*.png", "**/*.png", "**", "*", "{assets,docs}/*.png", "[a]ssets/x.png", "!x.png", "?.png", "assets//x.png", "./x.png"]) {
+    expect(() => allow([pattern])).toThrow("binaries.allow");
+  }
 });
 test("hook preview is read-only and edited installed hooks are preserved", () => {
   const f = hooksFixture(); const destination = path.join(f.root, ".git/hooks/pre-push"); expect(f.run(["hooks", "install"]).status).toBe(0); expect(existsSync(destination)).toBe(false); expect(f.run(["hooks", "install", "--apply"]).status).toBe(0); expect(f.run(["hooks", "check"]).status).toBe(0);
