@@ -40,7 +40,8 @@ export function validateWorkflowConfig(config: WorkflowConfig): void {
   if (broad !== undefined) throw new Error(`Invalid config setting 'binaries.allow': '${broad}' must name a folder before any wildcard, or name one file.`);
 }
 
-const GLOB_SYNTAX = /[*?[\]{}!]/;
+/** Bun glob syntax; `!` is syntax only at the start, where it negates the whole pattern. */
+const GLOB_SYNTAX = /[*?[\]{}]|^!/;
 
 /**
  * An allowlist entry names one file, or names a folder before any wildcard, so

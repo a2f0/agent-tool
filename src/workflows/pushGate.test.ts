@@ -487,10 +487,29 @@ test("an allowlist widened in an earlier push of the branch does not approve its
   expect(result.status).toBe(1);
   // The destination advertises HEAD, so the allowlist comes from where the branch meets main.
   expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] } } });
-  // A destination that advertises no HEAD falls back to the commit the push builds on.
+  // A destination that advertises no HEAD falls back to this clone's tracking ref of main, never the branch's own old tip.
   f.git(["symbolic-ref", "HEAD", "refs/heads/unborn"], f.remote);
   result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]]);
-  expect(result.status).toBe(0);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ details: { policy: { from: f.git(["rev-parse", "main"]) } } });
+}, 60_000);
+
+test("a clone that lacks the destination's HEAD judges by its tracking ref of the default branch", () => {
+  const f = fixture({ pushGate: {} });
+  f.git(["push", "-q", "origin", "main"]); f.git(["symbolic-ref", "HEAD", "refs/heads/main"], f.remote);
+  f.git(["switch", "-q", "-c", "feat/icon"]);
+  f.writeConfig({ pushGate: {}, binaries: { allow: ["icon.png"] } }); f.git(["commit", "-qam", "chore: allow the icon"]);
+  const widened = f.git(["rev-parse", "HEAD"]);
+  f.git(["push", "-q", "--no-verify", "origin", "feat/icon"]);
+  // Someone else moves main on the destination, and this clone has not fetched it.
+  const other = path.join(path.dirname(f.remote), "other");
+  f.git(["clone", "-q", f.remote, other], path.dirname(f.remote));
+  for (const [key, value] of [["user.name", "Other"], ["user.email", "other@example.com"], ["commit.gpgsign", "false"]]) f.git(["config", key!, value!], other);
+  writeFileSync(path.join(other, "tracked"), "moved\n"); f.git(["commit", "-qam", "chore: move main"], other); f.git(["push", "-q", "--no-verify", "origin", "main"], other);
+  const binary = f.commit("feat: icon", "icon.png", Buffer.from([0, 1]));
+  const result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] } } });
 }, 60_000);
 
 test("binaries already on the remote that a merge brings in are not counted against the push", () => {

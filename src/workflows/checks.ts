@@ -77,7 +77,7 @@ export interface BinaryPolicy { from: string | null; allow: string[]; error?: st
 
 export const BINARY_HINT = "binaries.allow is read from agent-tool.json at the commit this change starts from (policy.from), never from the change itself, so no change can allow its own binaries. Its paths are the repository owner's decision: ask before adding one, and land the addition in its own change before the files it allows.";
 
-const commitExists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore" }).status === 0;
+export const commitExists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore", env: gitEnvironment() }).status === 0;
 
 /** The merge base of two commits, or null when they share no history. */
 export function mergeBase(left: string, right: string): string | null {
@@ -119,8 +119,9 @@ export function binariesCommand(args: string[]): number {
     const targets = [...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main"];
     const base = ["@{upstream}", ...targets.filter(ref => ref !== "refs/remotes/origin/HEAD")].find(commitExists);
     assert(base, "No upstream/base ref is available; pass --range explicitly."); revisions = [`${base}...HEAD`];
-    // The allowlist comes from where HEAD meets the default branch, not from an upstream this branch may already have widened.
-    policyCommit = mergeBase(targets.find(commitExists) ?? base, "HEAD");
+    // The allowlist comes from where HEAD meets the default branch, never from an upstream this branch may already have widened; without one, nothing is allowed.
+    const target = targets.find(commitExists);
+    policyCommit = target ? mergeBase(target, "HEAD") : null;
   }
   const files = diffBinaries(revisions);
   const policy = binaryPolicyAt(policyCommit);

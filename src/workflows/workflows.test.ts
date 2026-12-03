@@ -124,10 +124,13 @@ test("by default the allowlist comes from where HEAD meets the default branch, n
   const result = f.run(["checks", "binaries"]);
   expect(result.status).toBe(1);
   expect(JSON.parse(result.stdout)).toMatchObject({ binaries: ["icon.png"], rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] } });
+  // Without any default-branch ref, nothing is allowed rather than the upstream's widening.
+  f.git(["update-ref", "-d", "refs/remotes/origin/main"]); f.git(["branch", "-q", "-m", "main", "trunk"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: null, allow: [] } });
 });
 test("allowlist entries name a folder before any wildcard, or one file", () => {
   const allow = (patterns: string[]) => parseConfig(JSON.stringify({ schemaVersion: 1, binaries: { allow: patterns } })).binaries.allow;
-  const accepted = ["src/skyline.jpg", "skyline.jpg", "assets/fonts/*/*.ttf", "docs/fidelity/**/*.png", "genesis/{avatars,photos}/*.jpg"];
+  const accepted = ["src/skyline.jpg", "skyline.jpg", "a!.png", "assets/a!b/*.png", "assets/fonts/*/*.ttf", "docs/fidelity/**/*.png", "genesis/{avatars,photos}/*.jpg"];
   expect(allow(accepted)).toEqual(accepted);
   for (const pattern of ["*.png", "**/*.png", "**", "*", "{assets,docs}/*.png", "[a]ssets/x.png", "!x.png", "?.png", "assets//x.png", "./x.png"]) {
     expect(() => allow([pattern])).toThrow("binaries.allow");

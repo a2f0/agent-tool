@@ -10,7 +10,7 @@ import { checkInstalledPermissions, PERMISSIONS_MANIFEST } from "../permissions/
 import { checkInstalledSkills } from "../skills/install";
 import { SKILLS_MANIFEST } from "../skills/manifest";
 import { branchErrors, parsePrePushInput, pushedBranches, zeroOid, type PushTuple } from "./branch";
-import { BINARY_HINT, binariesAddedByCommits, binaryPolicyAt, commitFindings, mergeBase, rejectedBinaries } from "./checks";
+import { BINARY_HINT, binariesAddedByCommits, binaryPolicyAt, commitExists, commitFindings, mergeBase, rejectedBinaries } from "./checks";
 import { assert, checkoutRoot, git, output } from "./core";
 import { checkHooks } from "./hooks";
 import { resolveStep, type StepFinding } from "./pushGateSteps";
@@ -160,6 +160,19 @@ function guard(guards: Guard[], name: string, ref: string | undefined, check: ()
   guards.push({ name, ...(ref ? { ref } : {}), ...result, durationMs: Math.round(performance.now() - started) });
 }
 
+/**
+ * The commit a pushed ref's binaries are judged from: where its tip meets the
+ * destination's default branch, from the HEAD the destination advertises,
+ * else from this clone's tracking ref of it; without either, null, which
+ * allows nothing. The branch's own old tip never counts, since an earlier push
+ * of the branch could have widened the allowlist.
+ */
+function binaryPolicyBase(ref: PushedRef, destination: { name: string | null; head: string | null }): string | null {
+  const tracking = destination.name ? [`refs/remotes/${destination.name}/HEAD`, `refs/remotes/${destination.name}/main`] : [];
+  const target = destination.head ?? tracking.find(commitExists);
+  return target ? mergeBase(ref.localOid, target) : null;
+}
+
 /** The built-in trust guards, from the same implementations as `hooks check`, `skills check`, `permissions check`, `branch check --pre-push`, `commits check`, and `checks binaries`. */
 function runGuards(root: string, config: AgentToolConfig, tuples: PushTuple[], destination: ReturnType<typeof listDestination>): { guards: Guard[]; refs: PushedRef[] } {
   const guards: Guard[] = [];
@@ -176,10 +189,9 @@ function runGuards(root: string, config: AgentToolConfig, tuples: PushTuple[], d
   for (const ref of refs.filter(item => !item.deleted)) {
     guard(guards, "commits", ref.remoteRef, () => { const findings = commitFindings(ref.commits, config); return { ok: !findings.length, details: { checked: ref.commits.length, findings } }; });
     guard(guards, "binaries", ref.remoteRef, () => {
-      // The allowlist comes from where the pushed tip meets the destination's default branch, so neither this push nor an earlier push of the branch can allow its own binaries.
-      const policy = binaryPolicyAt(destination.head ? mergeBase(ref.localOid, destination.head) : ref.base);
+      const policy = binaryPolicyAt(binaryPolicyBase(ref, destination));
       const rejected = rejectedBinaries(binariesAddedByCommits(ref.commits), policy.allow);
-      return { ok: !rejected.length, details: { rejected, policy, hint: BINARY_HINT } };
+      return { ok: !rejected.length, details: { rejected, policy, ...(rejected.length ? { hint: BINARY_HINT } : {}) } };
     });
   }
   return { guards, refs };
