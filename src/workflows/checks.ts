@@ -76,7 +76,7 @@ export function binaryPaths(source: string): string[] {
 /** Where `checks binaries` and the push gate's guard read the allowlist from, and what it allows. */
 export interface BinaryPolicy { from: string | null; allow: string[]; error?: string }
 
-export const BINARY_HINT = "binaries.allow is read from agent-tool.json at the commit this change starts from (policy.from), never from the change itself, so no change can allow its own binaries. Its paths are the repository owner's decision: ask before adding one, and land the addition in its own change before the files it allows.";
+export const BINARY_HINT = "binaries.allow is read from agent-tool.json at policy.from: the commit a range or push starts from, or HEAD for --staged and --all, never from the files being checked. Its paths are the repository owner's decision: ask before adding one, and land the addition in its own change before the files it allows.";
 
 export const commitExists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore", env: gitEnvironment() }).status === 0;
 

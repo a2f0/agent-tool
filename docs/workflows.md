@@ -150,6 +150,11 @@ repository root's `agent-tool.json` at that commit; `AGENT_TOOL_CONFIG` and
 the working directory do not change it. A `--range` of `A...B` with more than
 one merge base is refused rather than guessed; the default mode and the push
 gate take the merge base Git chooses, which is already on the default branch.
+`--staged` and `--all` trust HEAD's committed list, which a branch's own
+earlier commits may have widened, so CI enforces the rule with the default
+mode or `--range <base>...HEAD` against the PR base; the push gate only
+refuses sooner. A first push to an empty destination has no default branch to
+read, so it refuses every binary in the pushed history.
 
 The list is the repository owner's decision. An agent adds a path only when
 the user names it, and a widening lands in its own change before the files it
