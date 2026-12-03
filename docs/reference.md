@@ -867,10 +867,11 @@ counted under their manifest, and a missing or malformed manifest adds nothing.
 Files are materialized from raw Git blobs with collision and path
 validation, and diffs are text-only without external drivers. Attributes
 cannot hide text from the diff, and content decides what is binary: a changed
-path whose committed blob (the old one for a deletion) has a NUL byte in its
-first 8000 bytes, Git's own test, is left out of the patch and listed after
-it with its status, sizes, and blob IDs, so a committed image cannot exhaust
-the reviewer's prompt. Snapshots are
+path with a blob on either side holding a NUL byte in its first 8000 bytes,
+Git's own test, is left out of the patch and listed after it with its status,
+and each side's kind, size, and blob or submodule commit; text or a submodule
+commit that replaces binary content follows as a new file. A committed image
+cannot exhaust the reviewer's prompt. Snapshots are
 cleaned up, output must end in a verdict, and an incomplete but successful run
 is retried once. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a

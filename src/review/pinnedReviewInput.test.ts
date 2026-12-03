@@ -15,7 +15,7 @@ import type { PrContext } from "../git/prContext";
 import { installPermissions } from "../permissions/install";
 import { installSkills } from "../skills/install";
 import { bundledSkillFiles } from "../skills/manifest";
-import { withPinnedReviewInput } from "./pinnedReviewInput";
+import { reviewDiff, withPinnedReviewInput } from "./pinnedReviewInput";
 
 const repositories: string[] = [];
 
@@ -52,6 +52,26 @@ function createRepository(): {
     baseCommit,
     headCommit: git(rootDir, "rev-parse", "HEAD"),
   };
+}
+
+const featureContext: PrContext = {
+  branch: "feature",
+  repo: "owner/repository",
+  prNumber: "",
+  title: "",
+  baseRef: "main",
+};
+
+/** Commit files on main, as the reviewed base, and merge them into feature. */
+function commitOnMain(rootDir: string, files: Record<string, string | Buffer>): void {
+  git(rootDir, "switch", "--quiet", "main");
+  for (const [name, contents] of Object.entries(files)) {
+    writeFileSync(path.join(rootDir, name), contents);
+  }
+  git(rootDir, "add", ".");
+  git(rootDir, "commit", "--quiet", "-m", "test: base files");
+  git(rootDir, "switch", "--quiet", "feature");
+  git(rootDir, "merge", "--quiet", "--no-edit", "main");
 }
 
 afterEach(() => {
@@ -155,59 +175,117 @@ describe("withPinnedReviewInput", () => {
 
   test("lists binary content by path, size, and blob instead of patching its bytes", async () => {
     const { rootDir } = createRepository();
+    commitOnMain(rootDir, {
+      "photo.png": Buffer.from([0x00, 0x01]),
+      "notes.txt": "notes\n",
+    });
     const image = Buffer.concat([
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]),
       Buffer.from("BINARY-PAYLOAD-MARKER"),
     ]);
     writeFileSync(path.join(rootDir, "image.png"), image);
+    writeFileSync(path.join(rootDir, "photo.png"), Buffer.from([0x00, 0x01, 0x02]));
+    writeFileSync(path.join(rootDir, "notes.txt"), Buffer.from([0x00, 0x03]));
+    // A literal exclusion: as a glob, `[t]racked.txt` would hide tracked.txt.
+    writeFileSync(path.join(rootDir, "[t]racked.txt"), Buffer.from([0x00, 0x04]));
+    writeFileSync(path.join(rootDir, "line\nbreak.bin"), Buffer.from([0x00, 0x05]));
     // A branch cannot force binary bytes into the prompt by calling them text.
     writeFileSync(path.join(rootDir, ".gitattributes"), "image.png text diff\n");
     git(rootDir, "add", ".");
-    git(rootDir, "commit", "--quiet", "-m", "test: add image");
-    const blob = git(rootDir, "rev-parse", "HEAD:image.png");
+    git(rootDir, "commit", "--quiet", "-m", "test: change binaries");
+    const blob = (file: string) => git(rootDir, "rev-parse", `HEAD:${file}`);
+    const based = (file: string) => git(rootDir, "rev-parse", `main:${file}`);
 
-    const context: PrContext = {
-      branch: "feature",
-      repo: "owner/repository",
-      prNumber: "",
-      title: "",
-      baseRef: "main",
-    };
-    await withPinnedReviewInput(rootDir, context, (input) => {
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
       expect(input.diff).toContain("+reviewed");
       expect(input.diff).toContain("+image.png text diff");
       expect(input.diff).not.toContain("BINARY-PAYLOAD-MARKER");
-      expect(input.diff).toContain(
-        `A "image.png": absent -> ${image.length} bytes (blob ${blob})`,
-      );
+      expect(input.diff).not.toContain("\0");
+      expect(input.diff).toContain("# Binary files: 5 changed path(s)");
+      for (const line of [
+        `A "image.png": absent -> binary ${image.length} bytes (blob ${blob("image.png")})`,
+        `M "photo.png": binary 2 bytes (blob ${based("photo.png")}) -> binary 3 bytes (blob ${blob("photo.png")})`,
+        `M "notes.txt": text 6 bytes (blob ${based("notes.txt")}) -> binary 2 bytes (blob ${blob("notes.txt")})`,
+        `A "[t]racked.txt": absent -> binary 2 bytes (blob ${blob("[t]racked.txt")})`,
+        `A "line\\nbreak.bin": absent -> binary 2 bytes (blob ${blob("line\nbreak.bin")})`,
+      ]) {
+        expect(input.diff).toContain(line);
+      }
     });
   });
 
-  test("keeps text that replaces binary content and lists deleted binaries", async () => {
+  test("shows text that replaces binary content as a new file and lists deleted binaries", async () => {
     const { rootDir } = createRepository();
-    git(rootDir, "switch", "--quiet", "main");
-    writeFileSync(path.join(rootDir, "removed.bin"), Buffer.from([0x00, 0x01]));
-    writeFileSync(path.join(rootDir, "converted.bin"), Buffer.from([0x00, 0x02]));
-    git(rootDir, "add", ".");
-    git(rootDir, "commit", "--quiet", "-m", "test: add binaries");
-    git(rootDir, "switch", "--quiet", "feature");
-    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    commitOnMain(rootDir, {
+      "removed.bin": Buffer.from([0x00, 0x01]),
+      "converted.bin": Buffer.from([0x00, 0x02]),
+    });
     git(rootDir, "rm", "--quiet", "removed.bin");
     writeFileSync(path.join(rootDir, "converted.bin"), "now text\n");
     git(rootDir, "add", ".");
     git(rootDir, "commit", "--quiet", "-m", "test: replace binaries");
 
-    const context: PrContext = {
-      branch: "feature",
-      repo: "owner/repository",
-      prNumber: "",
-      title: "",
-      baseRef: "main",
-    };
-    await withPinnedReviewInput(rootDir, context, (input) => {
-      expect(input.diff).toContain("+now text");
-      expect(input.diff).toMatch(/^D "removed\.bin": 2 bytes \(blob [0-9a-f]+\) -> absent$/m);
-      expect(input.diff).not.toContain('"converted.bin"');
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).not.toContain("\0");
+      expect(input.diff).toMatch(
+        /^D "removed\.bin": binary 2 bytes \(blob [0-9a-f]+\) -> absent$/m,
+      );
+      expect(input.diff).toMatch(
+        /^M "converted\.bin": binary 2 bytes \(blob [0-9a-f]+\) -> text 9 bytes \(blob [0-9a-f]+\)$/m,
+      );
+      expect(input.diff).toMatch(
+        /diff --git a\/converted\.bin b\/converted\.bin\nnew file mode 100644\n[^]*\+now text$/,
+      );
+    });
+  });
+
+  test("lists a change with only binary content without an empty patch", async () => {
+    const { rootDir } = createRepository();
+    writeFileSync(path.join(rootDir, "only.bin"), Buffer.from([0x00, 0x01]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "test: add only a binary");
+
+    await withPinnedReviewInput(rootDir, { ...featureContext, baseRef: "HEAD~1" }, (input) => {
+      expect(input.diff).toMatch(
+        /^# Binary files: 1 changed path\(s\)[^\n]*\nA "only\.bin": absent -> binary 2 bytes \(blob [0-9a-f]+\)$/,
+      );
+    });
+  });
+
+  test("shows the submodule commit that replaces a binary file", () => {
+    // The snapshot refuses a head with a submodule, so this diff is built directly.
+    const { rootDir, baseCommit } = createRepository();
+    commitOnMain(rootDir, { vendor: Buffer.from([0x00, 0x01]) });
+    git(rootDir, "rm", "--quiet", "vendor");
+    git(rootDir, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},vendor`);
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a submodule");
+
+    const diff = reviewDiff(rootDir, git(rootDir, "rev-parse", "main"), git(rootDir, "rev-parse", "HEAD"));
+    expect(diff).toMatch(
+      new RegExp(`^T "vendor": binary 2 bytes \\(blob [0-9a-f]+\\) -> submodule commit ${baseCommit}$`, "m"),
+    );
+    expect(diff).toContain(`+Subproject commit ${baseCommit}`);
+    expect(diff).not.toContain("\0");
+  });
+
+  test("lists a binary file that replaces a submodule", async () => {
+    const { rootDir, baseCommit } = createRepository();
+    git(rootDir, "switch", "--quiet", "main");
+    git(rootDir, "update-index", "--add", "--cacheinfo", `160000,${baseCommit},vendor`);
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a submodule");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    git(rootDir, "rm", "--quiet", "--cached", "vendor");
+    rmSync(path.join(rootDir, "vendor"), { recursive: true, force: true });
+    writeFileSync(path.join(rootDir, "vendor"), Buffer.from([0x00, 0x01]));
+    git(rootDir, "add", "vendor");
+    git(rootDir, "commit", "--quiet", "-m", "test: vendor as a binary");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toMatch(
+        new RegExp(`^T "vendor": submodule commit ${baseCommit} -> binary 2 bytes \\(blob [0-9a-f]+\\)$`, "m"),
+      );
+      expect(input.diff).not.toContain("\0");
     });
   });
 

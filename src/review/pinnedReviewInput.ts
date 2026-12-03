@@ -1,7 +1,7 @@
 import { gitEnvironment } from "../git/environment";
 import { execFileSync, spawnSync } from "node:child_process";
 
-import { type PrContext } from "../git/prContext";
+import { MAX_BUFFER_BYTES, type PrContext } from "../git/prContext";
 import { changedGeneratedFiles, type GeneratedFiles } from "./generatedFiles";
 import { readReviewInstructions } from "./reviewPrompt";
 import { withReviewInterrupts } from "./reviewerProcess";
@@ -71,75 +71,81 @@ function ensureChanges(
 
 /** Git's own test: content is binary when its first 8000 bytes hold a NUL. */
 const SNIFF_BYTES = 8000;
-const GITLINK_MODE = "160000";
+const RAW_RECORD = /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])$/;
 
-interface BlobSide {
-  readonly oid: string;
-  readonly size: number;
-  readonly binary: boolean;
-}
+/** One side of a changed path, absent when null. */
+type Side =
+  | { readonly kind: "submodule"; readonly oid: string }
+  | {
+      readonly kind: "blob";
+      readonly oid: string;
+      readonly size: number;
+      readonly binary: boolean;
+    };
 
-export interface BinaryChange {
+interface BinaryChange {
   readonly path: string;
   readonly status: string;
-  readonly before: BlobSide | null;
-  readonly after: BlobSide | null;
+  readonly before: Side | null;
+  readonly after: Side | null;
 }
 
-/** Read each blob once and apply Git's binary test to its bytes. */
-function readBlobs(rootDir: string, oids: string[]): Map<string, BlobSide> {
-  const blobs = new Map<string, BlobSide>();
+/**
+ * Read each blob once, framed and checked as the snapshot reads its tree, and
+ * apply Git's binary test to its bytes.
+ */
+function readBlobs(
+  rootDir: string,
+  oids: string[],
+): Map<string, { size: number; binary: boolean }> {
+  const blobs = new Map<string, { size: number; binary: boolean }>();
   if (oids.length === 0) {
     return blobs;
   }
-  const input = `${oids.join("\n")}\n`;
-  const sizes = gitOutput(rootDir, ["cat-file", "--batch-check=%(objectname) %(objectsize)"], input)
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => Number(line.split(" ")[1]));
-  // Room for every blob plus its header and newline.
-  const maxBuffer = sizes.reduce((sum, size) => sum + size + 128, 1024 * 1024);
-  const result = spawnSync("git", ["cat-file", "--batch"], {
+  const output = execFileSync("git", ["cat-file", "--batch"], {
     cwd: rootDir,
     env: gitEnv,
-    input,
-    maxBuffer,
+    input: `${oids.join("\n")}\n`,
+    maxBuffer: MAX_BUFFER_BYTES,
+    stdio: ["pipe", "pipe", "pipe"],
   });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    throw new Error(`Could not read changed blobs: ${result.stderr.toString().trim()}`);
-  }
-  const output = result.stdout;
   let offset = 0;
-  for (const requested of oids) {
-    const newline = output.indexOf(0x0a, offset);
-    const [oid, type, sizeText] = output.subarray(offset, newline).toString("utf8").split(" ");
-    if (oid !== requested || type !== "blob") {
-      throw new Error(`Expected blob ${requested} from git cat-file.`);
+  for (const oid of oids) {
+    const headerEnd = output.indexOf(0x0a, offset);
+    const header =
+      headerEnd < 0 ? "" : output.subarray(offset, headerEnd).toString("ascii");
+    const match = /^([0-9a-f]+) blob (\d+)$/.exec(header);
+    if (match === null || match[1] !== oid) {
+      throw new Error(`Malformed blob response for ${oid}: ${header}`);
     }
-    const size = Number(sizeText);
-    const start = newline + 1;
-    const binary = output.subarray(start, start + Math.min(size, SNIFF_BYTES)).includes(0);
-    blobs.set(oid, { oid, size, binary });
-    offset = start + size + 1;
+    const size = Number(match[2]);
+    const contentStart = headerEnd + 1;
+    const contentEnd = contentStart + size;
+    if (contentEnd >= output.length || output[contentEnd] !== 0x0a) {
+      throw new Error(`Truncated blob response for ${oid}.`);
+    }
+    const sniffed = output.subarray(
+      contentStart,
+      Math.min(contentEnd, contentStart + SNIFF_BYTES),
+    );
+    blobs.set(oid, { size, binary: sniffed.includes(0) });
+    offset = contentEnd + 1;
   }
   return blobs;
 }
 
 /**
- * Paths whose committed content is binary: the new blob, or the old one for a
- * deletion, fails Git's NUL test. Content decides, never attributes, so a
- * branch cannot mark text binary to keep it out of the review.
+ * Changed paths with binary content on either side, by Git's NUL test on the
+ * blobs themselves: content decides, never attributes, so a branch cannot
+ * mark text binary to keep it out of the review.
  */
-export function binaryChanges(
+function binaryChanges(
   rootDir: string,
   baseCommit: string,
   headCommit: string,
 ): BinaryChange[] {
   // `-z` raw records alternate `:<modes> <oids> <status>` and the path.
-  const records = gitOutput(rootDir, [
+  const fields = gitOutput(rootDir, [
     "diff",
     "--raw",
     "-z",
@@ -149,30 +155,112 @@ export function binaryChanges(
     "--no-textconv",
     `${baseCommit}...${headCommit}`,
   ]).split("\0");
-  const entries: { path: string; status: string; sides: [string | null, string | null] }[] = [];
-  for (let index = 0; index + 1 < records.length; index += 2) {
-    const [oldMode, newMode, oldOid, newOid, status] = records[index]!.slice(1).split(" ");
-    const side = (mode: string | undefined, oid: string | undefined) =>
-      mode === undefined || oid === undefined || mode === GITLINK_MODE || /^0+$/.test(oid) ? null : oid;
-    entries.push({ path: records[index + 1]!, status: status ?? "", sides: [side(oldMode, oldOid), side(newMode, newOid)] });
+  if (fields.length % 2 !== 1 || fields.at(-1) !== "") {
+    throw new Error("Malformed raw diff from git.");
   }
-  const blobs = readBlobs(rootDir, [...new Set(entries.flatMap(({ sides }) => sides.filter((oid) => oid !== null)))]);
+  const entries = [];
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const match = RAW_RECORD.exec(fields[index]!);
+    const path = fields[index + 1]!;
+    if (match === null || path.length === 0) {
+      throw new Error(`Malformed raw diff record: ${fields[index]}`);
+    }
+    const [, oldMode, newMode, oldOid, newOid, status] = match;
+    entries.push({
+      path,
+      status: status!,
+      sides: [
+        [oldMode!, oldOid!],
+        [newMode!, newOid!],
+      ] as const,
+    });
+  }
+  const blobs = readBlobs(rootDir, [
+    ...new Set(
+      entries.flatMap(({ sides }) =>
+        sides
+          .filter(([mode]) => mode !== "000000" && mode !== "160000")
+          .map(([, oid]) => oid),
+      ),
+    ),
+  ]);
+  const side = ([mode, oid]: readonly [string, string]): Side | null =>
+    mode === "000000"
+      ? null
+      : mode === "160000"
+        ? { kind: "submodule", oid }
+        : { kind: "blob", oid, ...blobs.get(oid)! };
   return entries.flatMap(({ path, status, sides }) => {
-    const [before, after] = sides.map((oid) => (oid === null ? null : blobs.get(oid)!));
-    return (after ?? before)?.binary ? [{ path, status, before: before ?? null, after: after ?? null }] : [];
+    const before = side(sides[0]);
+    const after = side(sides[1]);
+    const binary = (value: Side | null) =>
+      value?.kind === "blob" && value.binary;
+    return binary(before) || binary(after)
+      ? [{ path, status, before, after }]
+      : [];
   });
 }
 
-/** One line per omitted binary, with quoted paths, so the reviewer still sees every change. */
-export function binarySummary(changes: BinaryChange[]): string {
+/** One line per binary path, with quoted paths, so the reviewer still sees every change. */
+function binarySummary(changes: BinaryChange[]): string {
   if (changes.length === 0) {
     return "";
   }
-  const describe = (side: BlobSide | null) => (side ? `${side.size} bytes (blob ${side.oid})` : "absent");
+  const describe = (value: Side | null) =>
+    value === null
+      ? "absent"
+      : value.kind === "submodule"
+        ? `submodule commit ${value.oid}`
+        : `${value.binary ? "binary" : "text"} ${value.size} bytes (blob ${value.oid})`;
   return [
-    `# Binary files: ${changes.length} changed path(s) whose committed content is binary (a NUL byte in its first ${SNIFF_BYTES} bytes, read from the blob), omitted from the patch above. Review each path, size, and purpose; the bytes are in the snapshot.`,
-    ...changes.map(({ path, status, before, after }) => `${status} ${JSON.stringify(path)}: ${describe(before)} -> ${describe(after)}`),
+    `# Binary files: ${changes.length} changed path(s) with binary content (a NUL byte in a blob's first ${SNIFF_BYTES} bytes, read from the blob, not attributes), left out of the patch above. Review each path, size, and purpose; the bytes are in the snapshot. Text or a submodule commit that replaces binary content follows as a new file.`,
+    ...changes.map(
+      ({ path, status, before, after }) =>
+        `${status} ${JSON.stringify(path)}: ${describe(before)} -> ${describe(after)}`,
+    ),
   ].join("\n");
+}
+
+/**
+ * The review patch: every text change through `--text`, which keeps a
+ * branch's attributes from hiding text; then the binary paths, listed; then
+ * any text or submodule commit replacing binary content, as a new file, so
+ * no old binary bytes reach the prompt.
+ */
+export function reviewDiff(
+  rootDir: string,
+  baseCommit: string,
+  headCommit: string,
+): string {
+  const binaries = binaryChanges(rootDir, baseCommit, headCommit);
+  const patch = (...args: string[]) =>
+    git(rootDir, ["diff", "--text", "--no-textconv", "--no-ext-diff", ...args]);
+  const replaced = binaries.filter(
+    ({ after }) => after !== null && !(after.kind === "blob" && after.binary),
+  );
+  const emptyTree = gitOutput(
+    rootDir,
+    ["hash-object", "-t", "tree", "--stdin"],
+    "",
+  ).trim();
+  return [
+    patch(
+      `${baseCommit}...${headCommit}`,
+      "--",
+      ...binaries.map(({ path }) => `:(top,literal,exclude)${path}`),
+    ),
+    binarySummary(binaries),
+    replaced.length === 0
+      ? ""
+      : patch(
+          emptyTree,
+          headCommit,
+          "--",
+          ...replaced.map(({ path }) => `:(top,literal)${path}`),
+        ),
+  ]
+    .filter((part) => part.length > 0)
+    .join("\n\n");
 }
 
 /**
@@ -197,23 +285,7 @@ async function pinnedReviewInput<T>(
   const headCommit = resolveCommit(rootDir, "HEAD");
   ensureChanges(rootDir, baseCommit, headCommit);
 
-  const binaries = binaryChanges(rootDir, baseCommit, headCommit);
-  // `--text` keeps a branch's attributes from hiding text; only paths whose
-  // committed content is binary leave the patch, and the summary names them.
-  const diff = [
-    git(rootDir, [
-      "diff",
-      "--text",
-      "--no-textconv",
-      "--no-ext-diff",
-      `${baseCommit}...${headCommit}`,
-      "--",
-      ...binaries.map((change) => `:(top,literal,exclude)${change.path}`),
-    ]),
-    binarySummary(binaries),
-  ]
-    .filter((part) => part.length > 0)
-    .join("\n\n");
+  const diff = reviewDiff(rootDir, baseCommit, headCommit);
   // NUL-separated and untrimmed, so a path is never quoted or altered; a rename counts as both paths.
   const changedPaths = gitOutput(rootDir, [
     "diff",
