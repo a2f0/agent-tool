@@ -258,7 +258,7 @@ function assetSummary(assets: Asset[]): string {
         ? `submodule commit ${value.oid}`
         : `${value.binary ? "binary" : "text"} ${value.size} bytes (blob ${value.oid})`;
   return [
-    `# Binary files: ${assets.length} changed media, font, document, or archive file(s) with binary content (a NUL byte in a blob's first ${SNIFF_BYTES} bytes, read from the blob, not attributes), left out of the patch above. Review each path, size, and purpose; the bytes are in the snapshot. Text or a submodule commit on either side follows: what binary content replaces as a deletion, and what replaces binary content as a new file.`,
+    `# Binary files: ${assets.length} changed media, font, document, or archive file(s) with binary content (a NUL byte in a blob's first ${SNIFF_BYTES} bytes, read from the blob, not attributes), left out of the patch. Review each path, size, and purpose; the bytes are in the snapshot. Text or a submodule commit on either side follows: what binary content replaces as a deletion, and what replaces binary content as a new file.`,
     ...assets.map(
       ({ path, status, before, after }) =>
         `${status} ${JSON.stringify(path)}: ${describe(before)} -> ${describe(after)}`,
@@ -293,8 +293,10 @@ export function reviewDiff(
     value !== null && !(value.kind === "blob" && value.binary);
   const removed = assets.filter(({ before }) => readable(before));
   const added = assets.filter(({ after }) => readable(after));
-  const emptyTree = () =>
-    gitOutput(rootDir, ["hash-object", "-t", "tree", "--stdin"], "").trim();
+  const emptyTree =
+    removed.length + added.length === 0
+      ? ""
+      : gitOutput(rootDir, ["hash-object", "-t", "tree", "--stdin"], "").trim();
   return [
     git(rootDir, [
       "diff",
@@ -303,13 +305,15 @@ export function reviewDiff(
       "--no-ext-diff",
       `${baseCommit}...${headCommit}`,
       "--",
+      // One argument per asset: past roughly ten thousand, the OS argument
+      // limit (E2BIG) fails the review rather than patching their bytes.
       ...assets.map(({ path }) => `:(top,literal,exclude)${path}`),
     ]),
     assetSummary(assets),
     removed.length === 0
       ? ""
-      : patch(git(rootDir, ["merge-base", baseCommit, headCommit]), emptyTree(), removed),
-    added.length === 0 ? "" : patch(emptyTree(), headCommit, added),
+      : patch(git(rootDir, ["merge-base", baseCommit, headCommit]), emptyTree, removed),
+    added.length === 0 ? "" : patch(emptyTree, headCommit, added),
   ]
     .filter((part) => part.length > 0)
     .join("\n\n");
