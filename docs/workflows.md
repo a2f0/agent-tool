@@ -147,7 +147,8 @@ The JSON output names that commit and its list as `policy`, with a `hint` when
 a file is refused. The list is always the repository root's `agent-tool.json`
 at that commit; `AGENT_TOOL_CONFIG` and the working directory do not change
 it. A `--range` of `A...B` with more than one merge base is refused rather
-than guessed.
+than guessed; the default mode and the push gate take the merge base Git
+chooses, which is already on the default branch.
 
 The list is the repository owner's decision. An agent adds a path only when
 the user names it, and a widening lands in its own change before the files it

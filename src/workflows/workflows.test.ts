@@ -128,6 +128,18 @@ test("by default the allowlist comes from where HEAD meets the default branch, n
   f.git(["update-ref", "-d", "refs/remotes/origin/main"]); f.git(["branch", "-q", "-m", "main", "trunk"]);
   expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: null, allow: [] } });
 });
+test("the default branch may be master, or only what origin/HEAD names", () => {
+  const f = fixture(); f.git(["branch", "-q", "-m", "main", "master"]);
+  f.git(["switch", "-q", "-c", "feat/icon"]);
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, binaries: { allow: ["icon.png"] } })); f.git(["commit", "-qam", "chore: allow the icon"]);
+  f.git(["branch", "-q", "pushed", "HEAD"]); f.git(["config", "branch.feat/icon.remote", "."]); f.git(["config", "branch.feat/icon.merge", "refs/heads/pushed"]);
+  writeFileSync(path.join(f.root, "icon.png"), Buffer.from([0, 1])); f.git(["add", "icon.png"]); f.git(["commit", "-qm", "feat: icon"]);
+  const master = f.git(["rev-parse", "master"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
+  // With neither main nor master, origin/HEAD names the default branch.
+  f.git(["update-ref", "refs/remotes/origin/trunk", "master"]); f.git(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]); f.git(["branch", "-q", "-D", "master"]);
+  expect(JSON.parse(f.run(["checks", "binaries"]).stdout)).toMatchObject({ rejected: ["icon.png"], policy: { from: master, allow: [] } });
+});
 test("a range is judged by the commit it starts from, a three-dot range by the merge base", () => {
   const f = fixture(); const start = f.git(["rev-parse", "HEAD"]);
   f.git(["switch", "-q", "-c", "allowing"]);
