@@ -126,8 +126,26 @@ binary file). Deleted files are excluded. `--all` checks the
 entire index; `--staged` checks its delta. The default `--from-upstream` finds
 upstream, then `origin/$GITHUB_BASE_REF`, `origin/main`, or local `main`, and
 compares the merge base to HEAD. Pass `--range` in CI or hooks when the exact
-base is already known. `binaries.allow` is an array of repository-relative Bun
-globs, defaulting to empty. Keep existing generated binary allowlists explicit.
+base is already known.
+
+`binaries.allow` is an array of repository-relative Bun globs, defaulting to
+empty. Each entry names a folder before any wildcard
+(`assets/fonts/*/*.ttf`, `docs/fidelity/**/*.png`) or names one file
+(`src/skyline.jpg`); `*.png`, `**/*.png`, and `**` are refused. A change is
+judged by the allowlist committed at the commit it starts from, never by its
+own copy: HEAD's for `--staged` and `--all`; the range's base for `--range`
+(`A` in `A..B`, their merge base in `A...B`); by default, where HEAD meets
+the default branch (`origin/$GITHUB_BASE_REF`, `origin/HEAD`, `origin/main`,
+or `main`), not the upstream a branch may already have widened; and in the
+push gate, where each pushed tip meets the destination's advertised HEAD, else
+the commit the push builds on. No `agent-tool.json` there, or one that does
+not parse, allows nothing, while a change that adds no binary can still repair
+it. The JSON output names that commit and its list as `policy`, with a `hint`
+when a file is refused.
+
+The list is the repository owner's decision. An agent adds a path only when
+the user names it, and a widening lands in its own change before the files it
+allows; a refused binary is a reason to stop and ask, not to widen the list.
 
 ## Installed hooks
 
@@ -271,6 +289,9 @@ failure that matters. When the listing fails, only the remote's old tip that
 Git reported is subtracted, when this clone has it. Binaries are checked per
 commit against its parent; a merge counts only paths that differ from every
 parent, so a binary a merged base already carried is not charged to the push.
+They are judged by the allowlist where the pushed tip meets the destination's
+default branch, from the HEAD its listing advertises, so neither the push nor
+an earlier push of the same branch can allow its own binaries.
 
 Steps check the working tree. CI is the authority, so the gate does not refuse
 a push whose pushed commit is not the checked-out HEAD, or whose tree has

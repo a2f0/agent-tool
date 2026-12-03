@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { loadConfig, type AgentToolConfig } from "../config";
+import { loadConfig, parseConfig, type AgentToolConfig } from "../config";
 import { validateCommitSubject } from "../pr/validateCommitSubject";
 import { stripPrNumberSuffix } from "../pr/prNumberSuffix";
 import { assert, git, option, flag, output } from "./core";
@@ -72,6 +72,40 @@ export function binaryPaths(source: string): string[] {
   return result;
 }
 
+/** Where `checks binaries` and the push gate's guard read the allowlist from, and what it allows. */
+export interface BinaryPolicy { from: string | null; allow: string[]; error?: string }
+
+export const BINARY_HINT = "binaries.allow is read from agent-tool.json at the commit this change starts from (policy.from), never from the change itself, so no change can allow its own binaries. Its paths are the repository owner's decision: ask before adding one, and land the addition in its own change before the files it allows.";
+
+const commitExists = (ref: string) => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore" }).status === 0;
+
+/** The merge base of two commits, or null when they share no history. */
+export function mergeBase(left: string, right: string): string | null {
+  const result = spawnSync("git", ["merge-base", left, right], { encoding: "utf8", env: gitEnvironment() });
+  return result.status === 0 ? result.stdout.trim() || null : null;
+}
+
+/**
+ * `binaries.allow` as committed at the commit a change starts from. No commit,
+ * no agent-tool.json there, or one that does not parse allows nothing, so a
+ * change that adds no binary can still repair it.
+ */
+export function binaryPolicyAt(commit: string | null): BinaryPolicy {
+  if (!commit) return { from: null, allow: [] };
+  const shown = spawnSync("git", ["cat-file", "blob", `${commit}:agent-tool.json`], { encoding: "utf8", env: gitEnvironment(), maxBuffer: 16 * 1024 * 1024 });
+  if (shown.status !== 0) return { from: commit, allow: [] };
+  try { return { from: commit, allow: parseConfig(shown.stdout).binaries.allow }; }
+  catch (error) { return { from: commit, allow: [], error: (error as Error).message }; }
+}
+
+/** The commit a range starts from: `A` in `A..B`, their merge base in `A...B`, or the one revision a diff against the working tree names. */
+function rangeBase(range: string): string {
+  const revisions = git(["rev-parse", range]).split("\n").filter(Boolean);
+  const bases = revisions.filter(line => line.startsWith("^")).map(line => line.slice(1));
+  assert(bases.length === 1 || (bases.length === 0 && revisions.length === 1), "Pass --range as <base>..<head>, <base>...<head>, or one revision, so the commit the allowlist is read from is known.");
+  return bases[0] ?? revisions[0]!;
+}
+
 export function binariesCommand(args: string[]): number {
   const staged = flag(args, "--staged");
   const all = flag(args, "--all");
@@ -79,22 +113,27 @@ export function binariesCommand(args: string[]): number {
   const range = option(args, "--range");
   assert(!args.length && [staged, all, upstream, !!range].filter(Boolean).length <= 1 && !range?.startsWith("-"), "Usage: checks binaries [--staged|--all|--range <range>|--from-upstream]");
   let revisions = staged ? ["--cached"] : all ? ["--cached", git(["hash-object", "-t", "tree", "--stdin"])] : range ? [range] : [];
+  // The index is judged by HEAD's committed allowlist, a range by its base's.
+  let policyCommit = staged || all ? (commitExists("HEAD") ? git(["rev-parse", "HEAD"]) : null) : range ? rangeBase(range) : null;
   if (!revisions.length) {
-    const candidates = ["@{upstream}", ...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/main", "refs/heads/main"];
-    const base = candidates.find(ref => spawnSync("git", ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { stdio: "ignore" }).status === 0);
+    const targets = [...(process.env.GITHUB_BASE_REF ? [`refs/remotes/origin/${process.env.GITHUB_BASE_REF}`] : []), "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/heads/main"];
+    const base = ["@{upstream}", ...targets.filter(ref => ref !== "refs/remotes/origin/HEAD")].find(commitExists);
     assert(base, "No upstream/base ref is available; pass --range explicitly."); revisions = [`${base}...HEAD`];
+    // The allowlist comes from where HEAD meets the default branch, not from an upstream this branch may already have widened.
+    policyCommit = mergeBase(targets.find(commitExists) ?? base, "HEAD");
   }
   const files = diffBinaries(revisions);
-  const rejected = rejectedBinaries(files, loadConfig());
-  output({ ok: !rejected.length, binaries: files, rejected }); return rejected.length ? 1 : 0;
+  const policy = binaryPolicyAt(policyCommit);
+  const rejected = rejectedBinaries(files, policy.allow);
+  output({ ok: !rejected.length, binaries: files, rejected, policy, ...(rejected.length ? { hint: BINARY_HINT } : {}) }); return rejected.length ? 1 : 0;
 }
 
 function diffBinaries(revisions: string[]): string[] {
   return binaryPaths(git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--diff-filter=ACMRT", ...revisions, "--"]));
 }
 
-export function rejectedBinaries(files: string[], config: AgentToolConfig): string[] {
-  const allowed = config.binaries.allow.map(pattern => new Bun.Glob(pattern));
+export function rejectedBinaries(files: string[], allow: string[]): string[] {
+  const allowed = allow.map(pattern => new Bun.Glob(pattern));
   return files.filter(file => !allowed.some(pattern => pattern.match(file)));
 }
 

@@ -10,7 +10,7 @@ import { checkInstalledPermissions, PERMISSIONS_MANIFEST } from "../permissions/
 import { checkInstalledSkills } from "../skills/install";
 import { SKILLS_MANIFEST } from "../skills/manifest";
 import { branchErrors, parsePrePushInput, pushedBranches, zeroOid, type PushTuple } from "./branch";
-import { binariesAddedByCommits, commitFindings, rejectedBinaries } from "./checks";
+import { BINARY_HINT, binariesAddedByCommits, binaryPolicyAt, commitFindings, mergeBase, rejectedBinaries } from "./checks";
 import { assert, checkoutRoot, git, output } from "./core";
 import { checkHooks } from "./hooks";
 import { resolveStep, type StepFinding } from "./pushGateSteps";
@@ -85,22 +85,25 @@ function gitWithInput(args: string[], input: string): { status: number | null; s
  * `git remote set-url`, so subtracting them could skip commits the
  * destination lacks.
  */
-export function listDestination(remote: string, pushUrl: string, list = true): PushDestination & { commits: string[] } {
+export function listDestination(remote: string, pushUrl: string, list = true): PushDestination & { commits: string[]; head: string | null } {
   const configured = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(remote) && spawnSync("git", ["remote", "get-url", remote], { stdio: "ignore", env: gitEnvironment() }).status === 0;
   const name = configured ? remote : null;
   // Only the redacted URL is reported; the real one is used to list refs.
   const url = redactUrl(pushUrl);
-  if (!list) return { name, url, advertised: null, error: null, commits: [] };
+  if (!list) return { name, url, advertised: null, error: null, commits: [], head: null };
   assert(!pushUrl.startsWith("-"), "The push URL must not start with '-'.");
   // Never prompt for credentials or wait forever: a failed listing falls back to the old tip Git reported.
   const listed = spawnSync("git", ["ls-remote", pushUrl], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 256 * 1024 * 1024, timeout: LIST_TIMEOUT_MS, killSignal: "SIGKILL" });
-  if (listed.error || listed.status !== 0) return { name, url, advertised: null, error: redactUrl(listed.stderr || listed.error?.message || "git ls-remote failed").replaceAll(pushUrl, url).trim(), commits: [] };
-  const candidates = [...new Set(listed.stdout.split("\n").map(line => line.split("\t", 1)[0]!).filter(oid => fullOid.test(oid)))];
-  if (!candidates.length) return { name, url, advertised: 0, error: null, commits: [] };
+  if (listed.error || listed.status !== 0) return { name, url, advertised: null, error: redactUrl(listed.stderr || listed.error?.message || "git ls-remote failed").replaceAll(pushUrl, url).trim(), commits: [], head: null };
+  const lines = listed.stdout.split("\n").map(line => line.split("\t"));
+  const candidates = [...new Set(lines.map(([oid]) => oid!).filter(oid => fullOid.test(oid)))];
+  if (!candidates.length) return { name, url, advertised: 0, error: null, commits: [], head: null };
   const checked = gitWithInput(["cat-file", "--batch-check=%(objectname) %(objecttype)"], candidates.map(oid => `${oid}^{commit}`).join("\n") + "\n");
   assert(checked.status === 0, `Could not inspect the destination's advertised commits: ${checked.stderr.trim()}`);
   const commits = [...new Set(checked.stdout.split("\n").filter(line => line.endsWith(" commit")).map(line => line.split(" ", 1)[0]!))];
-  return { name, url, advertised: commits.length, error: null, commits };
+  // The destination's default branch tip, when it advertises HEAD and this clone has that commit.
+  const advertisedHead = lines.find(([, ref]) => ref === "HEAD")?.[0];
+  return { name, url, advertised: commits.length, error: null, commits, head: advertisedHead && commits.includes(advertisedHead) ? advertisedHead : null };
 }
 
 const isCommit = (value: string) => spawnSync("git", ["cat-file", "-e", `${value}^{commit}`], { stdio: "ignore", env: gitEnvironment() }).status === 0;
@@ -172,7 +175,12 @@ function runGuards(root: string, config: AgentToolConfig, tuples: PushTuple[], d
   guard(guards, "ranges", undefined, () => { refs = pushedRefs(tuples, destination); return { ok: true }; });
   for (const ref of refs.filter(item => !item.deleted)) {
     guard(guards, "commits", ref.remoteRef, () => { const findings = commitFindings(ref.commits, config); return { ok: !findings.length, details: { checked: ref.commits.length, findings } }; });
-    guard(guards, "binaries", ref.remoteRef, () => { const rejected = rejectedBinaries(binariesAddedByCommits(ref.commits), config); return { ok: !rejected.length, details: { rejected } }; });
+    guard(guards, "binaries", ref.remoteRef, () => {
+      // The allowlist comes from where the pushed tip meets the destination's default branch, so neither this push nor an earlier push of the branch can allow its own binaries.
+      const policy = binaryPolicyAt(destination.head ? mergeBase(ref.localOid, destination.head) : ref.base);
+      const rejected = rejectedBinaries(binariesAddedByCommits(ref.commits), policy.allow);
+      return { ok: !rejected.length, details: { rejected, policy, hint: BINARY_HINT } };
+    });
   }
   return { guards, refs };
 }
@@ -204,7 +212,7 @@ export async function runPushGate(args: string[], root: string): Promise<number>
   if (!gate) notes.push("agent-tool.json declares no pushGate section; only the built-in guards ran.");
   // Deletions alone push nothing, so they need no listing of the destination.
   const destination = listDestination(remote, url, tuples.some(tuple => !zeroOid(tuple.localOid)));
-  const { commits: _advertised, ...remoteInfo } = destination;
+  const { commits: _advertised, head: _head, ...remoteInfo } = destination;
   const { guards, refs } = runGuards(root, config, tuples, destination);
   const failed = guards.filter(item => !item.ok);
   for (const item of failed) {

@@ -449,8 +449,16 @@ test("guards refuse untrusted commits and binaries before any declared step runs
   result = f.gate([["refs/heads/feat/trust", binary, "refs/heads/Bad_Name", zero]]);
   report = JSON.parse(result.stdout);
   expect(report.guards.find((item: { name: string }) => item.name === "branch")).toMatchObject({ ok: false, details: { branches: [{ name: "Bad_Name" }] } });
-  f.writeConfig({ pushGate: { steps: [marker] }, branch: { types: ["feat"] }, binaries: { allow: ["*.png"] } });
-  result = f.gate([["refs/heads/feat/trust", binary, "refs/heads/feat/trust", zero], ["(delete)", zero, "refs/heads/old", binary]]);
+  // The pushed commits cannot allow their own binary: the allowlist comes from the commit they start from.
+  const allowIcon = { pushGate: { steps: [marker] }, branch: { types: ["feat"] }, binaries: { allow: ["icon.png"] } };
+  f.writeConfig(allowIcon); f.git(["commit", "-qam", "chore: allow the icon"]);
+  result = f.gate([["refs/heads/feat/trust", f.git(["rev-parse", "HEAD"]), "refs/heads/feat/trust", zero]]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] }, hint: expect.stringContaining("ask before adding one") } });
+  // Once the destination's history allows it, the same binary passes.
+  f.git(["switch", "-q", "main"]); f.writeConfig(allowIcon); f.git(["commit", "-qam", "chore: allow the icon"]); f.git(["push", "-q", "--no-verify", "origin", "main"]);
+  f.git(["switch", "-q", "feat/trust"]); f.git(["merge", "-q", "--no-edit", "main"]);
+  result = f.gate([["refs/heads/feat/trust", f.git(["rev-parse", "HEAD"]), "refs/heads/feat/trust", zero], ["(delete)", zero, "refs/heads/old", binary]]);
   expect(result.status).toBe(0);
   expect(existsSync(path.join(f.root, ".git/step-ran"))).toBe(true);
 }, 60_000);
@@ -465,6 +473,24 @@ test("a symlink replaced by a binary file is checked like any added binary", () 
   expect(result.status).toBe(1);
   expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"] } });
   expect(f.run(["checks", "binaries", "--range", "HEAD^..HEAD"]).status).toBe(1);
+}, 60_000);
+
+test("an allowlist widened in an earlier push of the branch does not approve its later binaries", () => {
+  const f = fixture({ pushGate: {} });
+  f.git(["push", "-q", "origin", "main"]); f.git(["symbolic-ref", "HEAD", "refs/heads/main"], f.remote);
+  f.git(["switch", "-q", "-c", "feat/icon"]);
+  f.writeConfig({ pushGate: {}, binaries: { allow: ["icon.png"] } }); f.git(["commit", "-qam", "chore: allow the icon"]);
+  const widened = f.git(["rev-parse", "HEAD"]);
+  f.git(["push", "-q", "--no-verify", "origin", "feat/icon"]);
+  const binary = f.commit("feat: icon", "icon.png", Buffer.from([0, 1]));
+  let result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]]);
+  expect(result.status).toBe(1);
+  // The destination advertises HEAD, so the allowlist comes from where the branch meets main.
+  expect(JSON.parse(result.stdout).guards.find((item: { name: string }) => item.name === "binaries")).toMatchObject({ ok: false, details: { rejected: ["icon.png"], policy: { from: f.git(["rev-parse", "main"]), allow: [] } } });
+  // A destination that advertises no HEAD falls back to the commit the push builds on.
+  f.git(["symbolic-ref", "HEAD", "refs/heads/unborn"], f.remote);
+  result = f.gate([["refs/heads/feat/icon", binary, "refs/heads/feat/icon", widened]]);
+  expect(result.status).toBe(0);
 }, 60_000);
 
 test("binaries already on the remote that a merge brings in are not counted against the push", () => {
