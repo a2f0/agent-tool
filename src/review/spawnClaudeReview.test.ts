@@ -33,6 +33,7 @@ const stubEnv: ReviewerEnv = {
 /** An environment with no `claude` on it at all. */
 const bareEnv: ReviewerEnv = { PATH: SYSTEM_PATH };
 const cwdPath = path.join(stubDir, "cwd");
+const argvPath = path.join(stubDir, "argv");
 
 /**
  * Install a stub `claude` that prints `stdout` and exits with `exitCode`. The
@@ -46,6 +47,7 @@ function stubClaude(stdout: string, exitCode = 0): void {
     "#!/bin/sh",
     "cat > /dev/null", // drain the prompt on stdin, as the real CLI does
     `pwd > ${JSON.stringify(cwdPath)}`,
+    `printf '%s' "$*" > ${JSON.stringify(argvPath)}`,
     `cat ${JSON.stringify(payloadPath)}`,
     `exit ${exitCode}`,
   ].join("\n");
@@ -126,5 +128,30 @@ describe("spawnClaudeReview", () => {
 
     // Missing executables may be ENOENT (1) or a runtime launch failure (127).
     expect(await spawnClaudeReview("prompt", "xhigh", stubDir, bareEnv)).not.toBe(0);
+  });
+
+  test("passes an explicit model override ahead of agent-tool.json and reports outcome verdict", async () => {
+    const configPath = path.join(stubDir, "agent-tool.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({ schemaVersion: 1, review: { claudeModel: "claude-sonnet-4" } }),
+    );
+    stubClaude("## Review\n\n**VERDICT: MINOR.**\n");
+    const previous = process.env.AGENT_TOOL_CONFIG;
+    process.env.AGENT_TOOL_CONFIG = configPath;
+    try {
+      const outcomes: unknown[] = [];
+      expect(
+        await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv, {
+          model: "claude-opus-4-6",
+          onOutcome: (outcome) => { outcomes.push(outcome); },
+        }),
+      ).toBe(0);
+      expect(readFileSync(argvPath, "utf8")).toContain("--model claude-opus-4-6");
+      expect(outcomes).toEqual([{ status: "reviewed", verdict: "MINOR" }]);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
+      else process.env.AGENT_TOOL_CONFIG = previous;
+    }
   });
 });

@@ -53,6 +53,18 @@ export const DEFAULT_CONFIG: AgentToolConfig = {
 };
 
 export const PUSH_GATE_BUDGET_SECONDS = 120;
+export const REVIEW_MODEL_PATTERN = /^[^\s-][^\s]*$/;
+export const OPENCODE_MODEL_PATTERN = /^[^\s/#-][^\s/#]*\/[^\s#]+$/;
+
+/** Validate a review model ID using the same rules as `agent-tool.json`. */
+export function isValidReviewModel(
+  harness: "agy" | "claude" | "codex" | "opencode",
+  model: string,
+): boolean {
+  return harness === "opencode"
+    ? OPENCODE_MODEL_PATTERN.test(model)
+    : REVIEW_MODEL_PATTERN.test(model);
+}
 
 /** Same step rules as run-group plans, plus an optional non-empty `allowSlow` reason. */
 function parsePushGate(value: unknown): PushGateConfig {
@@ -128,13 +140,13 @@ export function parseConfig(source: string): AgentToolConfig {
     if (typeof check.name !== "string" || !check.name.trim() || (check.workflow !== undefined && (typeof check.workflow !== "string" || !check.workflow.trim()))) invalid("merge.requiredChecks");
   }
   for (const key of ["agyModel", "claudeModel", "codexModel"] as const) {
-    if (result.review[key] !== null && (typeof result.review[key] !== "string" || !/^[^\s]+$/.test(result.review[key]!))) invalid(`review.${key}`);
+    if (result.review[key] !== null && (typeof result.review[key] !== "string" || !REVIEW_MODEL_PATTERN.test(result.review[key]!))) invalid(`review.${key}`);
   }
   const variants = object(result.review.opencodeVariants, "review.opencodeVariants");
   keys(variants, ["low", "medium", "high", "xhigh", "max"], "review.opencodeVariants");
   // OpenCode 2 takes the model as provider/model#variant, so neither part may contain '#'.
   for (const value of Object.values(variants)) if (typeof value !== "string" || !/^[^\s#]+$/.test(value)) invalid("review.opencodeVariants");
-  if (typeof result.review.opencodeModel !== "string" || !/^[^\s/#]+\/[^\s#]+$/.test(result.review.opencodeModel)) invalid("review.opencodeModel");
+  if (typeof result.review.opencodeModel !== "string" || !OPENCODE_MODEL_PATTERN.test(result.review.opencodeModel)) invalid("review.opencodeModel");
   if (!Number.isSafeInteger(result.review.timeoutMs) || result.review.timeoutMs < 1000 || result.review.timeoutMs > 3_600_000) invalid("review.timeoutMs");
   const packageDirs = (dirs: unknown): boolean => strings(dirs) && !dirs.some(dir => dir !== "." && (path.isAbsolute(dir) || dir.includes("\\") || dir.split("/").some(part => !part || part === "." || part === "..")));
   if (result.versions.packages !== null && !packageDirs(result.versions.packages)) invalid("versions.packages");

@@ -1,6 +1,88 @@
 import { describe, expect, test } from "bun:test";
 
-import { REVIEW_VERDICTS, reviewOutputProblem } from "./reviewOutput";
+import {
+  extractReviewVerdict,
+  REVIEW_VERDICTS,
+  reviewOutputProblem,
+  type ReviewVerdict,
+} from "./reviewOutput";
+
+describe("extractReviewVerdict", () => {
+  test("extracts every plain verdict word", () => {
+    for (const verdict of REVIEW_VERDICTS) {
+      expect(extractReviewVerdict(`## Review\n\nVERDICT: ${verdict}\n`)).toBe(
+        verdict,
+      );
+    }
+  });
+
+  test("tolerates basic Markdown bold, italic, backtick wrapping and trailing period", () => {
+    const cases: [string, ReviewVerdict][] = [
+      ["**VERDICT: CLEAN**", "CLEAN"],
+      ["__VERDICT: CLEAN__", "CLEAN"],
+      ["*VERDICT: MINOR*", "MINOR"],
+      ["_VERDICT: MAJOR_", "MAJOR"],
+      ["***VERDICT: BLOCKER***", "BLOCKER"],
+      ["`VERDICT: CLEAN`", "CLEAN"],
+      ["VERDICT: **CLEAN**", "CLEAN"],
+      ["VERDICT: *MINOR*", "MINOR"],
+      ["VERDICT: `SUGGESTION`", "SUGGESTION"],
+      ["**VERDICT:** CLEAN", "CLEAN"],
+      ["**VERDICT**: CLEAN", "CLEAN"],
+      ["**VERDICT:** **MAJOR**", "MAJOR"],
+      ["**VERDICT: `CLEAN`**", "CLEAN"],
+      ["VERDICT: CLEAN.", "CLEAN"],
+      ["**VERDICT: CLEAN.**", "CLEAN"],
+      ["**VERDICT: CLEAN**.", "CLEAN"],
+      ["VERDICT: **CLEAN**.", "CLEAN"],
+      ["VERDICT: **CLEAN.**", "CLEAN"],
+      ["`VERDICT: CLEAN`.", "CLEAN"],
+      ["`VERDICT: CLEAN.`", "CLEAN"],
+      ["VERDICT: `CLEAN`.", "CLEAN"],
+      ["  **VERDICT: CLEAN**  \r\n", "CLEAN"],
+    ];
+    for (const [line, expected] of cases) {
+      expect(extractReviewVerdict(`## Review\n\n${line}`)).toBe(expected);
+      expect(reviewOutputProblem(`## Review\n\n${line}`)).toBeNull();
+    }
+  });
+
+  test("uses the last standalone verdict line when more than one appears", () => {
+    const output = [
+      "## Review",
+      "The example showed:",
+      "VERDICT: CLEAN",
+      "",
+      "- **Major** `src/a.ts:1` — real bug.",
+      "",
+      "**VERDICT: MAJOR**",
+    ].join("\n");
+    expect(extractReviewVerdict(output)).toBe("MAJOR");
+  });
+
+  test("rejects inline prose, unknown words, malformed wrappers, and extra trailing text", () => {
+    const invalid = [
+      "",
+      "   \n  ",
+      "The VERDICT: BLOCKER would apply if I had finished.",
+      "I'll review this and end with VERDICT: CLEAN",
+      "VERDICT: MAYBE",
+      "VERDICT: CLEAN (looks good)",
+      "VERDICT: CLEAN..",
+      "**VERDICT: CLEAN.**.",
+      "*VERDICT: CLEAN**",
+      "**VERDICT: CLEAN",
+      "VERDICT: **CLEAN",
+      "VERDICT: *CLEAN**",
+      "VERDICT: clean",
+      "- VERDICT: CLEAN",
+      "## VERDICT: CLEAN",
+    ];
+    for (const sample of invalid) {
+      expect(extractReviewVerdict(sample)).toBeNull();
+    }
+  });
+});
 
 describe("reviewOutputProblem", () => {
   test("accepts a review that signs off with a verdict", () => {

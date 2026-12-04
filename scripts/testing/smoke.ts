@@ -45,6 +45,12 @@ try {
     const result = run("review", name, "--base", "main");
     assert.equal(result.status, 0, `${name}: ${result.stderr}`);
     assert.match(result.stdout, /VERDICT: CLEAN/);
+    const receiptLine = result.stderr.split("\n").find((line) => line.includes('"review-receipt"'));
+    assert.ok(receiptLine, `${name}: expected review-receipt on stderr`);
+    const reviewReceipt = JSON.parse(receiptLine!) as { event: string; reviewer: string; verdict: string };
+    assert.equal(reviewReceipt.event, "review-receipt");
+    assert.equal(reviewReceipt.reviewer, name);
+    assert.equal(reviewReceipt.verdict, "CLEAN");
     const raw = readFileSync(prompt, "utf8");
     const captured = name === "agy" ? JSON.parse(raw.trim()).message.content : raw;
     assert.match(captured, /TRUSTED BASE POLICY/);
@@ -57,6 +63,13 @@ try {
   assert.equal(run("review", "unknown", "--base", "main").status, 1);
   assert.equal(run("review", "claude", "--base").status, 1);
   assert.equal(run("review", "claude", "--base", "-invalid").status, 1);
+  assert.equal(run("review", "claude", "--model").status, 1);
+  assert.equal(run("review", "claude", "--model", "-bad").status, 1);
+  assert.equal(run("review", "opencode", "--model", "bad-model", "--base", "main").status, 1);
+  const overridden = run("review", "agy", "--model", "claude-sonnet-5-5", "--base", "main");
+  assert.equal(overridden.status, 0, overridden.stderr);
+  const overriddenReceipt = JSON.parse(overridden.stderr.split("\n").find((line) => line.includes('"review-receipt"'))!);
+  assert.equal(overriddenReceipt.model, "claude-sonnet-5-5");
   assert.equal(run("skills", "install").status, 0);
   assert.equal(existsSync(path.join(repository, ".agents")), false);
   assert.equal(run("skills", "check").status, 1);

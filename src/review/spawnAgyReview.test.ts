@@ -120,6 +120,16 @@ describe("spawnAgyReview", () => {
     try {
       expect(await spawnAgyReview("prompt", "high", stubDir, stubEnv)).toBe(0);
       expect(readFileSync(argvPath, "utf8")).toContain("--model claude-sonnet-5-5");
+
+      const outcomes: unknown[] = [];
+      expect(
+        await spawnAgyReview("prompt", "high", stubDir, stubEnv, undefined, undefined, {
+          model: "gemini-3.5-pro",
+          onOutcome: (outcome) => { outcomes.push(outcome); },
+        }),
+      ).toBe(0);
+      expect(readFileSync(argvPath, "utf8")).toContain("--model gemini-3.5-pro");
+      expect(outcomes).toEqual([{ status: "reviewed", verdict: "CLEAN" }]);
     } finally {
       if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
       else process.env.AGENT_TOOL_CONFIG = previous;

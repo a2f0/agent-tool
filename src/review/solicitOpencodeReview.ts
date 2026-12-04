@@ -16,7 +16,7 @@ import {
   resolveReviewEffort,
 } from "./reviewEffort";
 import { buildReviewPrompt, OPENCODE_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, relayReviewWithRetry } from "./runReview";
+import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
 
@@ -196,36 +196,42 @@ export async function spawnOpencodeReview(
   effort: ReviewEffort,
   snapshotRoot: string,
   env: ReviewerEnv = process.env,
+  options?: ReviewSpawnOptions,
 ): Promise<number> {
   const executable = reviewExecutable("opencode", env);
   if (executable === undefined) {
     process.stderr.write("OpenCode executable unavailable outside the repository.\n");
     return 1;
   }
-  const model = loadConfig().review.opencodeModel;
+  const reviewConfig = loadConfig().review;
+  const model = options?.model ?? reviewConfig.opencodeModel;
   const outDir = mkdtempSync(path.join(tmpdir(), "agent-tool-opencode-"));
   try {
-    return await relayReviewWithRetry("opencode", async () => {
-      const result = await withReviewDiagnostics("opencode", fd => spawnReviewer(
-        executable,
-        buildOpencodeReviewArgs(resolveOpencodeVariant(effort, loadConfig().review.opencodeVariants), model),
-        {
-          stderr: fd,
-          input: prompt,
-          maxBuffer: MAX_BUFFER_BYTES,
-          timeoutMs: loadConfig().review.timeoutMs,
-          // Neutral cwd: opencode would otherwise load the snapshot's
-          // branch-controlled config and instructions into the reviewer.
-          cwd: outDir,
-          env: buildOpencodeReviewEnv(env, snapshotRoot, outDir, model),
-        },
-      ));
-      const exitCode = spawnExitCode("opencode", result);
-      return {
-        exitCode,
-        review: result.stdout ?? "",
-      };
-    });
+    return await relayReviewWithRetry(
+      "opencode",
+      async () => {
+        const result = await withReviewDiagnostics("opencode", fd => spawnReviewer(
+          executable,
+          buildOpencodeReviewArgs(resolveOpencodeVariant(effort, reviewConfig.opencodeVariants), model),
+          {
+            stderr: fd,
+            input: prompt,
+            maxBuffer: MAX_BUFFER_BYTES,
+            timeoutMs: reviewConfig.timeoutMs,
+            // Neutral cwd: opencode would otherwise load the snapshot's
+            // branch-controlled config and instructions into the reviewer.
+            cwd: outDir,
+            env: buildOpencodeReviewEnv(env, snapshotRoot, outDir, model),
+          },
+        ));
+        const exitCode = spawnExitCode("opencode", result);
+        return {
+          exitCode,
+          review: result.stdout ?? "",
+        };
+      },
+      options?.onOutcome,
+    );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

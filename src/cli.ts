@@ -13,7 +13,7 @@ import { screenshotsStoreCommand } from "./screenshots/store/command";
 import { spaceCommand } from "./space/command";
 import { perfCommand } from "./perf/command";
 import { ciTimingsCommand } from "./ci/command";
-import { review } from "./harnesses";
+import { parseReviewArgs, review } from "./harnesses";
 import { carryReviewCommand } from "./review/carry";
 import { runAgentToolAction } from "./runAgentToolAction";
 import { BUNDLED_SKILLS } from "./skills/bundled";
@@ -66,7 +66,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   release plan <package.json> [--github-output] [--allow-private-source]
   release verify <package> <version> <merge-oid> --workflow name [--timeout seconds]
   logs <file> [--max-bytes N] [--tail-lines N]  Bounded local log tail
-  review <agy|claude|codex|opencode> [effort] [--base <local-ref>]
+  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>]
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
   pr open [title] [--body-file file]    Body from the file or stdin; branch already pushed
   pr merge <subject-or-empty> <head-oid> <base-branch>
@@ -270,14 +270,8 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "checks") { usage(args.shift() === "binaries", "Usage: checks binaries [--staged|--all|--range range|--from-upstream]"); return binariesCommand(args); }
   if (command === "review" && args[0] === "carry") return carryReviewCommand(root, args.slice(1));
   if (command === "review") {
-    const name = args.shift(); usage(!!name, "Usage: agent-tool review <agy|claude|codex|opencode> [effort] [--base ref]");
-    let effort: string | undefined, base: string | undefined;
-    while (args.length) {
-      const value = args.shift()!;
-      if (value === "--base") { usage(base === undefined && !!args[0] && !args[0].startsWith("--"), "--base requires one local ref."); base = args.shift(); }
-      else { usage(effort === undefined && !value.startsWith("-"), `Unexpected review argument '${value}'.`); effort = value; }
-    }
-    return review(root, name!, effort, base);
+    const parsed = parseReviewArgs(args);
+    return review(root, parsed.name, parsed.effort, parsed.base, parsed.model);
   }
   if (command === "pr") {
     if (["context", "checks", "cancel-runs", "logs", "preflight", "threads"].includes(args[0]!)) return prWorkflowCommand(args);

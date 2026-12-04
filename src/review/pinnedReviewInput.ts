@@ -25,7 +25,7 @@ function gitOutput(rootDir: string, args: string[], input?: string): string {
     env: gitEnv,
     encoding: "utf8",
     ...(input === undefined ? { stdio: ["ignore", "pipe", "pipe"] } : { input, stdio: ["pipe", "pipe", "pipe"] }),
-    maxBuffer: 8 * 1024 * 1024,
+    maxBuffer: MAX_BUFFER_BYTES,
   });
 }
 
