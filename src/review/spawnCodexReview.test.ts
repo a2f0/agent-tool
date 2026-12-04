@@ -160,15 +160,15 @@ describe("spawnCodexReview", () => {
     const previous = process.env.AGENT_TOOL_CONFIG;
     process.env.AGENT_TOOL_CONFIG = configPath;
     try {
-      const verdicts: (string | null)[] = [];
+      const outcomes: unknown[] = [];
       expect(
         await spawnCodexReview("prompt", "high", stubDir, stubEnv, {
           model: "gpt-5.4-codex",
-          onOutcome: (outcome) => { verdicts.push(outcome.verdict); },
+          onOutcome: (outcome) => { outcomes.push(outcome); },
         }),
       ).toBe(0);
       expect(readFileSync(argvPath, "utf8")).toContain("--model gpt-5.4-codex");
-      expect(verdicts).toEqual(["CLEAN"]);
+      expect(outcomes).toEqual([{ status: "reviewed", verdict: "CLEAN" }]);
     } finally {
       if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
       else process.env.AGENT_TOOL_CONFIG = previous;

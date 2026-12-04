@@ -35,7 +35,14 @@ git("add", "REVIEW.md");
 git("commit", "--quiet", "-m", "both policies");
 const bothPoliciesCommit = git("rev-parse", "HEAD");
 
+writeFileSync(path.join(repoDir, "REVIEW.md"), "   \n\t\n");
+git("add", "REVIEW.md");
+git("commit", "--quiet", "-m", "blank review policy");
+const blankReviewCommit = git("rev-parse", "HEAD");
+
+writeFileSync(path.join(repoDir, "REVIEW.md"), "BASE REVIEW RULES\n");
 git("rm", "--quiet", "AGENTS.md");
+git("add", "REVIEW.md");
 git("commit", "--quiet", "-m", "review only policy");
 const reviewOnlyCommit = git("rev-parse", "HEAD");
 
@@ -64,6 +71,12 @@ describe("readReviewInstructions", () => {
   test("layers AGENTS.md followed by REVIEW.md when both exist in base", () => {
     expect(readReviewInstructions(repoDir, bothPoliciesCommit)).toBe(
       "### AGENTS.md\nTRUSTED BASE POLICY\n\n### REVIEW.md\nBASE REVIEW RULES\n",
+    );
+  });
+
+  test("ignores a blank REVIEW.md instead of suppressing AGENTS.md", () => {
+    expect(readReviewInstructions(repoDir, blankReviewCommit)).toBe(
+      "TRUSTED BASE POLICY\n",
     );
   });
 

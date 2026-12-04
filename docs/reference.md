@@ -175,8 +175,8 @@ Global options are `--repo <directory>` and `--config <file>`. Effort accepts
 and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. `--model <id>`
 overrides `review.<harness>Model` from `agent-tool.json` for that invocation
 only, validated with the same rules before creating a snapshot (no whitespace
-for `agy`, `claude`, and `codex`; `provider/model` without spaces or `#` for
-`opencode`). Legacy camelCase action names, listed in
+or leading `-` for `agy`, `claude`, and `codex`; `provider/model` without
+spaces, leading `-`, or `#` for `opencode`). Legacy camelCase action names, listed in
 `--help`, remain available. The legacy `squashMerge` action was removed, since
 its manual form skipped the preflight gates; it exits non-zero and names
 `pr merge <subject-or-empty> <reviewed-head-oid> <base-branch>`.
@@ -856,8 +856,9 @@ checks, preview limits, the Terraform plan guard, and maintaining upgrade record
 ## Review guarantees and limits
 
 Reviews run against exact base and head snapshots. Review policy comes from the
-base commit's `AGENTS.md` and `REVIEW.md` (layered in that order when both
-exist, or whichever single file is present); the prompt adds shared instructions
+base commit's `AGENTS.md` and `REVIEW.md` (layered in that order when both are
+non-empty, with `REVIEW.md` refining or overriding `AGENTS.md` for review
+specifics, or whichever single non-empty file is present); the prompt adds shared instructions
 for every reviewer: diff scope and sandbox limits (focus on issues introduced or
 worsened by the diff, and never raise Blocker or Major solely because a runtime,
 build, or dependency check cannot execute without `node_modules`, `.git`, or

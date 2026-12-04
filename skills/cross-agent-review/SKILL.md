@@ -73,9 +73,10 @@ contracts before editing:
 - **`MINOR` and `SUGGESTION`**: optional judgment calls; if declined, record the
   rationale concisely.
 
-Run noisy validation or repair checks through
-`agent-tool run --label <check> -- <command> [args...]`, and inspect more output
-with `agent-tool logs <log>`. Run `agent-tool teardown` after repair validation
+Validate repairs with the repository's relevant checks before committing,
+running noisy commands through
+`agent-tool run --label <check> -- <command> [args...]` and inspecting logs with
+`agent-tool logs <log>`. Run `agent-tool teardown` after repair validation
 checks when they may have started background processes. Commit only intended
 repairs while preserving unrelated work, then review the new `HEAD`; a repaired
 commit is unreviewed until the next review completes.

@@ -20,7 +20,9 @@ describe("portable project policy", () => {
       { schemaVersion: 1, merge: { requiredChecks: [{ name: "CI", worklfow: "CI" }] } },
       { schemaVersion: 1, review: { timeoutMs: 0 } },
       { schemaVersion: 1, review: { agyModel: "claude sonnet" } },
+      { schemaVersion: 1, review: { claudeModel: "-flag" } },
       // OpenCode 2 takes provider/model#variant, so a '#' in either part would corrupt it.
+      { schemaVersion: 1, review: { opencodeModel: "-provider/model" } },
       { schemaVersion: 1, review: { opencodeModel: "deepseek/deepseek-v4-pro#max" } },
       { schemaVersion: 1, review: { opencodeVariants: { xhigh: "max#1" } } },
       { schemaVersion: 1, versions: { packages: ["../outside"] } },

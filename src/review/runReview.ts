@@ -10,11 +10,10 @@ import {
 /** The environment a spawned reviewer runs with; it replaces, not extends. */
 export type ReviewerEnv = Record<string, string | undefined>;
 
-/** Final exit status and parsed verdict reported by a review run. */
-export interface ReviewOutcome {
-  readonly exitCode: number;
-  readonly verdict: ReviewVerdict | null;
-}
+/** Closed outcome reported by a review run: either a parsed verdict or a failure status. */
+export type ReviewOutcome =
+  | { readonly status: "reviewed"; readonly verdict: ReviewVerdict }
+  | { readonly status: "failed"; readonly exitCode: number };
 
 /** Per-invocation overrides and outcome hook shared across review adapters. */
 export interface ReviewSpawnOptions {
@@ -80,20 +79,23 @@ export async function relayReviewWithRetry(
     last = await runAttempt();
     if (last.exitCode !== 0) {
       writeSync(1, last.review);
-      onOutcome?.({ exitCode: last.exitCode, verdict: null });
+      onOutcome?.({ status: "failed", exitCode: last.exitCode });
       return last.exitCode;
     }
-    const problem = reviewOutputProblem(last.review);
-    if (problem === null) {
+    const verdict = extractReviewVerdict(last.review);
+    if (verdict !== null) {
       writeSync(1, last.review);
-      onOutcome?.({ exitCode: 0, verdict: extractReviewVerdict(last.review) });
+      onOutcome?.({ status: "reviewed", verdict });
       return 0;
     }
+    const problem =
+      reviewOutputProblem(last.review) ??
+      "the reviewer did not emit a valid verdict";
     process.stderr.write(
       `${command} exited 0 but produced no usable review (attempt ${attempt}/${MAX_REVIEW_ATTEMPTS}): ${problem}\n`,
     );
   }
   writeSync(1, last.review);
-  onOutcome?.({ exitCode: 1, verdict: null });
+  onOutcome?.({ status: "failed", exitCode: 1 });
   return 1;
 }

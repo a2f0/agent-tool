@@ -214,11 +214,11 @@ describe("spawnOpencodeReview", () => {
     const previous = process.env.AGENT_TOOL_CONFIG;
     process.env.AGENT_TOOL_CONFIG = policyConfigPath;
     try {
-      const verdicts: (string | null)[] = [];
+      const outcomes: unknown[] = [];
       expect(
         await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
           model: "openai/gpt-5.5",
-          onOutcome: (outcome) => { verdicts.push(outcome.verdict); },
+          onOutcome: (outcome) => { outcomes.push(outcome); },
         }),
       ).toBe(0);
       expect(readFileSync(argvPath, "utf8")).toContain("--model openai/gpt-5.5#high");
@@ -226,7 +226,7 @@ describe("spawnOpencodeReview", () => {
         agent: Record<string, { model: string }>;
       };
       expect(inline.agent["agent-tool-review"]?.model).toBe("openai/gpt-5.5");
-      expect(verdicts).toEqual(["SUGGESTION"]);
+      expect(outcomes).toEqual([{ status: "reviewed", verdict: "SUGGESTION" }]);
     } finally {
       if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
       else process.env.AGENT_TOOL_CONFIG = previous;

@@ -131,15 +131,32 @@ describe("review --model validation and stderr review-receipt", () => {
       chmodSync(stub, 0o755);
     }
 
+    // Exercise both direct programmatic validation and real CLI invocations with isolated PATH and TMPDIR.
     await expect(review(setup.repo, "agy", "high", "main", "claude sonnet")).rejects.toThrow("Invalid --model");
     await expect(review(setup.repo, "claude", "high", "main", "-flag")).rejects.toThrow("Invalid --model");
     await expect(review(setup.repo, "codex", "high", "main", "")).rejects.toThrow("Invalid --model");
     await expect(review(setup.repo, "opencode", "high", "main", "no-provider")).rejects.toThrow("Invalid --model");
     await expect(review(setup.repo, "opencode", "high", "main", "deepseek/deepseek-v4-pro#max")).rejects.toThrow("Invalid --model");
 
+    for (const argv of [
+      ["review", "agy", "high", "--base", "main", "--model", "claude sonnet"],
+      ["review", "claude", "high", "--base", "main", "--model", "-flag"],
+      ["review", "opencode", "high", "--base", "main", "--model", "no-provider"],
+      ["review", "opencode", "high", "--base", "main", "--model", "deepseek/deepseek-v4-pro#max"],
+    ]) {
+      const result = spawnSync(process.execPath, [cli, ...argv], {
+        cwd: setup.repo,
+        env: setup.env,
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      expect(result.status).toBe(1);
+      expect(parseReceipt(result.stderr)).toBeNull();
+    }
+
     expect(existsSync(spawnedMarker)).toBe(false);
     expect(readdirSync(setup.temp)).toEqual([]);
-  }, 30_000);
+  }, 60_000);
 
   test("overrides configured models per invocation without mutating agent-tool.json and emits stderr receipt", () => {
     const initialConfig = {
@@ -229,9 +246,9 @@ describe("review --model validation and stderr review-receipt", () => {
       headCommit: setup.headCommit,
       verdict: "CLEAN",
     });
-  }, 30_000);
+  }, 60_000);
 
-  test("emits verdict: null in review-receipt when a review fails and omits receipt on HEAD drift", () => {
+  test("emits verdict: null in review-receipt when a review fails or exhausts retries and omits receipt on HEAD drift", () => {
     const setup = createReviewFixture();
     writeFileSync(
       path.join(setup.bin, "claude"),
@@ -255,6 +272,30 @@ describe("review --model validation and stderr review-receipt", () => {
       verdict: null,
     });
 
+    // Exit 0 twice with no verdict exhausts retries, exits 1, and still emits verdict: null.
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      "#!/bin/sh\ncat > /dev/null\nprintf 'I will review this diff.\\n'\nexit 0\n",
+      { mode: 0o755 },
+    );
+    const exhausted = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--base", "main"],
+      { cwd: setup.repo, env: setup.env, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(exhausted.status).toBe(1);
+    expect(exhausted.stdout).toBe("I will review this diff.\n");
+    expect(exhausted.stderr).toContain("attempt 2/2");
+    expect(parseReceipt(exhausted.stderr)).toEqual({
+      event: "review-receipt",
+      reviewer: "claude",
+      model: null,
+      effort: "xhigh",
+      baseCommit: setup.baseCommit,
+      headCommit: setup.headCommit,
+      verdict: null,
+    });
+
     // If HEAD moves during review, fail loudly without emitting a receipt.
     writeFileSync(
       path.join(setup.bin, "claude"),
@@ -269,5 +310,5 @@ describe("review --model validation and stderr review-receipt", () => {
     expect(drifted.status).toBe(1);
     expect(drifted.stderr).toContain("HEAD changed during review");
     expect(parseReceipt(drifted.stderr)).toBeNull();
-  }, 30_000);
+  }, 60_000);
 });

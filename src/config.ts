@@ -53,8 +53,8 @@ export const DEFAULT_CONFIG: AgentToolConfig = {
 };
 
 export const PUSH_GATE_BUDGET_SECONDS = 120;
-export const REVIEW_MODEL_PATTERN = /^[^\s]+$/;
-export const OPENCODE_MODEL_PATTERN = /^[^\s/#]+\/[^\s#]+$/;
+export const REVIEW_MODEL_PATTERN = /^[^\s-][^\s]*$/;
+export const OPENCODE_MODEL_PATTERN = /^[^\s/#-][^\s/#]*\/[^\s#]+$/;
 
 /** Validate a review model ID using the same rules as `agent-tool.json`. */
 export function isValidReviewModel(

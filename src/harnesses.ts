@@ -2,9 +2,8 @@ import { type AgentToolConfig, isValidReviewModel, loadConfig } from "./config";
 import { type PrContext, resolveReviewContext, run } from "./git/prContext";
 import { withPinnedReviewInput } from "./review/pinnedReviewInput";
 import { DEFAULT_AGY_EFFORT, resolveReviewEffort, type ReviewEffort } from "./review/reviewEffort";
-import type { ReviewVerdict } from "./review/reviewOutput";
 import { AGY_ACCESS_NOTE, buildReviewPrompt, buildUntrustedDiffEnvelope, CLAUDE_ACCESS_NOTE, CODEX_ACCESS_NOTE, OPENCODE_ACCESS_NOTE, type ReviewPromptParams } from "./review/reviewPrompt";
-import { type ReviewReceipt, type ReviewSpawnOptions, writeReviewReceipt } from "./review/runReview";
+import { type ReviewOutcome, type ReviewReceipt, type ReviewSpawnOptions, writeReviewReceipt } from "./review/runReview";
 import { type OffloadDiffBuilder, spawnAgyReview } from "./review/solicitAgyReview";
 import { spawnClaudeReview } from "./review/solicitClaudeCodeReview";
 import { spawnCodexReview } from "./review/solicitCodexReview";
@@ -119,14 +118,11 @@ export async function review(
 ): Promise<number> {
   const harness = harnessNamed(name);
   const effort = resolveReviewEffort(effortArg, harness.defaultEffort);
-  if (
-    modelOverride !== undefined &&
-    (modelOverride.startsWith("-") || !isValidReviewModel(harness.name, modelOverride))
-  ) {
+  if (modelOverride !== undefined && !isValidReviewModel(harness.name, modelOverride)) {
     const detail =
       harness.name === "opencode"
-        ? "expected provider/model with no spaces or '#'"
-        : "must be a non-empty token without whitespace";
+        ? "expected provider/model with no spaces, leading '-', or '#'"
+        : "must be a non-empty token without whitespace or leading '-'";
     throw new Error(`Invalid --model '${modelOverride}' for ${harness.name} (${detail}).`);
   }
   const reviewConfig = loadConfig(rootDir).review;
@@ -158,11 +154,11 @@ export async function review(
         diffContents,
       };
     };
-    let verdict: ReviewVerdict | null = null;
+    const captured: { outcome: ReviewOutcome } = { outcome: { status: "failed", exitCode: 1 } };
     const code = await harness.review(buildReviewPrompt(promptParams), effort, input.snapshotRoot, {
       offload,
       model: effectiveModel,
-      onOutcome: outcome => { verdict = outcome.verdict; },
+      onOutcome: value => { captured.outcome = value; },
     });
     if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
       throw new Error("HEAD changed during review; review the new commit again.");
@@ -174,7 +170,7 @@ export async function review(
       effort,
       baseCommit: input.baseCommit,
       headCommit: input.headCommit,
-      verdict: code === 0 ? verdict : null,
+      verdict: captured.outcome.status === "reviewed" ? captured.outcome.verdict : null,
     };
     return code;
   });

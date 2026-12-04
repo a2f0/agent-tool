@@ -140,15 +140,15 @@ describe("spawnClaudeReview", () => {
     const previous = process.env.AGENT_TOOL_CONFIG;
     process.env.AGENT_TOOL_CONFIG = configPath;
     try {
-      const verdicts: (string | null)[] = [];
+      const outcomes: unknown[] = [];
       expect(
         await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv, {
           model: "claude-opus-4-6",
-          onOutcome: (outcome) => { verdicts.push(outcome.verdict); },
+          onOutcome: (outcome) => { outcomes.push(outcome); },
         }),
       ).toBe(0);
       expect(readFileSync(argvPath, "utf8")).toContain("--model claude-opus-4-6");
-      expect(verdicts).toEqual(["MINOR"]);
+      expect(outcomes).toEqual([{ status: "reviewed", verdict: "MINOR" }]);
     } finally {
       if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
       else process.env.AGENT_TOOL_CONFIG = previous;
