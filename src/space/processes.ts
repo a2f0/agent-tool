@@ -21,6 +21,44 @@ function idleShell(proc: Proc): boolean {
   return IDLE_SHELL.test(proc.args.trim());
 }
 
+/** Whether a ps `stat` column names a zombie, dead, or exiting process (no cwd left to protect). */
+export function isExitingStat(stat: string): boolean {
+  return stat.startsWith("Z") || stat.startsWith("X") || stat.includes("E");
+}
+
+function defaultSignal(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultReadStat(pid: number): string | null {
+  const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  if (result.error) return null;
+  const stat = result.stdout.trim();
+  if (result.status !== 0 && result.stderr.trim().length > 0) return null;
+  return stat;
+}
+
+/**
+ * Whether `pid` is still a live, non-exiting process. `kill(pid, 0)` alone
+ * returns true for an unreaped zombie or a macOS exiting (`E`) process whose
+ * working directory the kernel has already released, so confirm with `ps`.
+ */
+export function isLiveProcess(
+  pid: number,
+  signal: (target: number) => boolean = defaultSignal,
+  readStat: (target: number) => string | null = defaultReadStat,
+): boolean {
+  if (!signal(pid)) return false;
+  const stat = readStat(pid);
+  if (stat === null) return true;
+  return stat.length > 0 && !isExitingStat(stat);
+}
+
 /** Every process's cwd; throws when it cannot list them, so busy repositories are never mistaken for idle ones. */
 export function processes(): Proc[] {
   const list = (command: string, args: string[]) => {
@@ -35,14 +73,7 @@ export function processes(): Proc[] {
   // -ww: never truncate command lines, which busy detection reads for path arguments and installs.
   const args = list("ps", ["-ww", "-axo", "pid=,args="]);
   const cwds = list("lsof", ["-nP", "-d", "cwd", "-Fpn"]);
-  return parseProcesses(table, args, cwds, process.getuid?.() ?? -1, pid => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  return parseProcesses(table, args, cwds, process.getuid?.() ?? -1, pid => isLiveProcess(pid));
 }
 
 const UNLISTED = "without every process's working directory busy repositories cannot be detected, so pass --include-busy only if none is in use";
@@ -94,7 +125,7 @@ function parseTable(table: string): Row[] {
         ppid: Number(match[2]),
         pgid: Number(match[3]),
         uid: Number(match[4]),
-        zombie: match[5]!.startsWith("Z"),
+        zombie: isExitingStat(match[5]!),
         name: path.basename(match[6]!.trim()),
       });
   }
