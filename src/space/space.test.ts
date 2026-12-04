@@ -7,7 +7,7 @@ import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/c
 import { findCandidates, parseIgnored, protectedName, selected, unsafeReason } from "./candidates";
 import { parseOptions, space } from "./command";
 import { applyMachine, derivedDataRemovals, type Host, INSTALLING, machineItems } from "./machine";
-import { busyRoots, type Proc, parseProcesses, processes } from "./processes";
+import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
 useCheckoutFixtures();
@@ -536,8 +536,15 @@ describe("space cleanup", () => {
   }, 30_000);
 
   test("fails closed when a live process of this user has no visible working directory", () => {
-    const table = ["  1   0   1   0 Ss   launchd", " 10   1  10 501 S    node", " 11   1  11 501 Z    <defunct>", " 12   1  12 501 S    gone"].join("\n");
-    const args = " 1 launchd\n 10 node build\n 11 \n 12 gone";
+    const table = [
+      "  1   0   1   0 Ss   launchd",
+      " 10   1  10 501 S    node",
+      " 11   1  11 501 Z    <defunct>",
+      " 12   1  12 501 S    gone",
+      " 13   1  13 501 SE   exiting",
+      " 14   1  14 501 X    dead",
+    ].join("\n");
+    const args = " 1 launchd\n 10 node build\n 11 \n 12 gone\n 13 exiting\n 14 dead";
     const alive = (pid: number) => pid !== 12;
     expect(() => parseProcesses(table, args, "", 501, alive)).toThrow("cannot read the working directory of node 10");
     const procs = parseProcesses(table, args, "p10\nfcwd\nn/repo\n", 501, alive);
@@ -546,6 +553,29 @@ describe("space cleanup", () => {
       [10, "/repo"],
       [12, undefined],
     ]);
+  });
+
+  test("treats zombies and exiting processes as no longer live even when kill(0) succeeds", () => {
+    for (const stat of ["Z", "Z+", "Zs", "X", "SE", "UE", "RE"]) {
+      expect(isExitingStat(stat)).toBe(true);
+      expect(isLiveProcess(42, () => true, () => stat)).toBe(false);
+    }
+    for (const stat of ["S", "R", "S+", "SNs", "U", "I"]) {
+      expect(isExitingStat(stat)).toBe(false);
+      expect(isLiveProcess(42, () => true, () => stat)).toBe(true);
+    }
+    // Missing from ps means it exited between kill(0) and ps; unreadable ps fails closed.
+    expect(isLiveProcess(42, () => true, () => "")).toBe(false);
+    expect(isLiveProcess(42, () => true, () => null)).toBe(true);
+    expect(isLiveProcess(42, () => false, () => "S")).toBe(false);
+    expect(isLiveProcess(process.pid)).toBe(true);
+    // ps classification fails closed on signals, errors, or stderr, and reports gone only on clean exit 1.
+    expect(classifyPsStat({ status: 0, stdout: " S+\n", stderr: "" })).toBe("S+");
+    expect(classifyPsStat({ status: 1, stdout: "", stderr: "" })).toBe("");
+    expect(classifyPsStat({ status: null, stdout: "", stderr: "" })).toBeNull();
+    expect(classifyPsStat({ status: 1, stdout: "", stderr: "ps: illegal option" })).toBeNull();
+    expect(classifyPsStat({ status: 2, stdout: "", stderr: "" })).toBeNull();
+    expect(classifyPsStat({ status: 0, stdout: "S", stderr: "", error: new Error("ENOENT") })).toBeNull();
   });
 
   test("exits nonzero when a repository cannot be scanned", () => {
@@ -818,10 +848,12 @@ describe("space cleanup", () => {
       { pid: 10, ppid: 1, pgid: 10, name: "node", args: "node build", cwd: "/repo" },
       { pid: 11, ppid: 10, pgid: 10, name: "bun", args: "bun test --watch", cwd: "/repo/app" },
     ]);
-    const many = [1, 2, 3, 4].map(pid => ` ${pid} 0 ${pid} 501 S proc${pid}`).join("\n");
-    expect(() => parseProcesses(many, "", "", 501, () => true)).toThrow(
+    const many = [1, 2, 3, 4, 5, 6].map(pid => ` ${pid} 0 ${pid} 501 S proc${pid}`).join("\n");
+    let probed = 0;
+    expect(() => parseProcesses(many, "", "", 501, () => { probed += 1; return true; })).toThrow(
       /^cannot read the working directory of proc1 1, proc2 2, proc3 3, \.\.\.; without every process's/,
     );
+    expect(probed).toBe(4);
   });
 });
 
@@ -853,7 +885,7 @@ describe("agent-tool space", () => {
       const sleeper = found.find(proc => proc.name === "sleep");
       expect(sleeper).toMatchObject({ ppid: shell.pid, cwd: path.join(root, "src") });
       const busy = run(["space", "--json"], root);
-      expect(busy.exitCode).toBe(0);
+      expect(busy.exitCode, busy.stderr.toString()).toBe(0);
       expect(JSON.parse(busy.stdout.toString()).repos[0]).toMatchObject({ root, skipped: "busy", busy: expect.arrayContaining([expect.objectContaining({ pid: sleeper!.pid, name: "sleep" })]) });
     } finally {
       process.kill(-shell.pid!, "SIGKILL");
@@ -870,7 +902,7 @@ describe("agent-tool space", () => {
     };
     for (let attempt = 0; attempt < 100 && !gone(-shell.pid!); attempt++) await Bun.sleep(50);
     const idle = run(["space", "--json"], root);
-    expect(idle.exitCode).toBe(0);
+    expect(idle.exitCode, idle.stderr.toString()).toBe(0);
     expect(JSON.parse(idle.stdout.toString()).repos[0].skipped).toBeUndefined();
   }, 30_000);
 
