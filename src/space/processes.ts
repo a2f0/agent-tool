@@ -35,12 +35,28 @@ function defaultSignal(pid: number): boolean {
   }
 }
 
-function defaultReadStat(pid: number): string | null {
-  const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+/** Classify one `ps -o stat= -p <pid>` result: `""` when the pid is gone, `null` when ps failed (fail closed). */
+export function classifyPsStat(result: {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly error?: Error;
+}): string | null {
   if (result.error) return null;
   const stat = result.stdout.trim();
-  if (result.status !== 0 && result.stderr.trim().length > 0) return null;
-  return stat;
+  if (result.status === 0) return stat;
+  if (result.status === 1 && stat.length === 0 && result.stderr.trim().length === 0) return "";
+  return null;
+}
+
+function defaultReadStat(pid: number): string | null {
+  const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  return classifyPsStat({
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    error: result.error,
+  });
 }
 
 /**
@@ -91,7 +107,14 @@ export function parseProcesses(table: string, argsOutput: string, lsofOutput: st
   const args = parseArgs(argsOutput);
   const { cwds, unreadable } = parseCwds(lsofOutput);
   // A process that exited between ps and lsof has nothing left to protect.
-  const unseen = rows.filter(row => row.uid === uid && !row.zombie && !cwds.has(row.pid) && !unreadable.has(row.pid) && alive(row.pid));
+  // Stop after four unseen processes: the error reports three plus ellipsis, so a blind lsof never probes hundreds.
+  const unseen: Row[] = [];
+  for (const row of rows) {
+    if (row.uid === uid && !row.exiting && !cwds.has(row.pid) && !unreadable.has(row.pid) && alive(row.pid)) {
+      unseen.push(row);
+      if (unseen.length === 4) break;
+    }
+  }
   if (unseen.length > 0) {
     throw new Error(
       `cannot read the working directory of ${unseen
@@ -101,7 +124,7 @@ export function parseProcesses(table: string, argsOutput: string, lsofOutput: st
     );
   }
   return rows
-    .filter(row => !row.zombie)
+    .filter(row => !row.exiting)
     .map(({ pid, ppid, pgid, name }) => ({ pid, ppid, pgid, name, args: args.get(pid) ?? "", cwd: cwds.get(pid), ...(unreadable.has(pid) ? { unreadable: true as const } : {}) }));
 }
 
@@ -110,7 +133,7 @@ interface Row {
   ppid: number;
   pgid: number;
   uid: number;
-  zombie: boolean;
+  exiting: boolean;
   name: string;
 }
 
@@ -125,7 +148,7 @@ function parseTable(table: string): Row[] {
         ppid: Number(match[2]),
         pgid: Number(match[3]),
         uid: Number(match[4]),
-        zombie: isExitingStat(match[5]!),
+        exiting: isExitingStat(match[5]!),
         name: path.basename(match[6]!.trim()),
       });
   }

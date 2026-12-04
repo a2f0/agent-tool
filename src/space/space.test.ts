@@ -7,7 +7,7 @@ import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/c
 import { findCandidates, parseIgnored, protectedName, selected, unsafeReason } from "./candidates";
 import { parseOptions, space } from "./command";
 import { applyMachine, derivedDataRemovals, type Host, INSTALLING, machineItems } from "./machine";
-import { busyRoots, isExitingStat, isLiveProcess, type Proc, parseProcesses, processes } from "./processes";
+import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
 useCheckoutFixtures();
@@ -569,6 +569,13 @@ describe("space cleanup", () => {
     expect(isLiveProcess(42, () => true, () => null)).toBe(true);
     expect(isLiveProcess(42, () => false, () => "S")).toBe(false);
     expect(isLiveProcess(process.pid)).toBe(true);
+    // ps classification fails closed on signals, errors, or stderr, and reports gone only on clean exit 1.
+    expect(classifyPsStat({ status: 0, stdout: " S+\n", stderr: "" })).toBe("S+");
+    expect(classifyPsStat({ status: 1, stdout: "", stderr: "" })).toBe("");
+    expect(classifyPsStat({ status: null, stdout: "", stderr: "" })).toBeNull();
+    expect(classifyPsStat({ status: 1, stdout: "", stderr: "ps: illegal option" })).toBeNull();
+    expect(classifyPsStat({ status: 2, stdout: "", stderr: "" })).toBeNull();
+    expect(classifyPsStat({ status: 0, stdout: "S", stderr: "", error: new Error("ENOENT") })).toBeNull();
   });
 
   test("exits nonzero when a repository cannot be scanned", () => {
@@ -841,10 +848,12 @@ describe("space cleanup", () => {
       { pid: 10, ppid: 1, pgid: 10, name: "node", args: "node build", cwd: "/repo" },
       { pid: 11, ppid: 10, pgid: 10, name: "bun", args: "bun test --watch", cwd: "/repo/app" },
     ]);
-    const many = [1, 2, 3, 4].map(pid => ` ${pid} 0 ${pid} 501 S proc${pid}`).join("\n");
-    expect(() => parseProcesses(many, "", "", 501, () => true)).toThrow(
+    const many = [1, 2, 3, 4, 5, 6].map(pid => ` ${pid} 0 ${pid} 501 S proc${pid}`).join("\n");
+    let probed = 0;
+    expect(() => parseProcesses(many, "", "", 501, () => { probed += 1; return true; })).toThrow(
       /^cannot read the working directory of proc1 1, proc2 2, proc3 3, \.\.\.; without every process's/,
     );
+    expect(probed).toBe(4);
   });
 });
 
