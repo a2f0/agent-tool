@@ -177,6 +177,29 @@ describe("buildReviewPrompt", () => {
     expect(prompt).toContain("## Review Guidelines");
     expect(prompt).toContain("Blocker, Major, Minor, Suggestion");
   });
+
+  test("includes a severity rubric, diff-scope focus, and sandbox limits", () => {
+    const prompt = buildReviewPrompt(params);
+    const instructions = prompt.slice(prompt.indexOf("## Instructions"));
+
+    expect(instructions).toContain(
+      "Focus on issues introduced or worsened by the diff rather than pre-existing untouched code",
+    );
+    expect(instructions).toContain("no `node_modules`, `.git`, or network");
+    expect(instructions).toContain(
+      "never raise `Blocker` or `Major` solely because a runtime, build, or dependency check cannot execute in the sandbox",
+    );
+    expect(instructions).toContain(
+      "Blocker for correctness, security, data-loss, or broken-build defects",
+    );
+    expect(instructions).toContain(
+      "Major for real bugs, missing required tests, unsafe contracts, or reachable implicit state-machine bugs",
+    );
+    expect(instructions).toContain("Minor for small non-blocking improvements");
+    expect(instructions).toContain(
+      "Suggestion for optional clarity, style, or non-reachable cleanup",
+    );
+  });
 });
 
 describe("generated files in the review prompt", () => {

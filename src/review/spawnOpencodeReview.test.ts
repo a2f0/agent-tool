@@ -203,4 +203,33 @@ describe("spawnOpencodeReview", () => {
     // Missing executables may be ENOENT (1) or a runtime launch failure (127).
     expect(await spawnOpencodeReview("prompt", "high", stubDir, bareEnv)).not.toBe(0);
   });
+
+  test("passes an explicit model override into argv and inline config ahead of agent-tool.json", async () => {
+    const policyConfigPath = path.join(stubDir, "agent-tool.json");
+    writeFileSync(
+      policyConfigPath,
+      JSON.stringify({ schemaVersion: 1, review: { opencodeModel: "deepseek/deepseek-v4-pro" } }),
+    );
+    stubOpencode("## Review\n\nVERDICT: **SUGGESTION**\n");
+    const previous = process.env.AGENT_TOOL_CONFIG;
+    process.env.AGENT_TOOL_CONFIG = policyConfigPath;
+    try {
+      const verdicts: (string | null)[] = [];
+      expect(
+        await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+          model: "openai/gpt-5.5",
+          onOutcome: (outcome) => { verdicts.push(outcome.verdict); },
+        }),
+      ).toBe(0);
+      expect(readFileSync(argvPath, "utf8")).toContain("--model openai/gpt-5.5#high");
+      const inline = JSON.parse(readFileSync(configPath, "utf8")) as {
+        agent: Record<string, { model: string }>;
+      };
+      expect(inline.agent["agent-tool-review"]?.model).toBe("openai/gpt-5.5");
+      expect(verdicts).toEqual(["SUGGESTION"]);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
+      else process.env.AGENT_TOOL_CONFIG = previous;
+    }
+  });
 });

@@ -30,6 +30,7 @@ const stubEnv: ReviewerEnv = { PATH: STUB_PATH };
 const countPath = path.join(stubDir, "count");
 const markerPath = path.join(stubDir, "flaked-once");
 const cwdPath = path.join(stubDir, "cwd");
+const argvPath = path.join(stubDir, "argv");
 
 /**
  * Install a stub `codex` that writes `review` to whatever file follows
@@ -60,6 +61,7 @@ function stubCodex(
     "#!/bin/sh",
     "cat > /dev/null", // drain the prompt on stdin, as the real CLI does
     `pwd > ${JSON.stringify(cwdPath)}`,
+    `printf '%s' "$*" > ${JSON.stringify(argvPath)}`,
     `printf 'x\\n' >> ${JSON.stringify(countPath)}`,
     'out=""',
     'prev=""',
@@ -146,5 +148,30 @@ describe("spawnCodexReview", () => {
 
     expect(await spawnCodexReview("prompt", "high", stubDir, stubEnv)).toBe(2);
     expect(attempts()).toBe(1);
+  });
+
+  test("passes an explicit model override ahead of agent-tool.json and reports outcome verdict", async () => {
+    const configPath = path.join(stubDir, "agent-tool.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({ schemaVersion: 1, review: { codexModel: "gpt-5.3-codex" } }),
+    );
+    stubCodex("## Review\n\n`VERDICT: CLEAN`\n");
+    const previous = process.env.AGENT_TOOL_CONFIG;
+    process.env.AGENT_TOOL_CONFIG = configPath;
+    try {
+      const verdicts: (string | null)[] = [];
+      expect(
+        await spawnCodexReview("prompt", "high", stubDir, stubEnv, {
+          model: "gpt-5.4-codex",
+          onOutcome: (outcome) => { verdicts.push(outcome.verdict); },
+        }),
+      ).toBe(0);
+      expect(readFileSync(argvPath, "utf8")).toContain("--model gpt-5.4-codex");
+      expect(verdicts).toEqual(["CLEAN"]);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
+      else process.env.AGENT_TOOL_CONFIG = previous;
+    }
   });
 });

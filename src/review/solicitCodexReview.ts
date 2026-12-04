@@ -20,7 +20,7 @@ import {
   resolveReviewEffort,
 } from "./reviewEffort";
 import { buildReviewPrompt, CODEX_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, relayReviewWithRetry } from "./runReview";
+import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
 
@@ -128,44 +128,51 @@ export async function spawnCodexReview(
   effort: ReviewEffort,
   snapshotRoot: string,
   env: ReviewerEnv = process.env,
+  options?: ReviewSpawnOptions,
 ): Promise<number> {
   const codexExecutable = reviewExecutable("codex", env);
   if (codexExecutable === undefined) {
     process.stderr.write("Codex executable unavailable outside the repository.\n");
     return 1;
   }
+  const reviewConfig = loadConfig().review;
+  const model = options?.model !== undefined ? options.model : reviewConfig.codexModel;
   const outDir = mkdtempSync(path.join(tmpdir(), "agent-tool-codex-"));
   const codexRuntimeRoot = path.dirname(codexExecutable);
   let attempt = 0;
   try {
-    return await relayReviewWithRetry("codex", async () => {
-      // A fresh file per attempt, so a retry that crashes before writing can
-      // never be read as the previous attempt's stale message.
-      attempt += 1;
-      const lastMessageFile = path.join(outDir, `review-${attempt}.md`);
-      const result = await withReviewDiagnostics("codex", fd => spawnReviewer(
-        codexExecutable,
-        buildCodexReviewArgs(
-          effort,
-          lastMessageFile,
-          snapshotRoot,
-          codexRuntimeRoot,
-          loadConfig().review.codexModel,
-        ),
-        {
-          stderr: fd,
-          input: prompt,
-          maxBuffer: MAX_BUFFER_BYTES,
-          timeoutMs: loadConfig().review.timeoutMs,
-          // Codex loads project AGENTS.md from its cwd. Keep cwd neutral and
-          // grant read-only access to the reviewed repository explicitly.
-          cwd: outDir,
-          env,
-        },
-      ));
-      const exitCode = spawnExitCode("codex", result);
-      return { exitCode, review: readLastMessage(lastMessageFile) };
-    });
+    return await relayReviewWithRetry(
+      "codex",
+      async () => {
+        // A fresh file per attempt, so a retry that crashes before writing can
+        // never be read as the previous attempt's stale message.
+        attempt += 1;
+        const lastMessageFile = path.join(outDir, `review-${attempt}.md`);
+        const result = await withReviewDiagnostics("codex", fd => spawnReviewer(
+          codexExecutable,
+          buildCodexReviewArgs(
+            effort,
+            lastMessageFile,
+            snapshotRoot,
+            codexRuntimeRoot,
+            model,
+          ),
+          {
+            stderr: fd,
+            input: prompt,
+            maxBuffer: MAX_BUFFER_BYTES,
+            timeoutMs: reviewConfig.timeoutMs,
+            // Codex loads project AGENTS.md from its cwd. Keep cwd neutral and
+            // grant read-only access to the reviewed repository explicitly.
+            cwd: outDir,
+            env,
+          },
+        ));
+        const exitCode = spawnExitCode("codex", result);
+        return { exitCode, review: readLastMessage(lastMessageFile) };
+      },
+      options?.onOutcome,
+    );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }

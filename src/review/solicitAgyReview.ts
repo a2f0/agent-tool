@@ -7,7 +7,7 @@ import { withReviewDiagnostics } from "./diagnostics";
 import { reviewExecutable } from "./executable";
 import type { ReviewEffort } from "./reviewEffort";
 import { spawnReviewer } from "./reviewerProcess";
-import { type ReviewerEnv, relayReviewWithRetry } from "./runReview";
+import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 
 /**
  * Antigravity CLI silently truncates a single `stream-json` user message past
@@ -159,6 +159,7 @@ export async function spawnAgyReview(
   env: ReviewerEnv = process.env,
   offload?: OffloadDiffBuilder,
   maxInlinePayloadBytes = AGY_MAX_INLINE_PAYLOAD_BYTES,
+  options?: ReviewSpawnOptions,
 ): Promise<number> {
   const executable = reviewExecutable("agy", env);
   if (executable === undefined) {
@@ -167,6 +168,7 @@ export async function spawnAgyReview(
   }
   // Load config before creating the temp directory so a bad config never leaks it.
   const reviewConfig = loadConfig().review;
+  const model = options?.model !== undefined ? options.model : reviewConfig.agyModel;
   const workDir = mkdtempSync(path.join(tmpdir(), "agent-tool-agy-"));
   const cwdDir = path.join(workDir, "cwd");
   mkdirSync(cwdDir);
@@ -188,35 +190,39 @@ export async function spawnAgyReview(
         );
       }
     }
-    return await relayReviewWithRetry("agy", async () => {
-      const result = await withReviewDiagnostics("agy", (fd) =>
-        spawnReviewer(
-          executable,
-          buildAgyReviewArgs(effort, snapshotRoot, reviewConfig.agyModel, extraReadFiles),
-          {
-            stderr: fd,
-            input: streamInput,
-            maxBuffer: MAX_BUFFER_BYTES,
-            timeoutMs: reviewConfig.timeoutMs,
-            // Always an empty directory, even when diff.patch is written beside it,
-            // so agy never loads branch-controlled AGENTS.md, GEMINI.md, hooks, MCP, or skills.
-            cwd: cwdDir,
-            env,
-          },
-        ),
-      );
-      const exitCode = spawnExitCode("agy", result);
-      const parsed = extractAgyStreamResult(result.stdout ?? "");
-      if (exitCode !== 0) {
-        if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
-        return { exitCode, review: "" };
-      }
-      if (parsed.status !== null && parsed.status !== "SUCCESS") {
-        if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
-        return { exitCode: 1, review: "" };
-      }
-      return { exitCode: 0, review: parsed.review };
-    });
+    return await relayReviewWithRetry(
+      "agy",
+      async () => {
+        const result = await withReviewDiagnostics("agy", (fd) =>
+          spawnReviewer(
+            executable,
+            buildAgyReviewArgs(effort, snapshotRoot, model, extraReadFiles),
+            {
+              stderr: fd,
+              input: streamInput,
+              maxBuffer: MAX_BUFFER_BYTES,
+              timeoutMs: reviewConfig.timeoutMs,
+              // Always an empty directory, even when diff.patch is written beside it,
+              // so agy never loads branch-controlled AGENTS.md, GEMINI.md, hooks, MCP, or skills.
+              cwd: cwdDir,
+              env,
+            },
+          ),
+        );
+        const exitCode = spawnExitCode("agy", result);
+        const parsed = extractAgyStreamResult(result.stdout ?? "");
+        if (exitCode !== 0) {
+          if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
+          return { exitCode, review: "" };
+        }
+        if (parsed.status !== null && parsed.status !== "SUCCESS") {
+          if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
+          return { exitCode: 1, review: "" };
+        }
+        return { exitCode: 0, review: parsed.review };
+      },
+      options?.onOutcome,
+    );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

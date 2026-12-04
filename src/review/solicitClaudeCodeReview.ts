@@ -14,7 +14,7 @@ import {
   resolveReviewEffort,
 } from "./reviewEffort";
 import { buildReviewPrompt, CLAUDE_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, relayReviewWithRetry } from "./runReview";
+import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
 
@@ -82,35 +82,42 @@ export async function spawnClaudeReview(
   effort: ReviewEffort,
   snapshotRoot: string,
   env: ReviewerEnv = process.env,
+  options?: ReviewSpawnOptions,
 ): Promise<number> {
   const executable = reviewExecutable("claude", env);
   if (executable === undefined) {
     process.stderr.write("Claude executable unavailable outside the repository.\n");
     return 1;
   }
-  return await relayReviewWithRetry("claude", async () => {
-    // Captured rather than inherited: a review has to be read to be judged, and
-    // `claude` exits 0 whether it reviewed the diff or merely said it would.
-    // `--print` emits the review in one final block, so nothing streams anyway.
-    const result = await withReviewDiagnostics("claude", fd => spawnReviewer(
-      executable,
-      buildClaudeReviewArgs(effort, snapshotRoot, loadConfig().review.claudeModel),
-      {
-        stderr: fd,
-        input: prompt,
-        maxBuffer: MAX_BUFFER_BYTES,
-        timeoutMs: loadConfig().review.timeoutMs,
-        cwd: snapshotRoot,
-        // Passed explicitly so `claude` resolves against this PATH rather than
-        // the one the runtime snapshotted at startup.
-        env,
-      },
-    ));
-    return {
-      exitCode: spawnExitCode("claude", result),
-      review: result.stdout ?? "",
-    };
-  });
+  const reviewConfig = loadConfig().review;
+  const model = options?.model !== undefined ? options.model : reviewConfig.claudeModel;
+  return await relayReviewWithRetry(
+    "claude",
+    async () => {
+      // Captured rather than inherited: a review has to be read to be judged, and
+      // `claude` exits 0 whether it reviewed the diff or merely said it would.
+      // `--print` emits the review in one final block, so nothing streams anyway.
+      const result = await withReviewDiagnostics("claude", fd => spawnReviewer(
+        executable,
+        buildClaudeReviewArgs(effort, snapshotRoot, model),
+        {
+          stderr: fd,
+          input: prompt,
+          maxBuffer: MAX_BUFFER_BYTES,
+          timeoutMs: reviewConfig.timeoutMs,
+          cwd: snapshotRoot,
+          // Passed explicitly so `claude` resolves against this PATH rather than
+          // the one the runtime snapshotted at startup.
+          env,
+        },
+      ));
+      return {
+        exitCode: spawnExitCode("claude", result),
+        review: result.stdout ?? "",
+      };
+    },
+    options?.onOutcome,
+  );
 }
 
 /**

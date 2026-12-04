@@ -127,7 +127,7 @@ For repository workflow commands added alongside these interfaces, see
 | `proc start [--label text] [--keep] -- <command> [args...]` | Start a long-running process in its own group, logged privately and recorded for the repository |
 | `proc list` / `proc stop <id...>\|--all [--grace-ms N]` | Show recorded processes with their members and ports; stop them, SIGKILL after the grace period |
 | `teardown [--apply]` | Report what the checkout still runs or holds, and list the agent session's background `-c` shells by pid, age and name, never their arguments (`sessionShells`, never failing or stopped); `--apply` stops recorded processes not started with `--keep` |
-| `review agy\|claude\|codex\|opencode [effort] [--base ref]` | Review committed HEAD using a pinned raw-file snapshot |
+| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id]` | Review committed HEAD using a pinned raw-file snapshot |
 | `review carry <reviewed-head> <new-head> [--base ref]` | Read-only: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not |
 | `pr open [title] [--body-file file]` | Open a same-repository PR; body from the file or stdin; branch already pushed |
 | `pr checks [--wait] [--head oid] [--allow-behind] [--timeout seconds] [--interval seconds]` | Report or wait for the PR head's checks and whether the head is behind its live base; stop for that only under `merge.requireStrictBaseFreshness` |
@@ -172,15 +172,23 @@ For repository workflow commands added alongside these interfaces, see
 
 Global options are `--repo <directory>` and `--config <file>`. Effort accepts
 `low`, `medium`, `high`, `xhigh`, and `max`; the default is `xhigh` for Claude
-and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. Legacy camelCase action names, listed in
+and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. `--model <id>`
+overrides `review.<harness>Model` from `agent-tool.json` for that invocation
+only, validated with the same rules before creating a snapshot (no whitespace
+for `agy`, `claude`, and `codex`; `provider/model` without spaces or `#` for
+`opencode`). Legacy camelCase action names, listed in
 `--help`, remain available. The legacy `squashMerge` action was removed, since
 its manual form skipped the preflight gates; it exits non-zero and names
 `pr merge <subject-or-empty> <reviewed-head-oid> <base-branch>`.
 
 A successful review exit means a complete review was returned, ending in a
-`VERDICT:` line. BLOCKER or MAJOR findings still require action. The review
-command does not repair, push, or merge; the shipping skills coordinate that
-work.
+standalone `VERDICT:` line (optional inline bold/italic/backtick wrapping and a
+trailing period are tolerated). BLOCKER or MAJOR findings still require action.
+Stdout contains only the reviewer's text; after a review finishes without HEAD
+drift or signal interruption, stderr receives a compact JSON receipt
+`{ event: "review-receipt", reviewer, model, effort, baseCommit, headCommit, verdict }`
+(with `verdict: null` on failure). The review command does not repair, push, or
+merge; the shipping skills coordinate that work.
 
 #### Carrying a review across base integration
 
@@ -548,7 +556,8 @@ The policy is data only: no commitlint binary or JavaScript config runs.
   See [push gates](workflows.md#push-gates).
 - **`review`**: Antigravity CLI (`agy`), Claude, and Codex use their CLI
   defaults unless a model is set. Set `opencodeModel` to a model your account
-  supports. `opencodeVariants`
+  supports. `review ... --model <id>` overrides the configured model for a
+  single invocation without modifying `agent-tool.json`. `opencodeVariants`
   replaces the default effort-to-variant map (`xhigh` to `max`); an effort
   level missing from the map is passed to OpenCode unchanged. A review passes
   `<opencodeModel>#<variant>` as OpenCode's `--model`, so neither may contain
@@ -847,8 +856,13 @@ checks, preview limits, the Terraform plan guard, and maintaining upgrade record
 ## Review guarantees and limits
 
 Reviews run against exact base and head snapshots. Review policy comes from the
-base commit's `REVIEW.md` or `AGENTS.md`; the prompt adds shared instructions for
-every reviewer: severity levels, security, type safety, and missing tests, and
+base commit's `AGENTS.md` and `REVIEW.md` (layered in that order when both
+exist, or whichever single file is present); the prompt adds shared instructions
+for every reviewer: diff scope and sandbox limits (focus on issues introduced or
+worsened by the diff, and never raise Blocker or Major solely because a runtime,
+build, or dependency check cannot execute without `node_modules`, `.git`, or
+network), a severity rubric (`Blocker`, `Major`, `Minor`, `Suggestion`),
+security, type safety, and missing tests, and
 implicit state machines the diff adds or extends (Major when an impossible
 combination or stale async result is reachable, judged by the installed
 `explicit-state-machines` skill's convert and leave-alone criteria when the
@@ -876,8 +890,10 @@ file holding a NUL and an asset path that is a directory on one side, is
 patched in full. Git first reports the exact paths each pathspec selects,
 with Unicode precomposition off; if they differ from the intended set,
 nothing is listed and every change is patched in full. Snapshots are
-cleaned up, output must end in a verdict, and an incomplete but successful run
-is retried once. Helper Git operations disable hooks and replace objects.
+cleaned up, output must end in a standalone verdict line (tolerating basic
+Markdown emphasis/code wrapping and a trailing period), an incomplete but
+successful run is retried once, and a structured `review-receipt` JSON line is
+emitted to stderr once the review finishes with HEAD unchanged. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a
 review is rejected if HEAD moves before it returns. A reviewer past its timeout,
 or one running when the review receives SIGINT, SIGTERM, or SIGHUP, is stopped

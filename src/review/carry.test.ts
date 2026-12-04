@@ -189,3 +189,31 @@ test("a head that does not descend from the reviewed head needs a new review", (
   expect(carry(fixture, reviewed, head(fixture)).report.steps).toMatchObject([{ kind: "versions", ok: false, reason: "changes README.md, which is not a version field." }]);
   expect(fixture.run(["review", "carry", reviewed, "HEAD"]).stderr).toContain("Usage: agent-tool review carry");
 }, 60_000);
+
+test("a lockfile-only commit with a non-version dependency change needs a new review", () => {
+  const fixture = versionPreparationFixture();
+  const { rootDir } = fixture;
+  write(rootDir, "packages/windowing/src/app.ts", "export const feature = 1;\n");
+  commitAll(rootDir, "feat: feature");
+  expect(fixture.prepare(mainOid(rootDir)).code).toBe(0);
+  const reviewed = head(fixture);
+  const lock = Bun.JSONC.parse(read(rootDir, "bun.lock")) as {
+    packages?: Record<string, unknown>;
+  };
+  lock.packages = {
+    ...(lock.packages ?? {}),
+    "sneaky-dep": ["sneaky-dep@1.0.0", "", {}, "sha512-fake"],
+  };
+  write(rootDir, "bun.lock", `${JSON.stringify(lock, null, 2)}\n`);
+  commitAll(rootDir, "chore: modify bun.lock dependency entry");
+  const { code, report } = carry(fixture, reviewed, head(fixture));
+  expect([code, report.ok]).toEqual([1, false]);
+  expect(report.steps).toMatchObject([
+    {
+      kind: "versions",
+      ok: false,
+      paths: ["bun.lock"],
+      reason: "changes bun.lock beyond its workspace versions.",
+    },
+  ]);
+}, 60_000);

@@ -19,10 +19,25 @@ git("init", "--quiet", "--initial-branch=main");
 git("config", "user.name", "Agent Tool Test");
 git("config", "user.email", "agent-tool@example.com");
 git("config", "commit.gpgsign", "false");
+
+writeFileSync(path.join(repoDir, "README.md"), "empty policy\n");
+git("add", "README.md");
+git("commit", "--quiet", "-m", "no policy");
+const emptyPolicyCommit = git("rev-parse", "HEAD");
+
 writeFileSync(path.join(repoDir, "AGENTS.md"), "TRUSTED BASE POLICY\n");
 git("add", "AGENTS.md");
-git("commit", "--quiet", "-m", "base policy");
-const baseCommit = git("rev-parse", "HEAD");
+git("commit", "--quiet", "-m", "base agents policy");
+const agentsOnlyCommit = git("rev-parse", "HEAD");
+
+writeFileSync(path.join(repoDir, "REVIEW.md"), "BASE REVIEW RULES\n");
+git("add", "REVIEW.md");
+git("commit", "--quiet", "-m", "both policies");
+const bothPoliciesCommit = git("rev-parse", "HEAD");
+
+git("rm", "--quiet", "AGENTS.md");
+git("commit", "--quiet", "-m", "review only policy");
+const reviewOnlyCommit = git("rev-parse", "HEAD");
 
 writeFileSync(path.join(repoDir, "AGENTS.md"), "BRANCH POLICY\n");
 writeFileSync(path.join(repoDir, "REVIEW.md"), "BRANCH OVERRIDE\n");
@@ -35,8 +50,24 @@ afterAll(() => {
 
 describe("readReviewInstructions", () => {
   test("reads policy from the base commit, not the reviewed branch", () => {
-    expect(readReviewInstructions(repoDir, baseCommit)).toBe(
+    expect(readReviewInstructions(repoDir, agentsOnlyCommit)).toBe(
       "TRUSTED BASE POLICY\n",
     );
+  });
+
+  test("returns REVIEW.md unchanged when only REVIEW.md exists in base", () => {
+    expect(readReviewInstructions(repoDir, reviewOnlyCommit)).toBe(
+      "BASE REVIEW RULES\n",
+    );
+  });
+
+  test("layers AGENTS.md followed by REVIEW.md when both exist in base", () => {
+    expect(readReviewInstructions(repoDir, bothPoliciesCommit)).toBe(
+      "### AGENTS.md\nTRUSTED BASE POLICY\n\n### REVIEW.md\nBASE REVIEW RULES\n",
+    );
+  });
+
+  test("returns empty string when neither file exists in base", () => {
+    expect(readReviewInstructions(repoDir, emptyPolicyCommit)).toBe("");
   });
 });
