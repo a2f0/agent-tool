@@ -6,7 +6,7 @@ import { isolatedGitEnvironment as gitEnvironment } from "../system/checkouts";
 import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/checkouts.testUtils";
 import { findCandidates, parseIgnored, protectedName, selected, unsafeReason } from "./candidates";
 import { parseOptions, space } from "./command";
-import { applyMachine, derivedDataRemovals, type Host, INSTALLING, machineItems } from "./machine";
+import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, machineItems } from "./machine";
 import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
@@ -904,6 +904,60 @@ describe("agent-tool space", () => {
     const idle = run(["space", "--json"], root);
     expect(idle.exitCode, idle.stderr.toString()).toBe(0);
     expect(JSON.parse(idle.stdout.toString()).repos[0].skipped).toBeUndefined();
+  }, 30_000);
+
+  test("classifies Rust target and wasm-pack pkg directories under builds", () => {
+    const root = realpathSync(tempDir("space-cleanup-rust"));
+    gitInit(root);
+    write(root, {
+      ".gitignore": ["target/", "pkg/", "packages/*/target/", "packages/*/pkg/", "unrelated/pkg/"].join("\n"),
+      "Cargo.toml": '[workspace]\nmembers = ["packages/core"]\n',
+      "target/debug/lib.rlib": "x",
+      "packages/core/Cargo.toml": '[package]\nname = "core"\n',
+      "packages/core/target/wasm32-unknown-unknown/release/core.wasm": "x",
+      "packages/core/pkg/core_bg.wasm": "x",
+      "packages/web/package.json": "{}",
+      "packages/web/pkg/web_bg.wasm": "x",
+      // Without a sibling Cargo.toml or package.json, pkg/ is left alone.
+      "unrelated/pkg/data.txt": "x",
+    });
+    gitIn(root, "add", ".gitignore", "Cargo.toml", "packages/core/Cargo.toml", "packages/web/package.json");
+    gitIn(root, "commit", "-qm", "init");
+    expect(Object.fromEntries(findCandidates(root).map(candidate => [candidate.path, candidate.tier]))).toEqual({
+      target: "builds",
+      "packages/core/target": "builds",
+      "packages/core/pkg": "builds",
+      "packages/web/pkg": "builds",
+    });
+  }, 30_000);
+
+  test("cleans Cargo registry caches while keeping bin, credentials, and waiting for Rust builds", () => {
+    const home = tempDir("space-cleanup-cargo-home");
+    write(home, {
+      ".cargo/bin/wasm-pack": "x",
+      ".cargo/credentials.toml": "token = 'secret'",
+      ".cargo/registry/cache/index.crates.io/foo-0.1.0.crate": "x",
+      ".cargo/registry/src/index.crates.io/foo-0.1.0/src/lib.rs": "x",
+      ".cargo/registry/index/index.crates.io/config.json": "{}",
+    });
+    const cargoHome = path.join(home, ".cargo");
+    expect(cargoCacheRemovals(cargoHome).toSorted()).toEqual([
+      path.join(cargoHome, "registry/cache"),
+      path.join(cargoHome, "registry/src"),
+    ]);
+
+    const fake: Host = { home, has: () => false, output: () => "", run: () => "" };
+    const busyItems = machineItems([{ pid: 42, ppid: 1, name: "cargo", args: "cargo build", cwd: "/repo" }], fake);
+    expect(busyItems.find(item => item.id === "cargo-registry-cache")?.skipped).toBe("cargo is running (pid 42)");
+
+    const items = machineItems([], fake);
+    expect(items.find(item => item.id === "cargo-registry-cache")?.skipped).toBeUndefined();
+    expect(applyMachine(items, () => [])).toBe(0);
+    expect(existsSync(path.join(cargoHome, "registry/cache"))).toBe(false);
+    expect(existsSync(path.join(cargoHome, "registry/src"))).toBe(false);
+    expect(existsSync(path.join(cargoHome, "bin/wasm-pack"))).toBe(true);
+    expect(existsSync(path.join(cargoHome, "credentials.toml"))).toBe(true);
+    expect(existsSync(path.join(cargoHome, "registry/index/index.crates.io/config.json"))).toBe(true);
   }, 30_000);
 
   test("exits 2 with the message when it cannot run", () => {

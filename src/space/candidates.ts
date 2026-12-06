@@ -53,6 +53,7 @@ function classify(rel: string, root: string): Tier | undefined {
   // Small, but deleting one makes the next typecheck start from scratch.
   if (BUILD_NAMES.has(name) || name.endsWith(".tsbuildinfo")) return "builds";
   if (name === "target" && existsSync(path.join(parent, "Cargo.toml"))) return "builds";
+  if (name === "pkg" && (existsSync(path.join(parent, "Cargo.toml")) || existsSync(path.join(parent, "package.json")))) return "builds";
   if (DEPS_NAMES.has(name)) return "deps";
   if (name === "Pods" && existsSync(path.join(parent, "Podfile"))) return "deps";
   // Bundler's install path, ignored on its own beside a tracked vendor/.

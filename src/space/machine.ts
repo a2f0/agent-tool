@@ -99,6 +99,33 @@ const building: Guard = list => {
   return proc ? `${proc.name} is running (pid ${proc.pid})` : undefined;
 };
 
+/** Cargo registry caches wait for any running Rust or WASM toolchain build. */
+const RUST_PROCS = new Set(["cargo", "rustc", "rustup", "wasm-pack", "clippy-driver", "rust-analyzer", "sccache"]);
+const rustBuilding: Guard = list => {
+  const proc = list.find(candidate => RUST_PROCS.has(candidate.name));
+  return proc ? `${proc.name} is running (pid ${proc.pid})` : undefined;
+};
+
+/**
+ * Cargo registry cache directories safe to delete (`registry/cache` and
+ * `registry/src`). Keeps `~/.cargo/bin`, credentials, config, and any symlink,
+ * repository, or protected file.
+ */
+export function cargoCacheRemovals(cargoHome: string): string[] {
+  if (lstatSync(cargoHome).isSymbolicLink() || isRepository(cargoHome)) throw new Error(`${cargoHome} is a symlink or a repository; clean it by hand`);
+  const registry = path.join(cargoHome, "registry");
+  if (!existsSync(registry)) return [];
+  if (lstatSync(registry).isSymbolicLink() || isRepository(registry)) throw new Error(`${registry} is a symlink or a repository; clean it by hand`);
+  const removals: string[] = [];
+  for (const child of ["cache", "src"]) {
+    const entry = path.join(registry, child);
+    if (!existsSync(entry)) continue;
+    if (lstatSync(entry).isSymbolicLink() || isRepository(entry) || holdsProtected(entry, cargoHome) !== undefined) continue;
+    removals.push(entry);
+  }
+  return removals;
+}
+
 /** A directory sized as a whole, when it exists. */
 function dirItem(home: string, id: string, description: string, location: string, reportOnly: boolean, apply?: () => string, guard?: Guard): MachineItem[] {
   if (!existsSync(location)) return [];
@@ -113,6 +140,7 @@ export function machineItems(procs: Proc[], host: Host = HOST): MachineItem[] {
     ...simulatorsItem(host),
     ...homebrewItem(host),
     ...packageCacheItems(host),
+    ...cargoCacheItem(home),
     ...dirItem(
       home,
       "gradle-caches",
@@ -140,6 +168,35 @@ export function machineItems(procs: Proc[], host: Host = HOST): MachineItem[] {
   ];
   for (const item of items) item.skipped = item.guard?.(others(procs));
   return items;
+}
+
+function cargoCacheItem(home: string): MachineItem[] {
+  const cargoHome = path.join(home, ".cargo");
+  const registry = path.join(cargoHome, "registry");
+  if (!existsSync(cargoHome)) return [];
+  // Keep symlink/repository validation errors visible when apply runs, just like DerivedData.
+  let removable: string[] = [];
+  let blocked = false;
+  try {
+    removable = cargoCacheRemovals(cargoHome);
+  } catch {
+    blocked = true;
+  }
+  if (!blocked && removable.length === 0) return [];
+  const sizes = measure(removable);
+  return [
+    {
+      id: "cargo-registry-cache",
+      description: `Cargo registry crate caches and unpacked sources, keeping ~/.cargo/bin and credentials (${registry.replace(home, "~")})`,
+      reportOnly: false,
+      bytes: removable.reduce((sum, entry) => sum + (sizes.get(entry) ?? 0), 0),
+      apply: () => {
+        for (const entry of cargoCacheRemovals(cargoHome)) rmSync(entry, { recursive: true, force: true });
+        return "cleaned";
+      },
+      guard: rustBuilding,
+    },
+  ];
 }
 
 function derivedDataItem(home: string): MachineItem[] {
