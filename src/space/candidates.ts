@@ -45,10 +45,9 @@ const NESTED: Record<string, Array<[string, Tier]>> = {
   vendor: [["bundle", "deps"]],
 };
 
-/** Whether `dir` holds `wasm-pack` output (`package.json` plus a `*_bg.wasm` file). */
+/** Whether `dir` holds `wasm-pack` output (a `*_bg.wasm` artifact). */
 function isWasmPackDir(dir: string): boolean {
   try {
-    if (!existsSync(path.join(dir, "package.json"))) return false;
     return readdirSync(dir).some(entry => entry.endsWith("_bg.wasm"));
   } catch {
     return false;
@@ -63,7 +62,7 @@ function classify(rel: string, root: string): Tier | undefined {
   // Small, but deleting one makes the next typecheck start from scratch.
   if (BUILD_NAMES.has(name) || name.endsWith(".tsbuildinfo")) return "builds";
   if (name === "target" && existsSync(path.join(parent, "Cargo.toml"))) return "builds";
-  if (name === "pkg" && (existsSync(path.join(parent, "Cargo.toml")) || (existsSync(path.join(parent, "package.json")) && isWasmPackDir(path.join(root, rel))))) {
+  if (name === "pkg" && (existsSync(path.join(parent, "Cargo.toml")) || existsSync(path.join(parent, "package.json"))) && isWasmPackDir(path.join(root, rel))) {
     return "builds";
   }
   if (DEPS_NAMES.has(name)) return "deps";

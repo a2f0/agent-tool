@@ -916,16 +916,27 @@ describe("agent-tool space", () => {
       "packages/core/Cargo.toml": '[package]\nname = "core"\n',
       "packages/core/target/wasm32-unknown-unknown/release/core.wasm": "x",
       "packages/core/pkg/core_bg.wasm": "x",
+      // A Cargo crate with an ignored pkg/ that has no *_bg.wasm artifact is left alone.
+      "packages/native/Cargo.toml": '[package]\nname = "native"\n',
+      "packages/native/pkg/README.txt": "x",
       "packages/web/package.json": "{}",
-      "packages/web/pkg/package.json": "{}",
       "packages/web/pkg/web_bg.wasm": "x",
-      // A plain JS package with an unrelated pkg/ directory (no wasm-pack markers) is left alone.
+      // A plain JS package with an unrelated pkg/ directory (no *_bg.wasm) is left alone.
       "packages/plain/package.json": "{}",
       "packages/plain/pkg/notes.txt": "x",
       // Without a sibling Cargo.toml or package.json, pkg/ is left alone.
       "unrelated/pkg/data.txt": "x",
     });
-    gitIn(root, "add", ".gitignore", "Cargo.toml", "packages/core/Cargo.toml", "packages/web/package.json", "packages/plain/package.json");
+    gitIn(
+      root,
+      "add",
+      ".gitignore",
+      "Cargo.toml",
+      "packages/core/Cargo.toml",
+      "packages/native/Cargo.toml",
+      "packages/web/package.json",
+      "packages/plain/package.json",
+    );
     gitIn(root, "commit", "-qm", "init");
     expect(Object.fromEntries(findCandidates(root).map(candidate => [candidate.path, candidate.tier]))).toEqual({
       target: "builds",

@@ -130,10 +130,16 @@ export function cargoCacheRemovals(cargoHome: string): string[] {
         if (!protectedName(indexEntry.name)) removals.push(indexDir);
         continue;
       }
+      const indexClean = holdsProtected(indexDir, cargoHome) === undefined;
       for (const crateEntry of readdirSync(indexDir, { withFileTypes: true })) {
         const cratePath = path.join(indexDir, crateEntry.name);
-        if (protectedName(crateEntry.name) || lstatSync(cratePath).isSymbolicLink() || isRepository(cratePath)) continue;
-        if (holdsProtected(cratePath, cargoHome) === undefined) removals.push(cratePath);
+        if (protectedName(crateEntry.name) || lstatSync(cratePath).isSymbolicLink()) continue;
+        if (!crateEntry.isDirectory()) {
+          removals.push(cratePath);
+          continue;
+        }
+        if (isRepository(cratePath)) continue;
+        if (indexClean || holdsProtected(cratePath, cargoHome) === undefined) removals.push(cratePath);
       }
     }
   }
@@ -199,7 +205,7 @@ function cargoCacheItem(host: Host): MachineItem[] {
   }
   if (!blocked && removable.length === 0) return [];
   const sizes = measure(removable);
-  const display = registry.startsWith(home) ? registry.replace(home, "~") : registry;
+  const display = registry.startsWith(`${home}${path.sep}`) ? `~${registry.slice(home.length)}` : registry;
   return [
     {
       id: "cargo-registry-cache",

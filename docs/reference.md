@@ -296,8 +296,8 @@ lists are complete. Caches are always included: `.turbo`, `.parcel-cache`,
 `.next/cache`, and `.wrangler/tmp`. `--builds` adds build output: `dist`,
 `build`, `out`, `.next`, `.nuxt`, `.output`, `.svelte-kit`, `.expo`,
 `.gradle`, `.build`, `DerivedData`, `*.tsbuildinfo`, `target` beside a
-`Cargo.toml`, and `wasm-pack` `pkg` (beside a `Cargo.toml`, or beside a
-`package.json` when it contains `package.json` and a `*_bg.wasm` file). `--deps` adds installed dependencies: `node_modules`, `.venv`,
+`Cargo.toml`, and `wasm-pack` `pkg` (beside a `Cargo.toml` or `package.json`,
+when it contains a `*_bg.wasm` artifact). `--deps` adds installed dependencies: `node_modules`, `.venv`,
 `Pods` beside a `Podfile`, and `vendor/bundle`. `--machine` adds
 developer caches outside repositories: Xcode DerivedData (never its
 `SourcePackages`, repositories, or data files), `brew cleanup`, the Bun and npm

@@ -39,8 +39,8 @@ repository could not be scanned or a removal failed, 2 when it cannot run at
 all (an unknown option, or processes that cannot be listed).
 `--include-busy` cleans repositories other processes are working in; use it
 only after confirming those processes are your own or finished. It never
-applies to `--machine` items, which always wait for running installs and Xcode
-builds.
+applies to `--machine` items, which always wait for running installs, Xcode
+builds, and Rust/Cargo builds.
 
 ## Procedure
 
