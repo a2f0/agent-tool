@@ -295,12 +295,15 @@ lists are complete. Caches are always included: `.turbo`, `.parcel-cache`,
 `.mypy_cache`, `.ruff_cache`, and `node_modules/.cache`, `node_modules/.vite`,
 `.next/cache`, and `.wrangler/tmp`. `--builds` adds build output: `dist`,
 `build`, `out`, `.next`, `.nuxt`, `.output`, `.svelte-kit`, `.expo`,
-`.gradle`, `.build`, `DerivedData`, `*.tsbuildinfo`, and `target` beside a
-`Cargo.toml`. `--deps` adds installed dependencies: `node_modules`, `.venv`,
+`.gradle`, `.build`, `DerivedData`, `*.tsbuildinfo`, `target` beside a
+`Cargo.toml`, and `wasm-pack` `pkg` (beside a `Cargo.toml` or `package.json`,
+when it contains a `*_bg.wasm` artifact). `--deps` adds installed dependencies: `node_modules`, `.venv`,
 `Pods` beside a `Podfile`, and `vendor/bundle`. `--machine` adds
 developer caches outside repositories: Xcode DerivedData (never its
 `SourcePackages`, repositories, or data files), `brew cleanup`, the Bun and npm
-caches, and `pnpm store prune`, and reports Gradle caches, Playwright
+caches, `pnpm store prune`, and Cargo registry caches
+(`$CARGO_HOME/registry/{cache,src}` or `~/.cargo/registry/{cache,src}`, keeping
+`bin`, credentials, and entries holding protected files), and reports Gradle caches, Playwright
 browsers, simulators, iOS DeviceSupport, Time Machine local snapshots, and
 Docker as `review` items it never removes.
 
@@ -322,7 +325,9 @@ process is working in (by working directory or a path argument, other than
 this process, its ancestors, its children, idle shells, and text filters in
 its pipeline) is skipped, judged again from a fresh process list just before
 it is cleaned; `--include-busy` cleans it anyway. Package caches wait for any
-running install and DerivedData for Xcode, `--include-busy` or not, each
+running install, DerivedData waits for Xcode, and Cargo registry caches wait for
+`cargo`, `cargo-*`, `rustc`, `rustup`, `wasm-pack`, `clippy-driver`,
+`rust-analyzer`, `sccache`, or `bacon`, `--include-busy` or not, each
 judged again just before it runs. When lsof lists no working directory for a
 live process of this user, the command stops rather than guess, or with
 `--include-busy` treats the list as empty; a process whose working directory

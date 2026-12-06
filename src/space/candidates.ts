@@ -1,6 +1,6 @@
 /** Which ignored paths in a repository are regenerable, and which must be kept. */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, readdirSync, type Stats } from "node:fs";
 import path from "node:path";
 import { isolatedGit } from "../system/checkouts";
 
@@ -45,6 +45,15 @@ const NESTED: Record<string, Array<[string, Tier]>> = {
   vendor: [["bundle", "deps"]],
 };
 
+/** Whether `dir` holds `wasm-pack` output (a `*_bg.wasm` artifact). */
+function isWasmPackDir(dir: string): boolean {
+  try {
+    return readdirSync(dir).some(entry => entry.endsWith("_bg.wasm"));
+  } catch {
+    return false;
+  }
+}
+
 /** The tier a git-ignored path belongs to, or undefined when it is not known to be regenerable. */
 function classify(rel: string, root: string): Tier | undefined {
   const name = path.posix.basename(rel);
@@ -53,6 +62,9 @@ function classify(rel: string, root: string): Tier | undefined {
   // Small, but deleting one makes the next typecheck start from scratch.
   if (BUILD_NAMES.has(name) || name.endsWith(".tsbuildinfo")) return "builds";
   if (name === "target" && existsSync(path.join(parent, "Cargo.toml"))) return "builds";
+  if (name === "pkg" && (existsSync(path.join(parent, "Cargo.toml")) || existsSync(path.join(parent, "package.json"))) && isWasmPackDir(path.join(root, rel))) {
+    return "builds";
+  }
   if (DEPS_NAMES.has(name)) return "deps";
   if (name === "Pods" && existsSync(path.join(parent, "Podfile"))) return "deps";
   // Bundler's install path, ignored on its own beside a tracked vendor/.
