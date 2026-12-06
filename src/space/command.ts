@@ -45,9 +45,9 @@ named checkouts; elsewhere, the repository holding the working directory.
                    .pytest_cache, .mypy_cache, .ruff_cache, node_modules/.cache and .vite,
                    .next/cache, .wrangler/tmp
   --builds         also build outputs: dist, build, out, .next, .nuxt, .output, .svelte-kit,
-                   .expo, .gradle, .build, DerivedData, *.tsbuildinfo, Cargo's target
+                   .expo, .gradle, .build, DerivedData, *.tsbuildinfo, Cargo's target, wasm-pack pkg
   --deps           also installed dependencies: node_modules, .venv, Pods, vendor/bundle
-  --machine        also developer caches outside repositories (DerivedData, brew, bun, npm)
+  --machine        also developer caches outside repositories (DerivedData, brew, bun, npm, cargo)
   --include-busy   clean repositories other processes are working in
   --apply          remove what the report lists; without it nothing changes
   --json           JSON output for agents`;

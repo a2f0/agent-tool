@@ -917,11 +917,15 @@ describe("agent-tool space", () => {
       "packages/core/target/wasm32-unknown-unknown/release/core.wasm": "x",
       "packages/core/pkg/core_bg.wasm": "x",
       "packages/web/package.json": "{}",
+      "packages/web/pkg/package.json": "{}",
       "packages/web/pkg/web_bg.wasm": "x",
+      // A plain JS package with an unrelated pkg/ directory (no wasm-pack markers) is left alone.
+      "packages/plain/package.json": "{}",
+      "packages/plain/pkg/notes.txt": "x",
       // Without a sibling Cargo.toml or package.json, pkg/ is left alone.
       "unrelated/pkg/data.txt": "x",
     });
-    gitIn(root, "add", ".gitignore", "Cargo.toml", "packages/core/Cargo.toml", "packages/web/package.json");
+    gitIn(root, "add", ".gitignore", "Cargo.toml", "packages/core/Cargo.toml", "packages/web/package.json", "packages/plain/package.json");
     gitIn(root, "commit", "-qm", "init");
     expect(Object.fromEntries(findCandidates(root).map(candidate => [candidate.path, candidate.tier]))).toEqual({
       target: "builds",
@@ -931,33 +935,58 @@ describe("agent-tool space", () => {
     });
   }, 30_000);
 
-  test("cleans Cargo registry caches while keeping bin, credentials, and waiting for Rust builds", () => {
+  test("cleans Cargo registry caches while keeping bin, credentials, protected fixtures, and waiting for Rust builds", () => {
     const home = tempDir("space-cleanup-cargo-home");
-    write(home, {
-      ".cargo/bin/wasm-pack": "x",
-      ".cargo/credentials.toml": "token = 'secret'",
-      ".cargo/registry/cache/index.crates.io/foo-0.1.0.crate": "x",
-      ".cargo/registry/src/index.crates.io/foo-0.1.0/src/lib.rs": "x",
-      ".cargo/registry/index/index.crates.io/config.json": "{}",
+    const customCargo = path.join(home, "custom-cargo");
+    write(customCargo, {
+      "bin/wasm-pack": "x",
+      "credentials.toml": "token = 'secret'",
+      "registry/cache/index.crates.io/foo-0.1.0.crate": "x",
+      "registry/src/index.crates.io/foo-0.1.0/src/lib.rs": "x",
+      // One crate shipping a test .env fixture is kept while sibling crates still clean.
+      "registry/src/index.crates.io/bar-0.1.0/.env": "TEST=1",
+      "registry/index/index.crates.io/config.json": "{}",
     });
-    const cargoHome = path.join(home, ".cargo");
-    expect(cargoCacheRemovals(cargoHome).toSorted()).toEqual([
-      path.join(cargoHome, "registry/cache"),
-      path.join(cargoHome, "registry/src"),
+    expect(cargoCacheRemovals(customCargo).toSorted()).toEqual([
+      path.join(customCargo, "registry/cache/index.crates.io/foo-0.1.0.crate"),
+      path.join(customCargo, "registry/src/index.crates.io/foo-0.1.0"),
     ]);
 
-    const fake: Host = { home, has: () => false, output: () => "", run: () => "" };
-    const busyItems = machineItems([{ pid: 42, ppid: 1, name: "cargo", args: "cargo build", cwd: "/repo" }], fake);
-    expect(busyItems.find(item => item.id === "cargo-registry-cache")?.skipped).toBe("cargo is running (pid 42)");
+    const fake: Host = { home, cargoHome: customCargo, has: () => false, output: () => "", run: () => "" };
+    for (const procName of ["cargo", "cargo-nextest", "bacon", "rust-analyzer"]) {
+      const busyItems = machineItems([{ pid: 42, ppid: 1, name: procName, args: procName, cwd: "/repo" }], fake);
+      expect(busyItems.find(item => item.id === "cargo-registry-cache")?.skipped).toBe(`${procName} is running (pid 42)`);
+    }
 
     const items = machineItems([], fake);
     expect(items.find(item => item.id === "cargo-registry-cache")?.skipped).toBeUndefined();
     expect(applyMachine(items, () => [])).toBe(0);
-    expect(existsSync(path.join(cargoHome, "registry/cache"))).toBe(false);
-    expect(existsSync(path.join(cargoHome, "registry/src"))).toBe(false);
-    expect(existsSync(path.join(cargoHome, "bin/wasm-pack"))).toBe(true);
-    expect(existsSync(path.join(cargoHome, "credentials.toml"))).toBe(true);
-    expect(existsSync(path.join(cargoHome, "registry/index/index.crates.io/config.json"))).toBe(true);
+    expect(existsSync(path.join(customCargo, "registry/cache/index.crates.io/foo-0.1.0.crate"))).toBe(false);
+    expect(existsSync(path.join(customCargo, "registry/src/index.crates.io/foo-0.1.0"))).toBe(false);
+    expect(existsSync(path.join(customCargo, "registry/src/index.crates.io/bar-0.1.0/.env"))).toBe(true);
+    expect(existsSync(path.join(customCargo, "bin/wasm-pack"))).toBe(true);
+    expect(existsSync(path.join(customCargo, "credentials.toml"))).toBe(true);
+    expect(existsSync(path.join(customCargo, "registry/index/index.crates.io/config.json"))).toBe(true);
+
+    // Symlinked Cargo home with a registry fails apply cleanly; one without a registry is ignored.
+    const symlinkHome = tempDir("space-cleanup-cargo-symlink");
+    const externalWithRegistry = tempDir("space-cleanup-cargo-ext-reg");
+    write(externalWithRegistry, { "registry/cache/index/a.crate": "x" });
+    symlinkSync(externalWithRegistry, path.join(symlinkHome, ".cargo"));
+    const blockedItems = machineItems([], { home: symlinkHome, has: () => false, output: () => "", run: () => "" });
+    expect(blockedItems.find(item => item.id === "cargo-registry-cache")).toBeDefined();
+    expect(applyMachine(blockedItems, () => [])).toBe(1);
+    expect(blockedItems.find(item => item.id === "cargo-registry-cache")?.result).toContain("is a symlink or a repository");
+
+    const emptySymlinkHome = tempDir("space-cleanup-cargo-empty-symlink");
+    const externalEmpty = tempDir("space-cleanup-cargo-ext-empty");
+    write(externalEmpty, { "bin/cargo": "x" });
+    symlinkSync(externalEmpty, path.join(emptySymlinkHome, ".cargo"));
+    expect(
+      machineItems([], { home: emptySymlinkHome, has: () => false, output: () => "", run: () => "" }).find(
+        item => item.id === "cargo-registry-cache",
+      ),
+    ).toBeUndefined();
   }, 30_000);
 
   test("exits 2 with the message when it cannot run", () => {

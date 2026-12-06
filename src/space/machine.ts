@@ -22,6 +22,7 @@ export interface MachineItem {
 /** What `--machine` needs from the host; tests substitute a fake one. */
 export interface Host {
   readonly home: string;
+  readonly cargoHome?: string;
   has(command: string): boolean;
   /** Combined output of a read-only command, empty when it fails. */
   output(command: string, args: string[]): string;
@@ -31,6 +32,7 @@ export interface Host {
 
 const HOST: Host = {
   home: os.homedir(),
+  cargoHome: process.env.CARGO_HOME || undefined,
   has: command => spawnSync("sh", ["-c", 'command -v "$1"', "sh", command], { encoding: "utf8" }).status === 0,
   output: (command, args) => {
     const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
@@ -100,28 +102,40 @@ const building: Guard = list => {
 };
 
 /** Cargo registry caches wait for any running Rust or WASM toolchain build. */
-const RUST_PROCS = new Set(["cargo", "rustc", "rustup", "wasm-pack", "clippy-driver", "rust-analyzer", "sccache"]);
+const RUST_PROCS = new Set(["cargo", "rustc", "rustup", "wasm-pack", "clippy-driver", "rust-analyzer", "sccache", "bacon"]);
 const rustBuilding: Guard = list => {
-  const proc = list.find(candidate => RUST_PROCS.has(candidate.name));
+  const proc = list.find(candidate => RUST_PROCS.has(candidate.name) || candidate.name.startsWith("cargo-"));
   return proc ? `${proc.name} is running (pid ${proc.pid})` : undefined;
 };
 
 /**
- * Cargo registry cache directories safe to delete (`registry/cache` and
- * `registry/src`). Keeps `~/.cargo/bin`, credentials, config, and any symlink,
- * repository, or protected file.
+ * Cargo registry cache entries safe to delete under `registry/cache` and
+ * `registry/src`. Checks per-crate children so one crate shipping a test `.env`
+ * or `*.db` fixture does not block cleaning the rest. Keeps `~/.cargo/bin`,
+ * credentials, config, and any symlink, repository, or protected file.
  */
 export function cargoCacheRemovals(cargoHome: string): string[] {
-  if (lstatSync(cargoHome).isSymbolicLink() || isRepository(cargoHome)) throw new Error(`${cargoHome} is a symlink or a repository; clean it by hand`);
   const registry = path.join(cargoHome, "registry");
   if (!existsSync(registry)) return [];
+  if (lstatSync(cargoHome).isSymbolicLink() || isRepository(cargoHome)) throw new Error(`${cargoHome} is a symlink or a repository; clean it by hand`);
   if (lstatSync(registry).isSymbolicLink() || isRepository(registry)) throw new Error(`${registry} is a symlink or a repository; clean it by hand`);
   const removals: string[] = [];
-  for (const child of ["cache", "src"]) {
-    const entry = path.join(registry, child);
-    if (!existsSync(entry)) continue;
-    if (lstatSync(entry).isSymbolicLink() || isRepository(entry) || holdsProtected(entry, cargoHome) !== undefined) continue;
-    removals.push(entry);
+  for (const bucket of ["cache", "src"]) {
+    const bucketDir = path.join(registry, bucket);
+    if (!existsSync(bucketDir) || lstatSync(bucketDir).isSymbolicLink() || isRepository(bucketDir)) continue;
+    for (const indexEntry of readdirSync(bucketDir, { withFileTypes: true })) {
+      const indexDir = path.join(bucketDir, indexEntry.name);
+      if (lstatSync(indexDir).isSymbolicLink() || isRepository(indexDir)) continue;
+      if (!indexEntry.isDirectory()) {
+        if (!protectedName(indexEntry.name)) removals.push(indexDir);
+        continue;
+      }
+      for (const crateEntry of readdirSync(indexDir, { withFileTypes: true })) {
+        const cratePath = path.join(indexDir, crateEntry.name);
+        if (protectedName(crateEntry.name) || lstatSync(cratePath).isSymbolicLink() || isRepository(cratePath)) continue;
+        if (holdsProtected(cratePath, cargoHome) === undefined) removals.push(cratePath);
+      }
+    }
   }
   return removals;
 }
@@ -140,7 +154,7 @@ export function machineItems(procs: Proc[], host: Host = HOST): MachineItem[] {
     ...simulatorsItem(host),
     ...homebrewItem(host),
     ...packageCacheItems(host),
-    ...cargoCacheItem(home),
+    ...cargoCacheItem(host),
     ...dirItem(
       home,
       "gradle-caches",
@@ -170,10 +184,11 @@ export function machineItems(procs: Proc[], host: Host = HOST): MachineItem[] {
   return items;
 }
 
-function cargoCacheItem(home: string): MachineItem[] {
-  const cargoHome = path.join(home, ".cargo");
+function cargoCacheItem(host: Host): MachineItem[] {
+  const { home } = host;
+  const cargoHome = host.cargoHome || path.join(home, ".cargo");
   const registry = path.join(cargoHome, "registry");
-  if (!existsSync(cargoHome)) return [];
+  if (!existsSync(registry)) return [];
   // Keep symlink/repository validation errors visible when apply runs, just like DerivedData.
   let removable: string[] = [];
   let blocked = false;
@@ -184,10 +199,11 @@ function cargoCacheItem(home: string): MachineItem[] {
   }
   if (!blocked && removable.length === 0) return [];
   const sizes = measure(removable);
+  const display = registry.startsWith(home) ? registry.replace(home, "~") : registry;
   return [
     {
       id: "cargo-registry-cache",
-      description: `Cargo registry crate caches and unpacked sources, keeping ~/.cargo/bin and credentials (${registry.replace(home, "~")})`,
+      description: `Cargo registry crate caches and unpacked sources, keeping bin and credentials (${display})`,
       reportOnly: false,
       bytes: removable.reduce((sum, entry) => sum + (sizes.get(entry) ?? 0), 0),
       apply: () => {

@@ -88,9 +88,10 @@ The command enforces these; keep them when cleaning by hand:
   or iOS DeviceSupport on your own: the `--machine`
   report lists the large ones as `review` for the user to decide.
 - Package caches wait while an install runs, DerivedData waits for Xcode, and
-  Cargo registry caches wait while `cargo`, `rustc`, `rustup`, `wasm-pack`,
-  `clippy-driver`, `rust-analyzer`, or `sccache` run. Never remove `~/.cargo/bin`
-  or Cargo credentials.
+  Cargo registry caches (`$CARGO_HOME` or `~/.cargo`) wait while `cargo`,
+  `cargo-*`, `rustc`, `rustup`, `wasm-pack`, `clippy-driver`, `rust-analyzer`,
+  `sccache`, or `bacon` run (close editors running `rust-analyzer` before
+  cleaning Cargo caches). Never remove `~/.cargo/bin` or Cargo credentials.
 - In a matrix workspace, cleaning ignored output does not change any
   checkout's git state, so it is not a sweep and needs no ledger; a checkout's
   `status` need not be `ready`.
