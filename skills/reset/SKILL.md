@@ -1,6 +1,6 @@
 ---
 name: reset
-description: Return a clean checkout to its updated default branch after confirmed shipping or an explicit checkout cleanup request.
+description: Return a clean checkout to its updated default branch and prune ephemeral worktrees or task clones after confirmed shipping or an explicit checkout cleanup request.
 ---
 
 # Reset
@@ -45,12 +45,13 @@ Before removing any ephemeral checkout, verify all of these gates:
   started inside an ephemeral checkout, keep the directory and report it as
   ready to remove once the session exits (for an ephemeral linked worktree
   holding the shipped branch, once the other gates and the main-checkout checks
-  below pass, run `git -C <path> switch --detach <shipped-head>` so
-  `agent-tool repo cleanup <PR-number> <shipped-head> --apply` can prune the
-  feature refs in the main checkout).
+  below pass, run `git -C <path> switch --detach <shipped-head>`, then run
+  `agent-tool --repo <main-checkout> repo cleanup <PR-number> <shipped-head> --apply`
+  so the feature refs prune cleanly in the main checkout).
 - Running `agent-tool teardown` from inside that checkout (or
-  `agent-tool --repo <path> teardown`) reports an empty `untracked` list and no
-  `leftover` or `kept` entry whose `cwd` is inside it (not merely exit 0, since
+  `agent-tool --repo <path> teardown`) reports `ok: true` with empty
+  `unavailable`, `skipped`, and `untracked` lists and no `leftover` or `kept`
+  entry whose `cwd` is inside it (exit 0 alone is not enough, since
   non-listening untracked processes and `--keep` servers still exit 0).
 - It has no uncommitted changes, no linked worktrees of its own
   (`git worktree list` has only the checkout itself, for a standalone clone), no
@@ -62,18 +63,20 @@ Before removing any ephemeral checkout, verify all of these gates:
 - No unlanded commits remain: for a linked worktree holding the shipped branch,
   its `HEAD` equals `<shipped-head>` (for another ephemeral worktree, a
   confirmed landed or explicitly superseded commit); for a standalone clone,
-  `git log --branches --tags --not --remotes` is empty or every remaining local
-  commit is confirmed landed on the default branch or explicitly superseded in
-  this session.
+  `git log --branches --tags HEAD --not --remotes` is empty or every remaining
+  local commit is confirmed landed on the default branch or explicitly
+  superseded in this session.
 
 If any gate fails, preserve the checkout and report why. For an ephemeral linked
 worktree holding the shipped feature branch (an exception to waiting for
 post-merge release and base-health verification, because Git blocks branch
 deletion while a worktree holds the ref), preview
 `agent-tool repo cleanup <PR-number> <shipped-head>` in the main checkout first
-and confirm `agent-tool teardown` run from inside the main checkout shows empty
-`untracked` and no `leftover` or `kept` entry with a `cwd` inside it (so
-fast-forwarding does not disturb another session). Only when that preview, the
+and confirm `agent-tool teardown` run from inside the main checkout (or
+`agent-tool --repo <main-checkout> teardown`) reports `ok: true` with empty
+`unavailable`, `skipped`, and `untracked` lists and no `leftover` or `kept`
+entry with a `cwd` inside it (so fast-forwarding does not disturb another
+session). Only when that preview, the
 main-checkout teardown check, and the worktree gates above all pass, remove the
 worktree from the main checkout with
 `git -C <main-checkout> worktree remove <path>` (and remove an empty container

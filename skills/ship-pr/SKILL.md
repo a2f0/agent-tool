@@ -137,9 +137,8 @@ Before the final report, run `agent-tool teardown` in each repository this work
 touched. Stop what the work started (`teardown --apply`, `proc stop`), stop any
 untracked process it started, and remove any detached scratch worktrees this
 work added (such as baseline or measurement checkouts that hold no branch work)
-after checking the uncommitted-change, ignored-state, and process gates in the
-[reset skill](../reset/SKILL.md). Once shipping has succeeded (merged, feature
-refs pruned, release/deploy and base-health verified), prune any remaining
+after checking all safety gates in the [reset skill](../reset/SKILL.md). Once
+shipping has succeeded (merged, feature refs pruned, release/deploy and base-health verified), prune any remaining
 ephemeral checkouts this session created — linked worktrees and named,
 non-numbered task clones such as `<repo>-issue<N>` or `<repo>-<slug>`, plus any
 temporary sibling runtime directory created strictly for them — following the
