@@ -135,17 +135,18 @@ command, so they can be found and stopped.
 
 Before the final report, run `agent-tool teardown` in each repository this work
 touched. Stop what the work started (`teardown --apply`, `proc stop`), stop any
-untracked process it started, and remove any work-free scratch worktrees this
-work added (such as detached baseline or measurement checkouts). Once shipping
-has succeeded (merged, feature refs pruned, release/deploy and base-health
-verified), prune any remaining ephemeral checkouts this work created — linked
-worktrees and named, non-numbered task clones such as `<repo>-issue<N>` or
-`<repo>-<slug>`, plus any temporary sibling runtime directory created strictly
-for them — following the safety gates and standing/numbered-checkout exclusions
-(`<repo>`, `<repo>2`, `<repo>3`, ..., `checkouts/<name>`) in the
-[reset skill](../reset/SKILL.md) (unless the user asked to keep them). Report
-what remains and why; the work is not done while teardown fails for anything it
-started.
+untracked process it started, and remove any detached scratch worktrees this
+work added (such as baseline or measurement checkouts that hold no branch work)
+after checking the uncommitted-change, ignored-state, and process gates in the
+[reset skill](../reset/SKILL.md). Once shipping has succeeded (merged, feature
+refs pruned, release/deploy and base-health verified), prune any remaining
+ephemeral checkouts this session created — linked worktrees and named,
+non-numbered task clones such as `<repo>-issue<N>` or `<repo>-<slug>`, plus any
+temporary sibling runtime directory created strictly for them — following the
+safety gates, removal commands, and standing/numbered-checkout exclusions
+(`<repo>`, `<repo>2`, `<repo>3`, ..., `checkouts/<name>`) in `reset` (unless
+the user asked to keep them). Report what remains and why; the work is not done
+while teardown fails for anything it started.
 
 Never infer a clean review from process success alone, or carry a review to a
 HEAD that `review carry` does not accept. Do not weaken configured CI policy to
