@@ -102,25 +102,31 @@ command, so they can be found and stopped.
    version policy. When versions are managed,
    `agent-tool versions check <live-base-oid>` must pass. Use the squash-merge
    skill to merge the exact reviewed HEAD.
-6. After confirmed MERGED, follow the reset skill: if an ephemeral linked
-   worktree created for this work checks out the shipped feature branch, leave
-   it, confirm `agent-tool teardown` for it has empty `leftover` and `untracked`
-   lists and no uncommitted changes, branch stashes (`git stash list`),
-   unmerged commits, or non-regenerable ignored files (real `.env*`, non-symlink
-   `.secrets`, `.wrangler/state`, local databases), then remove it from its main
-   checkout with `git -C <main-checkout> worktree remove <path>` before running
-   cleanup (an explicit exception to waiting for steps 7–8, because Git blocks
-   branch deletion while a worktree holds the ref). Then run
+6. After confirmed MERGED, follow the reset skill: run
    `agent-tool repo cleanup <PR-number> <reviewed-head> --apply` to return to the
    updated default branch and prune the shipped feature branch, honoring
-   stronger repository cleanup rules; if the main checkout is dirty or on an
-   unrelated branch, `repo cleanup` refuses, so preserve it and report the
-   remaining ref cleanup. Never prune with raw `git branch -D` or
-   `git push --delete`: the cleanup command checks the merge and both refs
-   first, and harness command guards prompt for raw force deletes. If the user requested keep-branch, preserve
-   both feature refs. Check the cleanup receipt and verify the local feature ref
-   is absent unless preserved; report incomplete cleanup explicitly. Apply
-   documented dependency/hook setup.
+   stronger repository cleanup rules. If an ephemeral linked worktree created
+   for this work checks out the shipped feature branch and the user did not ask
+   to keep the branch or checkout, preview
+   `agent-tool repo cleanup <PR-number> <reviewed-head>` in the main checkout
+   first; only if that preview passes (confirming the main checkout is clean on
+   the default or feature branch), verify the worktree's `HEAD` equals
+   `<reviewed-head>`, `agent-tool teardown` for it shows empty `untracked` and
+   no `leftover` entry with a `cwd` inside it, and it holds no uncommitted
+   changes, branch stashes (`git stash list` entries on the feature branch), or
+   non-regenerable ignored files (`git status --ignored`: real `.env*`,
+   non-symlink `.secrets`, `.wrangler/state`, local databases), then remove it
+   from the main checkout with `git -C <main-checkout> worktree remove <path>`
+   before running `repo cleanup <PR-number> <reviewed-head> --apply` there (an
+   explicit exception to waiting for steps 7–8, because Git blocks branch
+   deletion while a worktree holds the ref; if the preview fails, preserve both
+   the main checkout and the worktree and report the remaining cleanup). Never
+   prune with raw `git branch -D` or `git push --delete`: the cleanup command
+   checks the merge and both refs first, and harness command guards prompt for
+   raw force deletes. If the user requested keep-branch, preserve both feature
+   refs. Check the cleanup receipt and verify the local feature ref is absent
+   unless preserved; report incomplete cleanup explicitly. Apply documented
+   dependency/hook setup.
 7. When the project publishes npm packages, use `agent-tool release verify
    <package> <version> <merge-oid> --workflow <publish-workflow>` to verify the
    exact workflow and tarball, allowing registry propagation time. When the
@@ -142,27 +148,34 @@ untracked process it started, and prune any remaining ephemeral checkouts this
 work created once shipping has succeeded (merged, feature refs pruned,
 release/deploy and base-health verified), unless the user asked to keep them
 (an ephemeral worktree holding the shipped feature branch is removed earlier in
-step 6 so `repo cleanup` can delete the ref). Ephemeral checkouts are linked
-worktrees added for the task (for example `<repo>-wt-*` or `<repo>-wt/<slice>`)
-and named, non-numbered task clones created for an issue, PR, review, or
-parallel agent slice (for example `<repo>-issue<N>` or `<repo>-<slug>`), along
-with any temporary sibling runtime directory created strictly for them. Never
-prune standing checkouts: the canonical `<repo>` clone, numbered sibling clones
-(`<repo>2`, `<repo>3`, ...), clones of other repositories, or `checkouts/<name>`
-inside a matrix workspace. Before removing any ephemeral checkout, run
-`agent-tool teardown` for it and require empty `leftover` and `untracked` lists
-(not merely exit 0, since non-listening untracked processes still exit 0), check
-that it holds no uncommitted changes, no unmerged commits beyond what landed on
-the default branch or was explicitly superseded in this session, no stashes
-(for a linked worktree, check only entries on its branch, since worktrees share
-`refs/stash`), and inspect `git status --ignored` so non-regenerable local state
-(real `.env*`, non-symlink `.secrets`, `.wrangler/state`, local databases) is
-not destroyed; if anything remains, preserve the checkout and report why.
-Remove linked worktrees with `git -C <main-checkout> worktree remove <path>`
-(and remove an empty container directory such as `<repo>-wt` if nothing else
-uses it). For a standalone ephemeral clone, move out of the directory first,
-then remove it. Report what remains and why; the work is not done while
-teardown fails for anything it started.
+step 6 so `repo cleanup` can delete the ref). A checkout counts as ephemeral
+only when this work created it for the task and its origin matches the shipped
+repository: linked worktrees added for it (for example `<repo>-wt-*` or
+`<repo>-wt/<slice>`) and named, non-numbered task clones created for an issue,
+PR, review, or parallel agent slice (for example `<repo>-issue<N>` or
+`<repo>-<slug>`), along with any temporary sibling runtime directory created
+strictly for them. Never prune standing checkouts: the canonical `<repo>`
+clone, numbered sibling clones (`<repo>2`, `<repo>3`, ...), clones of other
+repositories, or `checkouts/<name>` inside a matrix workspace. Do not remove a
+checkout that hosts the agent harness's own working directory; if the session
+started inside an ephemeral checkout, clean it up and report it as ready to
+remove once the session exits. Before removing any ephemeral checkout, run
+`agent-tool teardown` for it and require empty `untracked` and no `leftover`
+entry with a `cwd` inside it (not merely exit 0, since non-listening untracked
+processes still exit 0), verify it holds no uncommitted changes, check stashes
+(only entries on its branch for a linked worktree, since worktrees share
+`refs/stash`; the whole `git stash list` for a standalone clone), inspect
+`git status --ignored` so non-regenerable local state (real `.env*`, non-symlink
+`.secrets`, `.wrangler/state`, local databases) is not destroyed, and confirm no
+unlanded commits remain (for a worktree, its `HEAD` matches the shipped or
+explicitly superseded commit; for a standalone clone,
+`git log --branches --tags --not --remotes` is empty or every remaining local
+commit is confirmed landed on the default branch or explicitly superseded in
+this session). If anything remains, preserve the checkout and report why. Remove
+linked worktrees with `git -C <main-checkout> worktree remove <path>` (and
+remove an empty container directory such as `<repo>-wt` if nothing else uses
+it). Report what remains and why; the work is not done while teardown fails for
+anything it started.
 
 Never infer a clean review from process success alone, or carry a review to a
 HEAD that `review carry` does not accept. Do not weaken configured CI policy to
