@@ -105,7 +105,11 @@ command, so they can be found and stopped.
 6. After confirmed MERGED, follow the reset skill: run
    `agent-tool repo cleanup <PR-number> <reviewed-head> --apply` to return to the
    updated default branch and prune the shipped feature branch, honoring
-   stronger repository cleanup rules. Never prune with raw `git branch -D` or
+   stronger repository cleanup rules. If an ephemeral linked worktree created
+   for this work checks out the shipped feature branch, leave it, confirm it is
+   clean with no stashes or other unmerged commits, remove it from its main
+   checkout with `git -C <main-checkout> worktree remove <path>`, and run
+   `repo cleanup --apply` there so both feature refs prune cleanly. Never prune with raw `git branch -D` or
    `git push --delete`: the cleanup command checks the merge and both refs
    first, and harness command guards prompt for raw force deletes. If the user requested keep-branch, preserve
    both feature refs. Check the cleanup receipt and verify the local feature ref
@@ -128,14 +132,30 @@ command, so they can be found and stopped.
 
 Before the final report, run `agent-tool teardown` in each repository this work
 touched. Stop what the work started (`teardown --apply`, `proc stop`), stop any
-untracked process it started, and remove worktrees it added. Report what
-remains and why; the work is not done while teardown fails for anything it
-started.
+untracked process it started, and prune ephemeral checkouts this work created
+once shipping has succeeded (merged, feature refs pruned, release/deploy and
+base-health verified), unless the user asked to keep them. Ephemeral checkouts
+are linked worktrees added for the task (for example `<repo>-wt-*` or
+`<repo>-wt/<slice>`) and named, non-numbered task clones created for an issue,
+PR, review, or parallel agent slice (for example `<repo>-issue<N>` or
+`<repo>-<slug>`), along with any temporary sibling runtime directory created
+strictly for them. Never prune standing checkouts: the canonical `<repo>`
+clone, numbered sibling clones (`<repo>2`, `<repo>3`, ...), clones of other
+repositories, or `checkouts/<name>` inside a matrix workspace. Before removing
+any ephemeral checkout, confirm `teardown` is clean (no running processes or
+other sessions using it) and that it holds no uncommitted changes, stashes, or
+unmerged commits beyond what landed on the default branch or was explicitly
+superseded in this session; if anything remains, preserve it and report why.
+Remove linked worktrees with `git -C <main-checkout> worktree remove <path>`
+(and remove an empty container directory such as `<repo>-wt` if nothing else
+uses it). For a standalone ephemeral clone, move out of the directory first,
+then remove it. Report what remains and why; the work is not done while
+teardown fails for anything it started.
 
 Never infer a clean review from process success alone, or carry a review to a
 HEAD that `review carry` does not accept. Do not weaken configured CI policy to
 get a merge through. If a step fails, preserve useful intermediate work and report the concrete
 remaining issue. Report PR link, merged commit, review verdict, validation, final
 checkout state, the base's health at the start and end and anything repaired or
-hardened, the teardown result, and whether the shipped local branch was pruned
-or preserved.
+hardened, the teardown result, any ephemeral checkouts pruned or preserved, and
+whether the shipped local branch was pruned or preserved.

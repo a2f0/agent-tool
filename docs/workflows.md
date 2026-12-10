@@ -736,8 +736,13 @@ status or signal and the tail of its stderr. Cleanup
 reports completed steps if a later step fails; `deleted-local-branch` records a
 local deletion, while an already absent branch needs no deletion step. Verify the
 local feature ref is absent before reporting pruning complete. Dependency/hook
-setup and live deployment checks remain repository-specific steps after cleanup. Fork cleanup
-requires explicit manual remote handling and is refused by this command.
+setup, live deployment checks, and pruning ephemeral checkouts (linked worktrees
+added for the task or named, non-numbered sibling clones such as
+`<repo>-issue<N>` once teardown is clean and no unmerged work remains, while
+preserving standing and numbered clones `<repo>`, `<repo>2`, ...) remain
+workflow steps outside `repo cleanup`, documented in the `ship-pr` and `reset`
+skills. Fork cleanup requires explicit manual remote handling and is refused by
+this command.
 
 ## Process teardown
 
