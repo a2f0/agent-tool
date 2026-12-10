@@ -43,14 +43,16 @@ Before removing any ephemeral checkout, verify all of these gates:
 - It does not host the agent harness's own working directory; if the session
   started inside an ephemeral checkout, clean it up and report it as ready to
   remove once the session exits.
-- Running `agent-tool teardown` from inside that checkout (or with
-  `--repo <path>`) reports an empty `untracked` list and no `leftover` entry
-  whose `cwd` is inside it (not merely exit 0, since non-listening untracked
-  processes still exit 0).
-- It has no uncommitted changes, no stashes (check only entries on its branch
-  for a linked worktree, since worktrees share `refs/stash`; check the whole
-  `git stash list` for a standalone clone), and no non-regenerable ignored local
-  state (`git status --ignored`: real `.env*`, non-symlink `.secrets`,
+- Running `agent-tool teardown` from inside that checkout (or
+  `agent-tool --repo <path> teardown`) reports an empty `untracked` list and no
+  `leftover` entry whose `cwd` is inside it (not merely exit 0, since
+  non-listening untracked processes still exit 0).
+- It has no uncommitted changes, no linked worktrees of its own
+  (`git worktree list` has only the checkout itself, for a standalone clone), no
+  stashes (check only entries on its branch for a linked worktree, since
+  worktrees share `refs/stash`; check the whole `git stash list` for a
+  standalone clone), and no non-regenerable ignored local state
+  (`git status --ignored`: real `.env*`, non-symlink `.secrets`,
   `.wrangler/state`, local databases).
 - No unlanded commits remain: for a linked worktree holding the shipped branch,
   its `HEAD` equals `<shipped-head>` (for another ephemeral worktree, a
