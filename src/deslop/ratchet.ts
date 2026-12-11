@@ -26,14 +26,18 @@ export interface DuplicationBaseline {
   readonly directories: Readonly<Record<string, number>>;
 }
 
-/** A directory over its allowance: its entry, or the threshold when it has none (`allowed: null`). */
+/**
+ * A directory over its allowance: the larger of its entry and the threshold.
+ * `entry` is null when the directory has none.
+ */
 export interface RatchetGrowth {
   readonly directory: string;
-  readonly allowed: number | null;
+  readonly entry: number | null;
+  readonly allowed: number;
   readonly current: number;
 }
 
-/** A recorded directory now under its entry; at or below the threshold it needs no entry at all. */
+/** A recorded directory under its entry, or one whose entry the threshold makes unnecessary. */
 export interface RatchetSlack {
   readonly directory: string;
   readonly allowed: number;
@@ -45,8 +49,12 @@ export type RatchetResult =
   | { readonly status: "grew"; readonly grew: RatchetGrowth[]; readonly slack: RatchetSlack[] }
   | { readonly status: "pass"; readonly slack: RatchetSlack[] };
 
-/** Code-point order, so the recorded file is identical under every locale. */
-function byCodePoint(a: string, b: string): number {
+/**
+ * UTF-16 code unit order. It differs from code-point order only for characters
+ * outside the Basic Multilingual Plane, and it is the same under every locale,
+ * so the recorded file never depends on where it was recorded.
+ */
+function byCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -98,7 +106,7 @@ export function parseBaseline(text: string): DuplicationBaseline {
 /** The baseline for these counts: every directory over the threshold, at its current count. */
 export function recordBaseline(counts: ReadonlyMap<string, number>, threshold: number): DuplicationBaseline {
   const directories: Record<string, number> = {};
-  for (const directory of [...counts.keys()].sort(byCodePoint)) {
+  for (const directory of [...counts.keys()].sort(byCodeUnit)) {
     const lines = counts.get(directory)!;
     if (lines > threshold) directories[directory] = lines;
   }
@@ -107,14 +115,15 @@ export function recordBaseline(counts: ReadonlyMap<string, number>, threshold: n
 
 /** Stable text for a baseline: fixed field order, directories in code-point order, trailing newline. */
 export function formatBaseline(baseline: DuplicationBaseline): string {
-  const directories = Object.fromEntries(Object.entries(baseline.directories).sort(([a], [b]) => byCodePoint(a, b)));
+  const directories = Object.fromEntries(Object.entries(baseline.directories).sort(([a], [b]) => byCodeUnit(a, b)));
   return `${JSON.stringify({ schemaVersion: 1, countVersion: baseline.countVersion, threshold: baseline.threshold, directories }, null, 2)}\n`;
 }
 
 /**
- * Compares current counts with a baseline. A directory grows when it passes its
- * entry or, without one, the threshold. Fewer lines than recorded are slack: it
- * passes, and the next `--apply` records the lower count.
+ * Compares current counts with a baseline. A directory grows when it passes the
+ * larger of its entry and the threshold: an entry only raises an allowance, as
+ * recording drops entries at or under the threshold. Fewer lines than recorded
+ * are slack: it passes, and the next `--apply` records the lower count.
  */
 export function compareBaseline(baseline: DuplicationBaseline, counts: ReadonlyMap<string, number>): RatchetResult {
   if (baseline.countVersion !== DUPLICATION_COUNT_VERSION) {
@@ -122,16 +131,20 @@ export function compareBaseline(baseline: DuplicationBaseline, counts: ReadonlyM
   }
   const grew: RatchetGrowth[] = [];
   for (const [directory, current] of counts) {
-    const allowed = Object.hasOwn(baseline.directories, directory) ? baseline.directories[directory]! : null;
-    if (current > (allowed ?? baseline.threshold)) grew.push({ directory, allowed, current });
+    const entry = Object.hasOwn(baseline.directories, directory) ? baseline.directories[directory]! : null;
+    const allowed = Math.max(entry ?? 0, baseline.threshold);
+    if (current > allowed) grew.push({ directory, entry, allowed, current });
   }
+  const grown = new Set(grew.map(item => item.directory));
   const slack: RatchetSlack[] = [];
   for (const [directory, allowed] of Object.entries(baseline.directories)) {
     const current = counts.get(directory) ?? 0;
-    if (current < allowed || (current === allowed && current <= baseline.threshold)) slack.push({ directory, allowed, current });
+    // A grown directory is re-recorded anyway; any other entry is slack when the
+    // directory fell under it or the threshold alone would allow it.
+    if (!grown.has(directory) && (current < allowed || current <= baseline.threshold)) slack.push({ directory, allowed, current });
   }
-  grew.sort((a, b) => b.current - (b.allowed ?? baseline.threshold) - (a.current - (a.allowed ?? baseline.threshold)) || byCodePoint(a.directory, b.directory));
-  slack.sort((a, b) => byCodePoint(a.directory, b.directory));
+  grew.sort((a, b) => b.current - b.allowed - (a.current - a.allowed) || byCodeUnit(a.directory, b.directory));
+  slack.sort((a, b) => byCodeUnit(a.directory, b.directory));
   return grew.length > 0 ? { status: "grew", grew, slack } : { status: "pass", slack };
 }
 
@@ -155,7 +168,7 @@ export function recordedChanges(before: DuplicationBaseline | undefined, after: 
     const now = Object.hasOwn(after.directories, directory) ? after.directories[directory]! : null;
     if (was !== now) changes.push({ directory, before: was, after: now });
   }
-  return changes.sort((a, b) => byCodePoint(a.directory, b.directory));
+  return changes.sort((a, b) => byCodeUnit(a.directory, b.directory));
 }
 
 /** The files in a directory that carry its duplicated lines, largest first, with their peers. */
@@ -169,7 +182,7 @@ export function duplicatedFiles(files: readonly DeslopFileReport[], directory: s
       lines.push({ count: signal.count, text: `${file.path}: ${signal.kind} ${signal.count} lines${peers}` });
     }
   }
-  return lines.sort((a, b) => b.count - a.count || byCodePoint(a.text, b.text)).slice(0, 5).map(line => line.text);
+  return lines.sort((a, b) => b.count - a.count || byCodeUnit(a.text, b.text)).slice(0, 5).map(line => line.text);
 }
 
 function describeSlack(item: RatchetSlack, threshold: number): string {
@@ -181,19 +194,21 @@ function describeSlack(item: RatchetSlack, threshold: number): string {
 /** Human-readable check report. `apply` is the command that records the baseline. */
 export function renderCheck(file: string, baseline: DuplicationBaseline, result: RatchetResult, files: readonly DeslopFileReport[], apply: string): string {
   if (result.status === "recount") {
-    return [
-      `${file} was recorded with duplication count version ${result.recordedVersion}, but this agent-tool counts with version ${result.countVersion}.`,
-      `Re-record it with \`${apply}\` and review the new counts.`,
-    ].join("\n");
+    return result.recordedVersion > result.countVersion
+      ? `${file} was recorded by a newer agent-tool, with duplication count version ${result.recordedVersion}; this one counts with version ${result.countVersion}. Run the agent-tool version the repository pins.`
+      : [
+        `${file} was recorded with duplication count version ${result.recordedVersion}, but this agent-tool counts with version ${result.countVersion}.`,
+        `Re-record it with \`${apply}\` and review the new counts.`,
+      ].join("\n");
   }
   const out: string[] = [];
   const recorded = Object.keys(baseline.directories).length;
   if (result.status === "grew") {
     out.push(`Duplicated lines grew in ${result.grew.length} ${result.grew.length === 1 ? "directory" : "directories"} (${file}):`);
     for (const item of result.grew) {
-      out.push(item.allowed === null
-        ? `  ${item.directory}: ${item.current} duplicated lines, over the ${baseline.threshold}-line threshold for a directory without an entry`
-        : `  ${item.directory}: ${item.allowed} -> ${item.current} duplicated lines (+${item.current - item.allowed})`);
+      out.push(item.entry !== null && item.entry > baseline.threshold
+        ? `  ${item.directory}: ${item.entry} -> ${item.current} duplicated lines (+${item.current - item.entry})`
+        : `  ${item.directory}: ${item.current} duplicated lines, over the ${baseline.threshold}-line threshold for a directory without a larger entry`);
       out.push(...duplicatedFiles(files, item.directory).map(line => `    ${line}`));
     }
     out.push(
@@ -204,7 +219,7 @@ export function renderCheck(file: string, baseline: DuplicationBaseline, result:
     out.push(`No directory's duplicated lines grew (${recorded} recorded over the ${baseline.threshold}-line threshold in ${file}).`);
   }
   if (result.slack.length > 0) {
-    const lines = result.slack.reduce((total, item) => total + item.allowed - item.current, 0);
+    const lines = result.slack.reduce((total, item) => total + Math.max(0, item.allowed - item.current), 0);
     out.push(
       `${result.slack.length} recorded ${result.slack.length === 1 ? "directory is" : "directories are"} under the baseline by ${lines} lines in all; \`${apply}\` records the lower counts:`,
       ...result.slack.map(item => `  ${describeSlack(item, baseline.threshold)}`),

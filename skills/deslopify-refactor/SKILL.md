@@ -205,7 +205,9 @@ increase **wave throughput** rather than PR size:
 4. **Lock in each slice**: cleaned directories fill back up within weeks unless
    something stops it. Where the repository keeps a duplication ratchet, each
    slice records its lower counts (`agent-tool deslop --baseline <file> --apply`);
-   where it keeps none, propose one before the second wave.
+   where it keeps none, propose one before the second wave. Parallel slices
+   all rewrite that one file: after integrating the base, run `--apply` again
+   instead of merging its entries by hand.
 5. **Track cumulative progress**: keep per-PR accepted/deferred records in each
    PR body and record remaining campaign slices in a tracking issue (when
    authorized) or summary report. Report hotspot counts before and after, not

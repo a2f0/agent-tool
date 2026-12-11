@@ -11,6 +11,8 @@ import {
   parseBaseline,
   recordBaseline,
   recordedChanges,
+  renderCheck,
+  startsOver,
 } from "./ratchet";
 import { type DeslopDirectoryReport, scanSources } from "./scan";
 
@@ -112,7 +114,7 @@ describe("duplication ratchet", () => {
     });
     expect(compareBaseline(recorded, counts({ "src/a": 31, "src/b": 12, "src/c": 4, "src/even": 10, "src/new": 11, "src/small": 10 }))).toEqual({
       status: "grew",
-      grew: [{ directory: "src/a", allowed: 30, current: 31 }, { directory: "src/new", allowed: null, current: 11 }],
+      grew: [{ directory: "src/a", entry: 30, allowed: 30, current: 31 }, { directory: "src/new", entry: null, allowed: 10, current: 11 }],
       slack: [
         { directory: "src/b", allowed: 20, current: 12 },
         { directory: "src/c", allowed: 15, current: 4 },
@@ -120,8 +122,13 @@ describe("duplication ratchet", () => {
         { directory: "src/gone", allowed: 40, current: 0 },
       ],
     });
-    // A hand-written entry under the threshold is still the directory's allowance.
-    expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 })).status).toBe("grew");
+    // An entry only raises an allowance: one under the threshold allows the threshold, and can go.
+    expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 }))).toEqual({ status: "pass", slack: [{ directory: "src/a", allowed: 5, current: 6 }] });
+    expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 11 }))).toEqual({
+      status: "grew",
+      grew: [{ directory: "src/a", entry: 5, allowed: 10, current: 11 }],
+      slack: [],
+    });
     expect(compareBaseline(baseline({ "src/a": 30 }, 10, DUPLICATION_COUNT_VERSION + 1), counts({}))).toEqual({
       status: "recount",
       recordedVersion: DUPLICATION_COUNT_VERSION + 1,
@@ -184,7 +191,7 @@ describe("duplication ratchet", () => {
     expect(grew.text).toContain("`agent-tool deslop --baseline dup.json --apply`");
     expect(grew.text).not.toContain("src/c");
     const json = JSON.parse(run(["--baseline", "dup.json", "--json"], root).text);
-    expect(json).toMatchObject({ baseline: "dup.json", threshold: 2, status: "grew", grew: [{ directory: "src/a", allowed: entries["src/a"] }] });
+    expect(json).toMatchObject({ baseline: "dup.json", threshold: 2, status: "grew", grew: [{ directory: "src/a", entry: entries["src/a"], allowed: entries["src/a"] }] });
     expect(json.grew[0].files.some((line: string) => line.startsWith("src/a/three.ts: duplicate-block"))).toBe(true);
 
     // Removing the copies leaves slack, which passes and the next recording drops.
@@ -193,14 +200,30 @@ describe("duplication ratchet", () => {
     expect(slack.code).toBe(0);
     expect(slack.text).toContain("2 recorded directories are under the baseline by");
     expect(slack.text).toContain("src/b: 0 duplicated lines, at or under the 2-line threshold; its entry of");
-    expect(run(["--baseline", "dup.json", "--apply"], root).text).toBe("Recorded 0 directories over the 2-line threshold in dup.json.\n2 entries fell or were removed.");
+    expect(JSON.parse(run(["--baseline", "dup.json", "--apply", "--json"], root).text)).toEqual({
+      baseline: "dup.json",
+      threshold: 2,
+      directories: 0,
+      fresh: false,
+      changes: [
+        { directory: "src/a", before: entries["src/a"], after: null },
+        { directory: "src/b", before: entries["src/b"], after: null },
+      ],
+    });
+    expect(run(["--baseline", "dup.json", "--apply"], root).text).toBe("Recorded 0 directories over the 2-line threshold in dup.json.\nNo entry changed.");
   }, 20_000);
 
   test("refuses a baseline outside the repository, through a link, malformed, or counted by another version", () => {
     const root = repository({ "src/a.ts": BLOCK });
     const outside = realpathSync(tempDir("agent-tool-ratchet-outside"));
     expect(run(["--baseline", path.join(outside, "dup.json"), "--apply"], root).code).toBe(2);
-    expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toMatchObject({ code: 2 });
+    expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toMatchObject({ code: 1 });
+    // From another repository, the suggestion keeps --repo.
+    const other = repository({ "x.ts": "export const x = 1;\n" });
+    expect(run(["--baseline", path.join(root, "dup.json")], root).text).not.toContain("--repo");
+    const output: string[] = [];
+    expect(deslopCommand(["--baseline", path.join(root, "dup.json")], root, text => output.push(text), other)).toBe(1);
+    expect(output.join("\n")).toContain(`\`agent-tool --repo ${path.relative(other, root)} deslop --baseline ${path.relative(other, path.join(root, "dup.json"))} --apply\``);
 
     symlinkSync(path.join(outside, "target.json"), path.join(root, "linked.json"));
     expect(run(["--baseline", "linked.json", "--apply"], root)).toEqual({ code: 1, text: "linked.json: Refusing to write through symbolic link linked.json." });
@@ -213,8 +236,15 @@ describe("duplication ratchet", () => {
     writeFileSync(path.join(root, "old.json"), formatBaseline(baseline({ src: 50 }, 10, DUPLICATION_COUNT_VERSION + 1)));
     const recount = run(["--baseline", "old.json"], root);
     expect(recount.code).toBe(1);
-    expect(recount.text).toContain(`was recorded with duplication count version ${DUPLICATION_COUNT_VERSION + 1}`);
-    expect(run(["--baseline", "old.json", "--apply"], root).code).toBe(0);
-    expect(parseBaseline(readFileSync(path.join(root, "old.json"), "utf8"))).toEqual(baseline({}, 10));
+    expect(recount.text).toBe(`old.json was recorded by a newer agent-tool, with duplication count version ${DUPLICATION_COUNT_VERSION + 1}; this one counts with version ${DUPLICATION_COUNT_VERSION}. Run the agent-tool version the repository pins.`);
+    // An older agent-tool never overwrites a count a newer one recorded.
+    expect(run(["--baseline", "old.json", "--apply"], root)).toMatchObject({ code: 1 });
+    expect(parseBaseline(readFileSync(path.join(root, "old.json"), "utf8")).countVersion).toBe(DUPLICATION_COUNT_VERSION + 1);
+    // A count an older one recorded is compared under no rules but its own, and re-recorded.
+    const older = baseline({ src: 50 }, 10, DUPLICATION_COUNT_VERSION - 1);
+    const stale = compareBaseline(older, counts({}));
+    expect(stale).toEqual({ status: "recount", recordedVersion: DUPLICATION_COUNT_VERSION - 1, countVersion: DUPLICATION_COUNT_VERSION });
+    expect(renderCheck("dup.json", older, stale, [], "agent-tool deslop --baseline dup.json --apply")).toContain("Re-record it with `agent-tool deslop --baseline dup.json --apply`");
+    expect(startsOver(older)).toBe(true);
   }, 20_000);
 });

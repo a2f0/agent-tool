@@ -14,6 +14,7 @@ import { assertNoLinks, readRegularFile, replaceFile } from "../system/files";
 import {
   compareBaseline,
   DEFAULT_THRESHOLD,
+  DUPLICATION_COUNT_VERSION,
   type DuplicationBaseline,
   duplicatedFiles,
   duplicatedLinesByDirectory,
@@ -298,14 +299,14 @@ export function render(reports: DeslopRepoReport[]): string {
   return out.join("\n");
 }
 
-/** The baseline's real path and its path inside the repository, or why it cannot be used. */
-function locateBaseline(root: string, file: string): { real: string; relative: string } | { error: string } {
+/** The baseline's real path and its path inside the repository, or why it cannot be used and the exit status. */
+function locateBaseline(root: string, file: string): { real: string; relative: string } | { error: string; exit: number } {
   let parent: string;
-  try { parent = realpathSync(path.dirname(file)); } catch { return { error: `${path.dirname(file)} does not exist.` }; }
+  try { parent = realpathSync(path.dirname(file)); } catch { return { error: `No duplication baseline at ${file}: ${path.dirname(file)} does not exist.`, exit: 1 }; }
   const real = path.join(parent, path.basename(file));
   const relative = path.relative(root, real);
   if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    return { error: `The baseline must be a file inside ${root}.` };
+    return { error: `The baseline must be a file inside ${root}.`, exit: 2 };
   }
   return { real, relative: relative.split(path.sep).join("/") };
 }
@@ -331,11 +332,14 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   const located = locateBaseline(root, path.resolve(invoked, options.baseline));
   if ("error" in located) {
     print(located.error);
-    return 2;
+    return located.exit;
   }
   const { real, relative } = located;
-  // Suggested from where the command ran, since --baseline resolves from there.
-  const apply = `agent-tool deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
+  // Suggested from where the command ran, since --baseline resolves from there,
+  // keeping --repo when that directory belongs to another repository.
+  const invokedTop = toplevel(invoked);
+  const repo = invokedTop && realpathSync(invokedTop) === root ? "" : `--repo ${shellWord(path.relative(invoked, root) || ".")} `;
+  const apply = `agent-tool ${repo}deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
   let mode: RatchetMode;
   try {
     // locateBaseline resolved every parent, so only the file itself could be a link;
@@ -344,6 +348,9 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     const read = readRegularFile(real);
     if (read.status === "irregular") throw new Error(`${relative} is not a regular file.`);
     const baseline = read.status === "file" ? parseBaseline(read.contents) : undefined;
+    if (options.apply && baseline && baseline.countVersion > DUPLICATION_COUNT_VERSION) {
+      throw new Error(`A newer agent-tool recorded it, with duplication count version ${baseline.countVersion}; this one counts with version ${DUPLICATION_COUNT_VERSION}. Run the agent-tool version the repository pins.`);
+    }
     if (options.apply) mode = { status: "record", baseline };
     else if (baseline) mode = { status: "check", baseline };
     else {
