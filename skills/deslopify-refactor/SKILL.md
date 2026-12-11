@@ -29,7 +29,7 @@ to trace or couples unrelated domains adds slop instead of removing it.
 
 ## Find candidates
 
-Start with `agent-tool deslop` (read-only):
+Start with `agent-tool deslop` (ranking is read-only):
 
 - `agent-tool deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]`
   ranks tracked source files in the repository holding the working directory, or

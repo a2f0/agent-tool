@@ -16,6 +16,7 @@ import {
   DEFAULT_THRESHOLD,
   DUPLICATION_COUNT_VERSION,
   type DuplicationBaseline,
+  type RatchetResult,
   duplicatedFiles,
   duplicatedLinesByDirectory,
   formatBaseline,
@@ -361,6 +362,21 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     print(`${relative}: ${(error as Error).message}`);
     return 1;
   }
+  const printCheck = (baseline: DuplicationBaseline, result: RatchetResult, files: DeslopFileReport[]): void => {
+    if (!options.json) {
+      print(renderCheck(relative, baseline, result, files, apply));
+      return;
+    }
+    const detail = result.status === "grew"
+      ? { ...result, grew: result.grew.map(item => ({ ...item, files: duplicatedFiles(files, item.directory) })) }
+      : result;
+    print(JSON.stringify({ baseline: relative, threshold: baseline.threshold, ...detail }, null, 2));
+  };
+  // Counts taken under other rules are never compared, so there is nothing to scan for.
+  if (mode.status === "check" && startsOver(mode.baseline)) {
+    printCheck(mode.baseline, compareBaseline(mode.baseline, new Map()), []);
+    return 1;
+  }
   const report = scanRepository(path.basename(root), root, { limit: 0, minScore: 0, includeTests: true, byDir: true });
   if (report.error) {
     print(`${root}: ${report.error}`);
@@ -383,14 +399,7 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     return 0;
   }
   const result = compareBaseline(mode.baseline, counts);
-  if (options.json) {
-    const detail = result.status === "grew"
-      ? { ...result, grew: result.grew.map(item => ({ ...item, files: duplicatedFiles(report.files, item.directory) })) }
-      : result;
-    print(JSON.stringify({ baseline: relative, threshold: mode.baseline.threshold, ...detail }, null, 2));
-  } else {
-    print(renderCheck(relative, mode.baseline, result, report.files, apply));
-  }
+  printCheck(mode.baseline, result, report.files);
   return result.status === "pass" ? 0 : 1;
 }
 

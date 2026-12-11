@@ -548,7 +548,14 @@ source's directory when that code was not duplicated before. The scanner's
 version of the counting rules is the baseline's `countVersion`. A release that
 changes how lines are counted raises it, and the check then asks for a
 re-recording instead of comparing counts taken under different rules. An
-older agent-tool refuses to record over a newer count version. Run the
+older agent-tool refuses to record over a newer count version.
+
+One blind spot: so that boilerplate cannot make clone matching quadratic, the
+scanner stops counting a block once it has more than 12 copies. A 13th copy of
+a block therefore lowers the counts of every directory that holds one instead
+of raising them, and the check passes. The ratchet catches a block's first
+copies, not its spread past a dozen; review a sharp drop in a directory's count
+as closely as a rise. Run the
 check in a push gate step and in CI. It reads every tracked source file, so
 it costs about as much as `deslop --include-tests`: about 13 seconds for
 12,000 files.

@@ -249,6 +249,8 @@ describe("duplication ratchet", () => {
     expect(run(["--baseline", "bad.json", "--apply"], root)).toEqual({ code: 1, text: "bad.json: The baseline's schemaVersion must be 1." });
 
     writeFileSync(path.join(root, "old.json"), formatBaseline(baseline({ src: 50 }, 10, DUPLICATION_COUNT_VERSION + 1)));
+    // Counts under other rules are never compared, so the check does not scan: a broken index cannot fail it.
+    writeFileSync(path.join(root, ".git", "index"), "corrupt-index");
     const recount = run(["--baseline", "old.json"], root);
     expect(recount.code).toBe(1);
     expect(recount.text).toBe(`old.json was recorded by a newer agent-tool, with duplication count version ${DUPLICATION_COUNT_VERSION + 1}; this one counts with version ${DUPLICATION_COUNT_VERSION}. Run the agent-tool version the repository pins.`);

@@ -3,6 +3,9 @@
  * counts of duplicated lines (duplicate blocks plus parametric clones, test
  * files included) compared with a committed baseline, so a hotspot cannot grow
  * without a reviewed baseline change and a cleanup can record what it removed.
+ * The scanner drops a block once it has more than 12 copies, so copying such a
+ * block again lowers the count instead of raising it: a blind spot, not a gap
+ * the ratchet can close without changing how `deslop` ranks.
  * Pure: the command scans and touches files; this module parses, compares,
  * records, and renders.
  */
@@ -113,7 +116,7 @@ export function recordBaseline(counts: ReadonlyMap<string, number>, threshold: n
   return { schemaVersion: 1, countVersion: DUPLICATION_COUNT_VERSION, threshold, directories };
 }
 
-/** Stable text for a baseline: fixed field order, directories in code-point order, trailing newline. */
+/** Stable text for a baseline: fixed field order, directories in UTF-16 code unit order, trailing newline. */
 export function formatBaseline(baseline: DuplicationBaseline): string {
   const directories = Object.fromEntries(Object.entries(baseline.directories).sort(([a], [b]) => byCodeUnit(a, b)));
   return `${JSON.stringify({ schemaVersion: 1, countVersion: baseline.countVersion, threshold: baseline.threshold, directories }, null, 2)}\n`;
