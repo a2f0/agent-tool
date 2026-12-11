@@ -20,6 +20,7 @@
   --_shots-surface: var(--shots-surface, #ffffff);
   --_shots-surface-raised: var(--shots-surface-raised, #f5f5f7);
   --_shots-border: var(--shots-border, #d2d2d7);
+  --_shots-scrollbar: var(--shots-scrollbar, color-mix(in srgb, var(--_shots-ink-muted) 45%, transparent));
   --_shots-accent: var(--shots-accent, #1d1d1f);
   --_shots-accent-ink: var(--shots-accent-ink, #ffffff);
   --_shots-focus: var(--shots-focus, #0071e3);
@@ -423,6 +424,7 @@
 .shots-carousel-track {
   position: relative;
   overflow-x: auto;
+  overflow-y: hidden;
   overscroll-behavior-x: contain;
   padding: 0.5rem var(--_shots-carousel-padding) 2.5rem;
   scroll-padding-inline: var(--_shots-carousel-padding);
@@ -430,8 +432,10 @@
   scrollbar-width: none;
 }
 
-.shots-carousel-track::-webkit-scrollbar {
-  display: none;
+@media (hover: none), (pointer: coarse) {
+  .shots-carousel-track::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 .shots-carousel-list {
@@ -537,6 +541,33 @@
 .shots-carousel-step:where([aria-disabled="true"]) {
   opacity: 0.4;
   cursor: default;
+}
+
+/* Desktop fine-pointer devices scroll freely with a subtle horizontal scrollbar and leave controls below. */
+@media (hover: hover) and (pointer: fine) {
+  .shots-carousel-track {
+    padding-bottom: 1.5rem;
+    scroll-snap-type: none;
+    scrollbar-width: thin;
+    scrollbar-color: var(--_shots-scrollbar) transparent;
+  }
+
+  .shots-carousel-track::-webkit-scrollbar {
+    height: 6px;
+  }
+
+  .shots-carousel-track::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .shots-carousel-track::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--_shots-scrollbar);
+  }
+
+  .shots-carousel-controls {
+    margin-top: 0.75rem;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
