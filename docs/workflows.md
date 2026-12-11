@@ -776,8 +776,8 @@ GitHub branch, and, when the checkout has the branch checked out (clean and at
 the head), switches to the updated default branch first, as cleanup does, so a
 switch that cannot happen (the default branch checked out in another worktree,
 or a diverged local default) stops it before anything on GitHub changes; it
-then deletes a local branch at the head. A local branch with further commits
-(`localBranch: "moved"`) or checked out in another worktree (`"elsewhere"`,
+then deletes a local branch at the head. A local branch at any other commit,
+whether ahead, behind, or diverged (`localBranch: "moved"`), or checked out in another worktree (`"elsewhere"`,
 naming the `worktree`) is kept. The result is JSON naming the `completed`
 steps, as for cleanup. Its `--apply` belongs to the `release` class in
 [permissions](permissions.md), since it can delete commits no PR holds.

@@ -81,6 +81,7 @@ else if(a[0]==='api'&&a.some(value=>value.includes('/compare/'))){
   if(s.denied){console.error('gh: Bad credentials (HTTP 401)');process.exit(1);}
   say({ahead_by:Number(remote('rev-list','--count',base+'..'+head))});
 }
+else if(a[0]==='api'&&a.some(value=>value.includes('/branches/'))){const name=decodeURIComponent(a.find(value=>value.includes('/branches/')).split('/branches/')[1]);say({protected:s.classic.includes(name)||s.restProtected.includes(name)});}
 else if(a[0]==='api'&&a.includes('DELETE')){
   const name=decodeURIComponent(a.find(value=>value.includes('/git/refs/heads/')).split('/git/refs/heads/')[1]);
   if(s.undeletable.includes(name)){console.error('gh: Cannot delete this protected branch (HTTP 422)');process.exit(1);}
@@ -113,8 +114,8 @@ function pruneFixture() {
   /** PRs by head branch (`<branch>^base` lists open PRs into it), and what else GitHub reports. */
   const save = (
     prs: Record<string, Array<{ number: number; state: string; headRefOid: string; fork?: boolean }>>,
-    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails"; denied?: boolean } = {},
-  ) => writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases: [], mergedInto: {}, stale: {}, ghosts: [], unrelated: [], undeletable: [], classic: [], deletionRule: [], truncated: [], targetless: [], ...more }));
+    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails"; denied?: boolean; restProtected?: string[] } = {},
+  ) => writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases: [], mergedInto: {}, stale: {}, ghosts: [], unrelated: [], undeletable: [], classic: [], deletionRule: [], truncated: [], targetless: [], restProtected: [], ...more }));
   save({});
   /** Commit on a new branch from main, push it, and return to main. */
   const branch = (name: string, commits = 1) => {
@@ -269,7 +270,7 @@ test("branch prune keeps branches GitHub protects, reports partly, or policy doe
   });
 }, 40_000);
 
-test("prune and abandon refuse to delete a branch an open PR now targets, even when resending a lost delete", () => {
+test("branch prune refuses to delete a branch an open PR now targets, even when resending a lost delete", () => {
   const f = pruneFixture();
   const lost = f.branch("feat/lost"), late = f.branch("feat/late");
   // A PR into feat/late opened after the scan, which reads open bases once.
@@ -314,6 +315,10 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   const f = pruneFixture();
   writeFileSync(path.join(f.root, ".git/reason.md"), "Superseded.\n");
   const abandon = (name: string, head: string) => f.run(["branch", "abandon", name, head, "--body-file", ".git/reason.md", "--apply"]);
+  const hidden = f.branch("feat/hidden");
+  f.save({ "feat/hidden": [{ number: 8, state: "OPEN", headRefOid: hidden }] }, { restProtected: ["feat/hidden"] });
+  // Protection GraphQL does not show, as for a token without admin rights, still refuses.
+  expect(abandon("feat/hidden", hidden).stderr).toContain("protected from deletion");
   const guarded = f.branch("feat/guarded"), integration = f.branch("feat/integration"), twice = f.branch("feat/twice"), develop = f.branch("feat/develop");
   f.save({
     "feat/develop": [{ number: 5, state: "MERGED", headRefOid: OLD }, { number: 6, state: "MERGED", headRefOid: OLD }, { number: 7, state: "OPEN", headRefOid: develop }],
@@ -332,7 +337,7 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   const dirty = f.run(["branch", "abandon", "feat/guarded", guarded, "--apply"]);
   expect(dirty.status).toBe(1); expect(dirty.stderr).toContain("local changes");
   expect(readFileSync(path.join(f.root, "tracked"), "utf8")).toBe("unsaved edit\n");
-  expect(f.remoteHeads()).toEqual(["feat/develop", "feat/guarded", "feat/integration", "feat/twice", "main"]);
+  expect(f.remoteHeads()).toEqual(["feat/develop", "feat/guarded", "feat/hidden", "feat/integration", "feat/twice", "main"]);
 }, 40_000);
 
 test("branch abandon in a linked worktree stops before GitHub changes when it cannot leave the branch", () => {
@@ -358,4 +363,16 @@ test("branch prune fails, rather than keeping branches unread, when a compare fa
   expect(result.status).not.toBe(0);
   expect(result.stderr).toContain("Bad credentials");
   expect(result.stdout).toBe("");
+}, 40_000);
+
+test("branch abandon rechecks open PRs before resending a lost delete", () => {
+  const f = pruneFixture();
+  const lost = f.branch("fix/lost");
+  // The DELETE fails in transit while someone opens PR #12 into the branch.
+  f.save({}, { lostDelete: "fix/lost" });
+  const result = f.run(["branch", "abandon", "fix/lost", lost, "--apply"]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ completed: [], error: expect.stringContaining("Open PR #12 would close with fix/lost") });
+  expect(f.remoteHeads()).toEqual(["fix/lost", "main"]);
+  expect(f.git(["rev-parse", "refs/heads/fix/lost"])).toBe(lost);
 }, 40_000);

@@ -226,7 +226,9 @@ export function abandonCommand(args: string[], invoked: string): number {
   // Refuse before closing anything: GitHub would reject deleting a protected branch, and a branch PRs merged into is long-lived.
   const [owner, repoName] = repo.nameWithOwner.split("/") as [string, string];
   const facts = graphql<{ repository: { ref: { branchProtectionRule: unknown; rules: { nodes: { type: string }[] } | null } | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
-  assert(!facts.ref?.branchProtectionRule && !(facts.ref?.rules?.nodes ?? []).some(rule => rule.type === "DELETION"), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
+  // GraphQL may hide a protection rule from a token without admin rights; REST's `protected` needs only read access.
+  const restProtected = facts.ref !== null && json<{ protected: unknown }>(["api", `repos/${repo.nameWithOwner}/branches/${encodeURIComponent(name)}`, "--jq", "{protected: .protected}"]).protected !== false;
+  assert(!restProtected && !facts.ref?.branchProtectionRule && !(facts.ref?.rules?.nodes ?? []).some(rule => rule.type === "DELETION"), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
   // A count GitHub leaves out refuses too, as prune keeps such a branch `unread`.
   assert(facts.pullRequests?.totalCount === 0, `PRs have merged into ${name}, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const body = bodyFile === undefined ? undefined : readFileSync(path.resolve(invoked, bodyFile), "utf8").trim();
