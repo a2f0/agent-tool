@@ -81,6 +81,9 @@ describe("duplication ratchet", () => {
     expect(() => parseBaseline(JSON.stringify({ ...baseline({}), directories: [] }))).toThrow("directories must be an object");
     expect(() => parseBaseline(JSON.stringify(baseline({ "src/a": -1 })))).toThrow('directories["src/a"] must be an integer');
     expect(parseBaseline(formatBaseline(recordBaseline(counts({ "src/a\\b": 12 }), 10)))).toEqual(baseline({ "src/a\\b": 12 }));
+    const proto = parseBaseline(formatBaseline(recordBaseline(new Map([["__proto__", 12]]), 10)));
+    expect(Object.hasOwn(proto.directories, "__proto__")).toBe(true);
+    expect(compareBaseline(proto, new Map([["__proto__", 12]])).status).toBe("pass");
     for (const key of ["", "/src", "src/../x", "src//a", "./src", "src/\0"]) {
       expect(() => parseBaseline(JSON.stringify(baseline({ [key]: 1 })))).toThrow("not a repository-relative directory");
     }
@@ -242,6 +245,10 @@ describe("duplication ratchet", () => {
     expect(JSON.parse(run(["--baseline", "missing/dup.json", "--json"], root).text)).toMatchObject({ baseline: "missing/dup.json", status: "missing" });
     expect(JSON.parse(run(["--baseline", path.join(outside, "dup.json"), "--json"], root).text)).toMatchObject({ status: "usage" });
     expect(run(["--baseline", "dup.json"], outside)).toEqual({ code: 2, text: `${outside} is not inside a git repository.` });
+    expect(run(["--baseline", ".git/info/attributes", "--apply"], root)).toEqual({ code: 2, text: `The baseline must be a file inside ${root}, outside .git.` });
+    for (const argv of [["--baseline", "dup.json", "--limit", "3", "--json"], ["--apply", "--json", "--baseline"]]) {
+      expect(JSON.parse(run(argv, root).text)).toMatchObject({ status: "usage" });
+    }
     // From another repository, the suggestion keeps --repo.
     const other = repository({ "x.ts": "export const x = 1;\n" });
     expect(run(["--baseline", path.join(root, "dup.json")], root).text).not.toContain("--repo");

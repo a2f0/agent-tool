@@ -99,21 +99,17 @@ export function parseBaseline(text: string): DuplicationBaseline {
   const threshold = count(record.threshold, "threshold", 0);
   const entries = record.directories;
   if (typeof entries !== "object" || entries === null || Array.isArray(entries)) throw new Error("The baseline's directories must be an object.");
-  const directories: Record<string, number> = {};
-  for (const [directory, lines] of Object.entries(entries)) {
+  // fromEntries defines each key as its own property, so a directory named __proto__ is kept.
+  const directories = Object.fromEntries(Object.entries(entries).map(([directory, lines]) => {
     if (!isDirectoryKey(directory)) throw new Error(`The baseline names ${JSON.stringify(directory)}, which is not a repository-relative directory.`);
-    directories[directory] = count(lines, `directories[${JSON.stringify(directory)}]`, 0);
-  }
+    return [directory, count(lines, `directories[${JSON.stringify(directory)}]`, 0)];
+  }));
   return { schemaVersion: 1, countVersion, threshold, directories };
 }
 
 /** The baseline for these counts: every directory over the threshold, at its current count. */
 export function recordBaseline(counts: ReadonlyMap<string, number>, threshold: number): DuplicationBaseline {
-  const directories: Record<string, number> = {};
-  for (const directory of [...counts.keys()].sort(byCodeUnit)) {
-    const lines = counts.get(directory)!;
-    if (lines > threshold) directories[directory] = lines;
-  }
+  const directories = Object.fromEntries([...counts].filter(([, lines]) => lines > threshold).sort(([a], [b]) => byCodeUnit(a, b)));
   return { schemaVersion: 1, countVersion: DUPLICATION_COUNT_VERSION, threshold, directories };
 }
 

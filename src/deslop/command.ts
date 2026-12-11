@@ -86,9 +86,9 @@ or the repository holding each named path.
 Duplication ratchet: --baseline checks the repository holding the working
 directory, counting each directory's duplicated lines (duplicate blocks plus
 parametric clones, tests included: the dup column of --by-dir
---include-tests). It exits 1 when a directory passes its recorded count, or
-the ${DEFAULT_THRESHOLD}-line threshold (the file's threshold field) when it has none.
-Fewer lines than recorded pass and are listed.
+--include-tests). It exits 1 when a directory passes the larger of its entry
+and the file's threshold (${DEFAULT_THRESHOLD} in a new file). Fewer lines than
+recorded pass and are listed.
 
   --baseline <file> the committed baseline, inside the repository
   --apply           record current counts in <file>, creating it if needed`;
@@ -317,6 +317,8 @@ function locateBaseline(root: string, file: string): { real: string; relative: s
   const real = resolveExisting(file);
   const relative = path.relative(root, real);
   if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  // Recording is allowed without a prompt, so it writes only working-tree files, never Git's own.
+  if (relative.split(path.sep)[0] === ".git") return null;
   let parentExists: boolean;
   try { parentExists = realpathSync(path.dirname(real)) === path.dirname(real); } catch { parentExists = false; }
   return { real, relative: relative.split(path.sep).join("/"), parentExists };
@@ -343,7 +345,7 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   if (!here) return fail("usage", `${cwd} is not inside a git repository.`);
   const root = realpathSync(here);
   const located = locateBaseline(root, path.resolve(invoked, options.baseline));
-  if (!located) return fail("usage", `The baseline must be a file inside ${root}.`);
+  if (!located) return fail("usage", `The baseline must be a file inside ${root}, outside .git.`);
   const { real, relative } = located;
   // Suggested from where the command ran, since --baseline resolves from there,
   // keeping --repo when that directory belongs to another repository.
@@ -424,7 +426,9 @@ export function deslopCommand(
   try {
     options = parseOptions(argv);
   } catch (error) {
-    print(`${(error as Error).message}\n\n${USAGE}`);
+    const message = (error as Error).message;
+    // The ratchet's --json promises one JSON object for every outcome, usage errors included.
+    print(argv.includes("--json") && argv.includes("--baseline") ? JSON.stringify({ status: "usage", message }, null, 2) : `${message}\n\n${USAGE}`);
     return 2;
   }
   if (options.baseline !== undefined) return ratchetCommand({ ...options, baseline: options.baseline }, cwd, print, invoked);
