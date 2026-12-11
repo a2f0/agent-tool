@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { loadConfig } from "../config";
 import { remoteBranchHead, resolveRepositoryGitUrl } from "../git/prContext";
 import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, switchToUpdatedDefault } from "./branchRefs";
 import { assert, clean, flag, git, graphql, head, json, nativeBranch, oid, option, output, read, repository, type Page } from "./core";
@@ -115,7 +114,10 @@ function allPages<T, D>(query: string, variables: Record<string, string>, connec
   return nodes;
 }
 
-export interface BranchReport { name: string; oid: string | null; committedDate: string | null; action: Verdict["action"]; reason: KeepReason | PruneReason; pr: BranchPr | null; aheadBy?: number }
+interface ReportEntry { name: string; committedDate: string | null; pr: BranchPr | null }
+/** A branch the scan deletes always has a tip; a kept one may not (`unread`). */
+export type PruneEntry = ReportEntry & { action: "delete"; oid: string; reason: PruneReason };
+export type BranchReport = PruneEntry | (ReportEntry & { action: "keep"; oid: string | null; reason: KeepReason; aheadBy?: number });
 
 /** Classify every branch of the repository on GitHub. */
 export function scanBranches(repo: string, exempt: string[], conforms: (name: string) => boolean): { defaultBranch: string; deleteBranchOnMerge: boolean; branches: BranchReport[] } {
@@ -152,20 +154,25 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
         return typeof count === "number" ? count > 0 : null;
       },
     });
-    return [{ name: facts.name, oid: facts.oid, committedDate: facts.committedDate, action: verdict.action, reason: verdict.reason, pr: verdict.action === "delete" ? verdict.pr : facts.prs[0] ?? null, ...(verdict.action === "keep" && verdict.aheadBy !== undefined ? { aheadBy: verdict.aheadBy } : {}) }];
+    const { name: branchName, oid, committedDate } = facts;
+    if (verdict.action === "delete") return [{ name: branchName, oid, committedDate, action: "delete", reason: verdict.reason, pr: verdict.pr }];
+    return [{ name: branchName, oid, committedDate, action: "keep", reason: verdict.reason, pr: facts.prs[0] ?? null, ...(verdict.aheadBy === undefined ? {} : { aheadBy: verdict.aheadBy }) }];
   });
   return { defaultBranch, deleteBranchOnMerge: meta.deleteBranchOnMerge, branches };
 }
 
 type PruneOutcome = { name: string; outcome: "deleted" | "absent" | "moved" } | { name: string; outcome: "failed"; error: string };
 
-/** `branch prune [--apply]`: delete branches on GitHub whose PR merged or closed at their tip; `conforms` applies the naming policy. */
-export function pruneCommand(args: string[], conforms: (name: string) => boolean): number {
+/**
+ * `branch prune [--apply]`: delete branches on GitHub whose PR merged or closed at their tip.
+ * `exempt` is `branch.exempt` and `conforms` applies the naming policy.
+ */
+export function pruneCommand(args: string[], exempt: string[], conforms: (name: string) => boolean): number {
   const apply = flag(args, "--apply");
   assert(!args.length, "Usage: branch prune [--apply]");
   const repo = repository().nameWithOwner;
-  const scan = scanBranches(repo, loadConfig().branch.exempt, conforms);
-  const prune = scan.branches.filter(branch => branch.action === "delete");
+  const scan = scanBranches(repo, exempt, conforms);
+  const prune = scan.branches.filter((branch): branch is PruneEntry => branch.action === "delete");
   const keep = scan.branches.filter(branch => branch.action === "keep");
   const summary = { repo, defaultBranch: scan.defaultBranch, deleteBranchOnMerge: scan.deleteBranchOnMerge, prune, keep };
   if (!apply) { output({ ...summary, applied: false }); return 0; }
@@ -176,7 +183,7 @@ export function pruneCommand(args: string[], conforms: (name: string) => boolean
       if (live !== branch.oid) return { name: branch.name, outcome: live ? "moved" : "absent" };
       // The scan can take minutes; a PR opened or reopened since then would close with the branch.
       assertNoOpenPrs(repo, branch.name);
-      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid!, () => assertNoOpenPrs(repo, branch.name)) ? "deleted" : "absent" };
+      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid, () => assertNoOpenPrs(repo, branch.name)) ? "deleted" : "absent" };
     } catch (error) { return { name: branch.name, outcome: "failed", error: (error as Error).message }; }
   });
   output({ ...summary, applied: true, results });
@@ -216,7 +223,7 @@ function worktreeHolding(name: string): string | null {
  * body as its comment, deletes the branch on GitHub, and, when the checkout holds the branch,
  * returns it to the updated default branch and deletes the local branch, all only at `head`.
  */
-export function abandonCommand(args: string[], invoked: string): number {
+export function abandonCommand(args: string[], invoked: string, exempt: string[]): number {
   const apply = flag(args, "--apply");
   const bodyFile = option(args, "--body-file");
   assert(args.length === 2 && nativeBranch(args[0]!), "Usage: branch abandon <branch> <head> [--body-file file] [--apply]");
@@ -224,7 +231,7 @@ export function abandonCommand(args: string[], invoked: string): number {
   const expected = oid(args[1]!);
   const repo = repository();
   const defaultBranch = repo.defaultBranchRef.name;
-  assert(name !== defaultBranch && !loadConfig().branch.exempt.includes(name), `Refusing to abandon ${name}: it is the default or an exempt branch.`);
+  assert(name !== defaultBranch && !exempt.includes(name), `Refusing to abandon ${name}: it is the default or an exempt branch.`);
   const listed = json<AbandonPr[]>(["pr", "list", "-R", repo.nameWithOwner, "--head", name, "--state", "all", "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "100"]);
   assert(listed.length < 100, `Branch ${name} has 100 or more PRs, more than abandon reads; retire it by hand.`);
   const prs = listed.filter(pr => !pr.isCrossRepository);

@@ -135,7 +135,10 @@ command, so they can be found and stopped.
 
 When the change stops being needed at any step, such as when another session
 already shipped or opened the same fix or the user withdraws it, do not leave
-its branch behind, whether or not it was pushed or has a PR. Write why to a
+its branch behind, whether or not it was pushed or has a PR. Two sessions that
+each yield to the other would lose the change, so yield to a fix that is still
+open only when its PR is older (lower-numbered) than yours or yours has none;
+when that is unclear, ask the user. Write why to a
 file, naming what superseded it (`Superseded by #<number>`), and preview
 `agent-tool branch abandon <branch> <head> --body-file <file>`, then run it
 with `--apply`: it closes the branch's open PR with that comment, deletes the

@@ -60,7 +60,8 @@ if(a[0]==='repo')say({nameWithOwner:'o/r',defaultBranchRef:{name:'main'},url:'fi
 else if(a[0]==='config')console.log('https');
 else if(a[0]==='api'&&a[1]==='graphql'){
   const query=a.find(value=>value.startsWith('query='));
-  const page=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
+  // Pages of two, so every list with more than two entries takes several reads.
+  const page=list=>{const at=Number((a.find(value=>value.startsWith('cursor='))??'cursor=0').slice(7)), more=at+2<list.length;return {nodes:list.slice(at,at+2),pageInfo:{hasNextPage:more,endCursor:more?String(at+2):null}};};
   if(query.includes('pullRequests(states:OPEN'))say({data:{repository:{pullRequests:page(s.openBases.map(baseRefName=>({baseRefName})))}}});
   else if(query.includes('ref(qualifiedName')){const base=a.find(value=>value.startsWith('base=')).slice(5);say({data:{repository:{ref:{branchProtectionRule:s.classic.includes(base)?{pattern:base}:null,refUpdateRule:s.hiddenClassic.includes(base)?{allowsDeletions:false}:null,rules:{nodes:s.deletionRule.includes(base)?[{type:'DELETION'}]:[],pageInfo:{hasNextPage:false}}},pullRequests:{totalCount:s.mergedInto[base]??0}}}});}
   else if(query.includes('pullRequests(baseRefName'))say({data:{repository:{pullRequests:{totalCount:s.mergedInto[a.find(value=>value.startsWith('base=')).slice(5)]??0}}}});

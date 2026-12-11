@@ -60,8 +60,8 @@ export function branchCommand(args: string[], invoked = process.cwd()): number {
     output({ branch: git(["branch", "--show-current"]) || null, headOid: head(), status: git(["status", "--porcelain=v1", "--branch"]), upstream: spawnSync("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], { encoding: "utf8", env: gitEnvironment() }).stdout?.trim() || null });
     return 0;
   }
-  if (action === "prune") return pruneCommand(args, name => !branchErrors(name, config).length);
-  if (action === "abandon") return abandonCommand(args, invoked);
+  if (action === "prune") return pruneCommand(args, config.branch.exempt, name => !branchErrors(name, config).length);
+  if (action === "abandon") return abandonCommand(args, invoked, config.branch.exempt);
   const remote = option(args, "--remote") ?? "origin";
   if (action === "create") {
     const base = option(args, "--base") ?? repository().defaultBranchRef.name;
