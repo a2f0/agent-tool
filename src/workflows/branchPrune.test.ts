@@ -39,8 +39,8 @@ test("prune keeps shared, protected, open, moved, contained, unmerged, and unrea
   // Commits pushed after the PR closed are work no PR holds.
   expect(keep(facts({ prs: [pr(6, "CLOSED", OLD)] }))).toEqual({ action: "keep", reason: "moved" });
   // A branch with no PR and nothing new may be a deploy branch updated by direct pushes.
-  expect(keep(facts(), context(), lookups({ aheadBy: () => 0 }))).toEqual({ action: "keep", reason: "contained" });
-  expect(keep(facts(), context(), lookups({ aheadBy: () => 3 }))).toEqual({ action: "keep", reason: "unmerged" });
+  expect(keep(facts(), context(), lookups({ aheadBy: () => 0 }))).toEqual({ action: "keep", reason: "contained", aheadBy: 0 });
+  expect(keep(facts(), context(), lookups({ aheadBy: () => 3 }))).toEqual({ action: "keep", reason: "unmerged", aheadBy: 3 });
   expect(keep(facts(), context(), lookups({ aheadBy: () => null }))).toEqual({ action: "keep", reason: "unread" });
 });
 
@@ -62,6 +62,7 @@ else if(a[0]==='api'&&a[1]==='graphql'){
   const query=a.find(value=>value.startsWith('query='));
   const page=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
   if(query.includes('pullRequests(states:OPEN'))say({data:{repository:{pullRequests:page(s.openBases.map(baseRefName=>({baseRefName})))}}});
+  else if(query.includes('ref(qualifiedName')){const base=a.find(value=>value.startsWith('base=')).slice(5);say({data:{repository:{ref:{branchProtectionRule:s.classic.includes(base)?{pattern:base}:null,rules:{nodes:s.deletionRule.includes(base)?[{type:'DELETION'}]:[]}},pullRequests:{totalCount:s.mergedInto[base]??0}}}});}
   else if(query.includes('pullRequests(baseRefName'))say({data:{repository:{pullRequests:{totalCount:s.mergedInto[a.find(value=>value.startsWith('base=')).slice(5)]??0}}}});
   else{
     // stale reports a branch at an older commit than it has, as a scan that raced a push would; ghosts are branches already deleted.
@@ -87,7 +88,7 @@ else if(a[0]==='api'&&a.includes('DELETE')){
   appendFileSync(file+'.deleted',name+'\\n');remote('update-ref','-d','refs/heads/'+name);
 }
 else if(a[0]==='pr'&&a[1]==='list'&&a.includes('--base'))say(s.prs[a[a.indexOf('--base')+1]+'^base']??[]);
-else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1], open=a[a.indexOf('--state')+1]==='open';say((s.prs[head]??[]).filter(pr=>!open||pr.state==='OPEN').map(pr=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:false})));}
+else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1], open=a[a.indexOf('--state')+1]==='open';say((s.prs[head]??[]).filter(pr=>!open||pr.state==='OPEN').map(({fork,...pr})=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:!!fork})));}
 else if(a[0]==='pr'&&a[1]==='close'){
   // closeFails: 'lands' closes it and still reports an error, as a lost response would; 'fails' only errors.
   const target=all().find(pr=>pr.number===Number(a[2]));
@@ -294,4 +295,36 @@ test("branch abandon treats a close that landed despite an error as closed, and 
   // The close's own error is reported, and nothing after it ran.
   expect(JSON.parse(failed.stdout)).toMatchObject({ completed: [], error: expect.stringContaining("closePullRequest") });
   expect(f.remoteHeads()).toEqual(["fix/stuck", "main"]);
+}, 40_000);
+
+test("prune deletes a branch whose name a fork's open PR shares, since deleting it leaves that PR open", () => {
+  const f = pruneFixture();
+  const shared = f.branch("fix/typo");
+  f.save({ "fix/typo": [{ number: 1, state: "MERGED", headRefOid: shared }, { number: 2, state: "OPEN", headRefOid: OLD, fork: true }] });
+  const result = f.run(["branch", "prune", "--apply"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).results).toEqual([{ name: "fix/typo", outcome: "deleted" }]);
+}, 40_000);
+
+test("branch abandon refuses protected, long-lived, doubly opened, and dirty branches before closing anything", () => {
+  const f = pruneFixture();
+  writeFileSync(path.join(f.root, ".git/reason.md"), "Superseded.\n");
+  const abandon = (name: string, head: string) => f.run(["branch", "abandon", name, head, "--body-file", ".git/reason.md", "--apply"]);
+  const guarded = f.branch("feat/guarded"), integration = f.branch("feat/integration"), twice = f.branch("feat/twice");
+  f.save({
+    "feat/guarded": [{ number: 1, state: "OPEN", headRefOid: guarded }],
+    "feat/integration": [{ number: 2, state: "OPEN", headRefOid: integration }],
+    "feat/twice": [{ number: 3, state: "OPEN", headRefOid: twice }, { number: 4, state: "OPEN", headRefOid: twice }],
+  }, { deletionRule: ["feat/guarded"], mergedInto: { "feat/integration": 3 } });
+  expect(abandon("feat/guarded", guarded).stderr).toContain("protected from deletion");
+  expect(abandon("feat/integration", integration).stderr).toContain("long-lived branch");
+  expect(abandon("feat/twice", twice).stderr).toContain("heads 2 open PRs");
+  expect(existsSync(f.stateFile + ".comment")).toBe(false);
+
+  f.save({});
+  f.git(["switch", "-q", "feat/guarded"]); writeFileSync(path.join(f.root, "tracked"), "unsaved edit\n");
+  const dirty = f.run(["branch", "abandon", "feat/guarded", guarded, "--apply"]);
+  expect(dirty.status).toBe(1); expect(dirty.stderr).toContain("local changes");
+  expect(readFileSync(path.join(f.root, "tracked"), "utf8")).toBe("unsaved edit\n");
+  expect(f.remoteHeads()).toEqual(["feat/guarded", "feat/integration", "feat/twice", "main"]);
 }, 40_000);

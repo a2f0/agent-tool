@@ -34,7 +34,8 @@ export interface PruneContext { defaultBranch: string; exempt: string[]; openPrB
 export type KeepReason = "default" | "exempt" | "protected" | "nonconforming" | "open-pr" | "pr-base" | "shared" | "moved" | "contained" | "unmerged" | "unread";
 /** Why a branch can go: a PR at its tip merged or closed, so GitHub keeps its commits on the PR, which can restore it. */
 export type PruneReason = "merged" | "closed";
-export type Verdict = { action: "keep"; reason: KeepReason } | { action: "delete"; reason: PruneReason; pr: BranchPr };
+/** A kept branch compared with the default branch carries `aheadBy`, the commits the default branch lacks. */
+export type Verdict = { action: "keep"; reason: KeepReason; aheadBy?: number } | { action: "delete"; reason: PruneReason; pr: BranchPr };
 
 /** Reads only some branches need, made lazily; null when GitHub could not answer. */
 export interface BranchLookups {
@@ -67,7 +68,7 @@ export function classifyBranch(branch: BranchFacts, context: PruneContext, looku
   if (branch.prs.length) return keep("moved");
   const ahead = lookups.aheadBy();
   if (ahead === null) return keep("unread");
-  return keep(ahead === 0 ? "contained" : "unmerged");
+  return { action: "keep", reason: ahead === 0 ? "contained" : "unmerged", aheadBy: ahead };
 }
 
 interface RefNode {
@@ -81,6 +82,7 @@ interface RepositoryRefs { deleteBranchOnMerge: boolean; defaultBranchRef: { nam
 
 const REFS_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){deleteBranchOnMerge defaultBranchRef{name target{oid}} refs(refPrefix:"refs/heads/",first:50,after:$cursor){nodes{name branchProtectionRule{pattern} rules(first:50){nodes{type}} target{oid ... on Commit{committedDate}} associatedPullRequests(first:20,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number state headRefOid url isCrossRepository}}} pageInfo{hasNextPage endCursor}}}}`;
 const MERGED_INTO_QUERY = `query($owner:String!,$name:String!,$base:String!){repository(owner:$owner,name:$name){pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
+const BRANCH_GUARDS_QUERY = `query($owner:String!,$name:String!,$ref:String!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){branchProtectionRule{pattern} rules(first:50){nodes{type}}} pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
 const OPEN_BASES_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){nodes{baseRefName} pageInfo{hasNextPage endCursor}}}}`;
 
 /** Every node of a paginated GraphQL connection. */
@@ -118,15 +120,13 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
       prs: ref.associatedPullRequests.nodes.filter(pr => !pr.isCrossRepository).map(({ number, state, headRefOid, url }) => ({ number, state, headRefOid, url })),
       prsComplete: ref.associatedPullRequests.totalCount <= ref.associatedPullRequests.nodes.length,
     };
-    let aheadBy: number | undefined;
     // A read GitHub refuses, such as comparing unrelated histories, leaves that one branch `unread`.
     const verdict = classifyBranch(facts, context, {
       aheadBy: () => {
         try {
           const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}`, "--jq", "{ahead_by: .ahead_by}"]);
-          aheadBy = typeof compare.ahead_by === "number" ? compare.ahead_by : undefined;
-        } catch { aheadBy = undefined; }
-        return aheadBy ?? null;
+          return typeof compare.ahead_by === "number" ? compare.ahead_by : null;
+        } catch { return null; }
       },
       mergedInto: () => {
         try {
@@ -135,7 +135,7 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
         } catch { return null; }
       },
     });
-    return [{ name: facts.name, oid: facts.oid, committedDate: facts.committedDate, action: verdict.action, reason: verdict.reason, pr: verdict.action === "delete" ? verdict.pr : facts.prs[0] ?? null, ...(aheadBy === undefined ? {} : { aheadBy }) }];
+    return [{ name: facts.name, oid: facts.oid, committedDate: facts.committedDate, action: verdict.action, reason: verdict.reason, pr: verdict.action === "delete" ? verdict.pr : facts.prs[0] ?? null, ...(verdict.action === "keep" && verdict.aheadBy !== undefined ? { aheadBy: verdict.aheadBy } : {}) }];
   });
   return { defaultBranch, deleteBranchOnMerge: meta.deleteBranchOnMerge, branches };
 }
@@ -168,10 +168,13 @@ export function pruneCommand(args: string[], conforms: (name: string) => boolean
 
 interface AbandonPr extends BranchPr { isCrossRepository: boolean }
 
-/** GitHub closes the open PRs from or into a branch it deletes, so check for them right before each deletion. */
+/**
+ * GitHub closes the open PRs from or into a branch it deletes, so check for them right before each
+ * deletion. `--head` also matches forks' branches of the same name, whose PRs this deletion leaves open.
+ */
 function assertNoOpenPrs(repo: string, name: string): void {
   const open = [
-    ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number", "--limit", "100"]),
+    ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository),
     ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]),
   ];
   assert(!open.length, `Open PR ${open.map(pr => `#${pr.number}`).join(", ")} would close with ${name}; not deleting it.`);
@@ -213,6 +216,11 @@ export function abandonCommand(args: string[], invoked: string): number {
   // GitHub closes the open PRs into a branch it deletes, and they may be other sessions' work.
   const stacked = json<{ number: number }[]>(["pr", "list", "-R", repo.nameWithOwner, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]);
   assert(!stacked.length, `Branch ${name} is the base of open PR ${stacked.map(entry => `#${entry.number}`).join(", ")}; deleting it would close them, so retarget or finish them first.`);
+  // Refuse before closing anything: GitHub would reject deleting a protected branch, and a branch PRs merged into is long-lived.
+  const [owner, repoName] = repo.nameWithOwner.split("/") as [string, string];
+  const facts = graphql<{ repository: { ref: { branchProtectionRule: unknown; rules: { nodes: { type: string }[] } | null } | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
+  assert(!facts.ref?.branchProtectionRule && !(facts.ref?.rules?.nodes ?? []).some(rule => rule.type === "DELETION"), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
+  assert(!facts.pullRequests.totalCount, `PRs have merged into ${name}, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const body = bodyFile === undefined ? undefined : readFileSync(path.resolve(invoked, bodyFile), "utf8").trim();
   assert(!pr || body, `Closing PR #${pr?.number} needs --body-file saying why, such as the change that superseded it.`);
   const url = resolveRepositoryGitUrl(repo.nameWithOwner);

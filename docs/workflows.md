@@ -562,7 +562,9 @@ decides nothing. When the budget runs out the command fails with GitHub's last
 error and the number of attempts; rerun it once GitHub is reachable. Mutations
 are never repeated blindly: `branch push` pushes once; `pr merge` sends its
 mutation once and, when it fails, reads the PR's state again to say whether it
-merged anyway (`MERGED` means do not merge again); replies, thread resolution,
+merged anyway (`MERGED` means do not merge again); `branch abandon` closes its
+PR once and, when that fails, reads the PR again, counting it closed only when
+GitHub reports it closed at the abandoned head; replies, thread resolution,
 run cancellation, and `pr open` are sent once and can be rerun.
 The REST deletion of a remote branch, by `repo cleanup`, `branch prune`, and
 `branch abandon`, is the one mutation retried, only after rechecking it, as
@@ -760,11 +762,13 @@ agent-tool branch prune --apply
 
 Sessions working in parallel sometimes make the same change: one ships it, and
 the other's branch, pushed or not and with or without a PR, leads nowhere.
-`branch abandon` retires such a branch at the head its owner names. It refuses
-the default and `branch.exempt` branches, a head that a PR merged (`repo
-cleanup` prunes that), a branch heading more than one open PR, the base of an
-open PR (GitHub would close that PR, which may be another session's work), and
-an open PR, GitHub branch, or checked-out branch at any other commit. An open PR
+`branch abandon` retires such a branch at the head its owner names. It refuses,
+before changing anything, the default and `branch.exempt` branches, a protected
+branch, a branch PRs have merged into (a long-lived branch), a head that a PR
+merged (`repo cleanup` prunes that), a branch heading more than one open PR,
+the base of an open PR (GitHub would close that PR, which may be another
+session's work), and an open PR, GitHub branch, or checked-out branch at any
+other commit. An open PR
 needs `--body-file`, which becomes its closing comment, so whoever finds the PR
 later learns what superseded it. With `--apply` it closes that PR, deletes the
 GitHub branch, and, when the checkout has the branch checked out (clean and at
