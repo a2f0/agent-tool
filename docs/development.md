@@ -60,7 +60,8 @@ its layers. A test asserts the real configuration passes.
    `graph/config.ts`. They
    import nothing above themselves.
 2. Configuration: `config.ts`, which parses `agent-tool.json` from the primitive
-   schemas.
+   schemas, and `userConfig.ts`, which reads the per-user
+   `~/.config/agent-tool/config.json`.
 3. Domains: `bun/`, `ci/`, `commands/`, `dependencies/`, `deslop/`, `graph/`, `images/`, `perf/`,
    `permissions/`, `pr/`, `processes/`, `release/`, `review/`, `screenshots/`,
    `seo/`, `skills/`, `space/`, `stateMachines/`, `version/`, and `harnesses.ts`.
@@ -96,7 +97,10 @@ A test that spawns Git, Bun, or the CLI states its own timeout after its body
 few spawns outlast the default; pure tests keep it.
 The bounded command retains the complete test scope and every assertion; plain
 `bun test` still runs the same suite serially. Keep each test file independent
-of the others, with its own temporary directories and stubs.
+of the others, with its own temporary directories and stubs. `bunfig.toml`
+preloads `scripts/testing/isolateUserConfig.ts`, so no test reads the
+developer's own user configuration, which may disable reviewers; the compiled
+smoke sets the same isolation itself.
 
 Build regenerates `src/skills/bundled.ts`; commit it with canonical skill changes.
 After running `bun run generate`, the same six checks can run together with

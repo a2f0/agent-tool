@@ -8,13 +8,14 @@ import { type OffloadDiffBuilder, spawnAgyReview } from "./review/solicitAgyRevi
 import { spawnClaudeReview } from "./review/solicitClaudeCodeReview";
 import { spawnCodexReview } from "./review/solicitCodexReview";
 import { spawnOpencodeReview } from "./review/solicitOpencodeReview";
+import { assertReviewerEnabled, type ReviewerName } from "./userConfig";
 
 export interface HarnessReviewOptions extends ReviewSpawnOptions {
   readonly offload?: OffloadDiffBuilder;
 }
 
 export interface Harness {
-  name: "agy" | "claude" | "codex" | "opencode";
+  name: ReviewerName;
   executable: string;
   skillDirectory: string;
   defaultEffort: ReviewEffort;
@@ -117,6 +118,7 @@ export async function review(
   modelOverride?: string,
 ): Promise<number> {
   const harness = harnessNamed(name);
+  assertReviewerEnabled(harness.name);
   const effort = resolveReviewEffort(effortArg, harness.defaultEffort);
   if (modelOverride !== undefined && !isValidReviewModel(harness.name, modelOverride)) {
     const detail =

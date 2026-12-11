@@ -9,7 +9,8 @@ const temporary = mkdtempSync(path.join(tmpdir(), "agent-tool-smoke-"));
 const repository = path.join(temporary, "repo");
 const tools = path.join(temporary, "tools");
 mkdirSync(repository); mkdirSync(tools);
-const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
+// XDG_CONFIG_HOME names a directory nothing creates, so the operator's own user config never disables a reviewer here.
+const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, XDG_CONFIG_HOME: path.join(temporary, "config"), AGENT_TOOL_USER_CONFIG: undefined, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
 function git(...args: string[]): string {
   return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], { cwd: repository, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
@@ -60,6 +61,11 @@ try {
     assert.ok(snapshot);
     assert.equal(existsSync(snapshot!), false, "review snapshot cleaned up");
   }
+  const userConfig = path.join(temporary, "user-config.json");
+  writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { disabled: ["codex"] } }));
+  const disabled = spawnSync(binary, ["review", "codex", "--base", "main"], { cwd: repository, env: { ...env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 });
+  assert.equal(disabled.status, 1);
+  assert.match(disabled.stderr, /Reviewer 'codex' is disabled/);
   assert.equal(run("review", "unknown", "--base", "main").status, 1);
   assert.equal(run("review", "claude", "--base").status, 1);
   assert.equal(run("review", "claude", "--base", "-invalid").status, 1);
