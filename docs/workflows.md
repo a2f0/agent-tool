@@ -772,8 +772,10 @@ other commit. An open PR
 needs `--body-file`, which becomes its closing comment, so whoever finds the PR
 later learns what superseded it. With `--apply` it closes that PR, deletes the
 GitHub branch, and, when the checkout has the branch checked out (clean and at
-the head), switches to the updated default branch as cleanup does; it then
-deletes a local branch at the head. A local branch with further commits
+the head), switches to the updated default branch first, as cleanup does, so a
+switch that cannot happen (the default branch checked out in another worktree,
+or a diverged local default) stops it before anything on GitHub changes; it
+then deletes a local branch at the head. A local branch with further commits
 (`localBranch: "moved"`) or checked out in another worktree (`"elsewhere"`,
 naming the `worktree`) is kept. The result is JSON naming the `completed`
 steps, as for cleanup. Its `--apply` belongs to the `release` class in
@@ -805,7 +807,9 @@ transit, it refuses one that an open PR now comes from or targets, since GitHub
 would close that PR. A failed deletion is reported for that branch and
 makes the command exit 1. The report also gives `deleteBranchOnMerge`,
 GitHub's setting that deletes a merged PR's branch on its own. Prune changes no
-local branch, and its `--apply` is in the `share` class, like cleanup's.
+local branch. Its `--apply` belongs to the `release` class: unlike cleanup,
+which acts on the one PR its caller merged, it deletes branches across the
+repository, whoever owns them.
 
 ## Process teardown
 

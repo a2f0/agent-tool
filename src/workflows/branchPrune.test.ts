@@ -76,7 +76,7 @@ else if(a[0]==='api'&&a[1]==='graphql'){
   }
 }
 else if(a[0]==='api'&&a.some(value=>value.includes('/compare/'))){
-  const [base,head]=a.find(value=>value.includes('/compare/')).split('/compare/')[1].split('...');
+  const [base,head]=a.find(value=>value.includes('/compare/')).split('/compare/')[1].split('?')[0].split('...');
   if(s.unrelated.includes(head)){console.error('gh: No common ancestor between main and '+head+'. (HTTP 404)');process.exit(1);}
   say({ahead_by:Number(remote('rev-list','--count',base+'..'+head))});
 }
@@ -122,7 +122,7 @@ function pruneFixture() {
     git(["push", "-q", "origin", name]); const oid = git(["rev-parse", "HEAD"]); git(["switch", "-q", "main"]); return oid;
   };
   const remoteHeads = () => git(["ls-remote", "--heads", "origin"]).split("\n").filter(Boolean).map(line => line.split("\trefs/heads/")[1]).sort();
-  const run = (args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env: { ...env, PATH: bin + path.delimiter + process.env.PATH, API_STATE: stateFile }, encoding: "utf8", timeout: 20_000 });
+  const run = (args: string[], cwd = root) => spawnSync(process.execPath, [cli, ...args], { cwd, env: { ...env, PATH: bin + path.delimiter + process.env.PATH, API_STATE: stateFile }, encoding: "utf8", timeout: 20_000 });
   return { root, git, save, branch, remoteHeads, run, stateFile };
 }
 
@@ -194,7 +194,7 @@ test("branch abandon closes the open PR with its reason, deletes both refs, and 
 
   const applied = f.run(["branch", "abandon", "fix/duplicate", work, "--body-file", ".git/reason.md", "--apply"]);
   expect(applied.status).toBe(0);
-  expect(JSON.parse(applied.stdout).completed).toEqual(["closed-pr", "deleted-remote-branch", "updated-default", "deleted-local-branch"]);
+  expect(JSON.parse(applied.stdout).completed).toEqual(["updated-default", "closed-pr", "deleted-remote-branch", "deleted-local-branch"]);
   expect(readFileSync(f.stateFile + ".comment", "utf8")).toBe("Superseded by #8, which shipped the same fix.");
   expect(f.git(["branch", "--show-current"])).toBe("main"); expect(f.git(["branch", "--list", "fix/duplicate"])).toBe("");
   expect(f.remoteHeads()).toEqual(["main"]);
@@ -327,4 +327,19 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   expect(dirty.status).toBe(1); expect(dirty.stderr).toContain("local changes");
   expect(readFileSync(path.join(f.root, "tracked"), "utf8")).toBe("unsaved edit\n");
   expect(f.remoteHeads()).toEqual(["feat/guarded", "feat/integration", "feat/twice", "main"]);
+}, 40_000);
+
+test("branch abandon in a linked worktree stops before GitHub changes when it cannot leave the branch", () => {
+  const f = pruneFixture();
+  const work = f.branch("fix/linked");
+  f.save({ "fix/linked": [{ number: 5, state: "OPEN", headRefOid: work }] });
+  writeFileSync(path.join(f.root, ".git/reason.md"), "Superseded.\n");
+  const linked = path.join(f.root, ".git/linked");
+  f.git(["worktree", "add", "-q", linked, "fix/linked"]);
+  // main is checked out in the main worktree, so this one cannot switch to it.
+  const result = f.run(["branch", "abandon", "fix/linked", work, "--body-file", path.join(f.root, ".git/reason.md"), "--apply"], linked);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ completed: [], error: expect.stringContaining("git switch failed") });
+  expect(existsSync(f.stateFile + ".comment")).toBe(false);
+  expect(f.remoteHeads()).toEqual(["fix/linked", "main"]);
 }, 40_000);

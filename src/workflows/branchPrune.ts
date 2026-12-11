@@ -124,7 +124,8 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
     const verdict = classifyBranch(facts, context, {
       aheadBy: () => {
         try {
-          const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}`, "--jq", "{ahead_by: .ahead_by}"]);
+          // One commit per page: only the count is read, not the commit and file lists.
+          const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}?per_page=1`, "--jq", "{ahead_by: .ahead_by}"]);
           return typeof compare.ahead_by === "number" ? compare.ahead_by : null;
         } catch { return null; }
       },
@@ -209,6 +210,7 @@ export function abandonCommand(args: string[], invoked: string): number {
   const prs = json<AbandonPr[]>(["pr", "list", "-R", repo.nameWithOwner, "--head", name, "--state", "all", "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository);
   const merged = prs.find(pr => pr.state === "MERGED" && pr.headRefOid === expected);
   assert(!merged, `PR #${merged?.number} merged ${expected}; prune it with repo cleanup instead.`);
+  assert(prs.filter(pr => pr.state === "MERGED").length <= 1, `More than one PR from ${name} merged, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const open = prs.filter(pr => pr.state === "OPEN");
   assert(open.length <= 1, `Branch ${name} heads ${open.length} open PRs; close them by hand.`);
   const pr = open[0];
@@ -239,10 +241,11 @@ export function abandonCommand(args: string[], invoked: string): number {
   if (!apply) { output({ ...plan, applied: false }); return 0; }
   const completed: string[] = [];
   try {
+    // Leave the branch first, as cleanup does: a switch that cannot happen stops abandon before GitHub changes.
+    if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
     if (pr) { closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
     if (remoteBranchHead(url, name)) assertNoOpenPrs(repo.nameWithOwner, name);
     if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPrs(repo.nameWithOwner, name))) completed.push("deleted-remote-branch");
-    if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
     if (localBranch === "delete") { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
     output({ ...plan, applied: true, completed }); return 0;
   } catch (error) { output({ ...plan, applied: true, completed, error: (error as Error).message }); return 1; }

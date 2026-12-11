@@ -6,7 +6,7 @@
 export const CLASSES = {
   read: { decision: "allow", description: "Reads local or GitHub state without changing it." },
   local: { decision: "allow", description: "Changes only this checkout: files, local branches, lockfile installs, and versions of declared or already-resolved dependencies." },
-  share: { decision: "allow", description: "Publishes work for review without changing a shared branch: pushes a feature branch, opens a PR, answers review threads, or prunes a feature branch whose PR merged or closed at its tip." },
+  share: { decision: "allow", description: "Publishes work for review without changing a shared branch: pushes a feature branch, opens a PR, answers review threads, or prunes a merged PR's feature branch." },
   release: { decision: "ask", description: "Merges into a shared branch, publishes a package, or deletes remote state." },
   intake: { decision: "ask", description: "Brings new third-party code into the repository." },
   policy: { decision: "ask", description: "Changes the permissions agents run with." },
@@ -32,8 +32,10 @@ export const CATALOG: CatalogEntry[] = [
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
   { command: "repo cleanup", class: "read", applyClass: "share" },
-  // Prune deletes only feature branches whose PR merged or closed at their tip, which the PR can restore.
-  { command: "branch prune", class: "read", applyClass: "share" },
+  // Prune reaches every branch in the repository, whoever owns it, including a closed PR's branch
+  // someone may reopen and a long-lived branch with no naming policy to mark it; each PR can restore
+  // its branch, but its --apply asks.
+  { command: "branch prune", class: "read", applyClass: "release" },
   // Abandon closes an open PR and can delete commits no PR holds, so its --apply asks.
   { command: "branch abandon", class: "read", applyClass: "release" },
   { command: "bun add", class: "intake" },
