@@ -32,8 +32,7 @@ export const CATALOG: CatalogEntry[] = [
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
   { command: "repo cleanup", class: "read", applyClass: "share" },
-  // Prune deletes only branches whose PR merged or closed at their tip, which the PR can restore,
-  // or that hold nothing the default branch lacks, so no work is lost.
+  // Prune deletes only feature branches whose PR merged or closed at their tip, which the PR can restore.
   { command: "branch prune", class: "read", applyClass: "share" },
   // Abandon closes an open PR and can delete commits no PR holds, so its --apply asks.
   { command: "branch abandon", class: "read", applyClass: "release" },

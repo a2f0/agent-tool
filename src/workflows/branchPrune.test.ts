@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type BranchFacts, type BranchPr, classifyBranch, type PruneContext } from "./branchPrune";
@@ -10,18 +10,19 @@ const OLD = "b".repeat(40);
 const pr = (number: number, state: string, headRefOid = TIP): BranchPr => ({ number, state, headRefOid, url: `https://github.com/o/r/pull/${number}` });
 const facts = (overrides: Partial<BranchFacts> = {}): BranchFacts => ({ name: "feat/work", oid: TIP, committedDate: null, protected: false, prs: [], prsComplete: true, ...overrides });
 const context = (overrides: Partial<PruneContext> = {}): PruneContext => ({ defaultBranch: "main", exempt: ["main"], openPrBases: new Set(), ...overrides });
-const never = () => { throw new Error("compared a branch that something else decides"); };
+const never = () => { throw new Error("asked GitHub about a branch that something else decides"); };
+const lookups = (overrides: { aheadBy?: () => number | null; mergedInto?: () => boolean | null } = {}) => ({ aheadBy: never, mergedInto: never, ...overrides });
 
-test("prune deletes a branch only when its last PR ended at the tip or it holds nothing unmerged", () => {
-  expect(classifyBranch(facts({ prs: [pr(2, "MERGED")] }), context(), never)).toEqual({ action: "delete", reason: "merged", pr: pr(2, "MERGED") });
-  expect(classifyBranch(facts({ prs: [pr(3, "CLOSED")] }), context(), never)).toEqual({ action: "delete", reason: "closed", pr: pr(3, "CLOSED") });
+test("prune deletes a branch only when a PR at its tip merged or closed and nothing merged into it", () => {
+  const feature = lookups({ mergedInto: () => false });
+  expect(classifyBranch(facts({ prs: [pr(2, "MERGED")] }), context(), feature)).toEqual({ action: "delete", reason: "merged", pr: pr(2, "MERGED") });
+  expect(classifyBranch(facts({ prs: [pr(3, "CLOSED")] }), context(), feature)).toEqual({ action: "delete", reason: "closed", pr: pr(3, "CLOSED") });
   // A merged PR at the tip wins over an earlier closed one.
-  expect(classifyBranch(facts({ prs: [pr(4, "CLOSED"), pr(3, "MERGED")] }), context(), never)).toMatchObject({ action: "delete", reason: "merged", pr: { number: 3 } });
-  expect(classifyBranch(facts(), context(), () => 0)).toEqual({ action: "delete", reason: "contained", pr: null });
+  expect(classifyBranch(facts({ prs: [pr(4, "CLOSED"), pr(3, "MERGED")] }), context(), feature)).toMatchObject({ action: "delete", reason: "merged", pr: { number: 3 } });
 });
 
-test("prune keeps shared, protected, open, moved, unmerged, and unread branches", () => {
-  const keep = (branch: BranchFacts, given: PruneContext = context(), aheadBy: () => number | null = never) => classifyBranch(branch, given, aheadBy);
+test("prune keeps shared, protected, open, moved, contained, unmerged, and unread branches", () => {
+  const keep = (branch: BranchFacts, given: PruneContext = context(), asked = lookups()) => classifyBranch(branch, given, asked);
   expect(keep(facts({ name: "main", prs: [pr(1, "MERGED")] }))).toEqual({ action: "keep", reason: "default" });
   expect(keep(facts({ name: "staging", prs: [pr(1, "MERGED")] }), context({ exempt: ["main", "staging"] }))).toEqual({ action: "keep", reason: "exempt" });
   expect(keep(facts({ protected: true, prs: [pr(1, "MERGED")] }))).toEqual({ action: "keep", reason: "protected" });
@@ -29,12 +30,16 @@ test("prune keeps shared, protected, open, moved, unmerged, and unread branches"
   // Deleting the base of an open PR would close that PR.
   expect(keep(facts({ prs: [pr(1, "MERGED")] }), context({ openPrBases: new Set(["feat/work"]) }))).toEqual({ action: "keep", reason: "pr-base" });
   expect(keep(facts({ prs: [pr(1, "MERGED")], prsComplete: false }))).toEqual({ action: "keep", reason: "unread" });
-  // A branch that merged more than once is long-lived, like a staging branch nobody listed as exempt.
+  // A branch that merged more than once, or that PRs merged into, is long-lived, like a staging branch nobody listed as exempt.
   expect(keep(facts({ prs: [pr(9, "MERGED"), pr(8, "MERGED", OLD)] }))).toEqual({ action: "keep", reason: "shared" });
+  expect(keep(facts({ prs: [pr(9, "MERGED")] }), context(), lookups({ mergedInto: () => true }))).toEqual({ action: "keep", reason: "shared" });
+  expect(keep(facts({ prs: [pr(9, "CLOSED")] }), context(), lookups({ mergedInto: () => null }))).toEqual({ action: "keep", reason: "unread" });
   // Commits pushed after the PR closed are work no PR holds.
   expect(keep(facts({ prs: [pr(6, "CLOSED", OLD)] }))).toEqual({ action: "keep", reason: "moved" });
-  expect(keep(facts(), context(), () => 3)).toEqual({ action: "keep", reason: "unmerged" });
-  expect(keep(facts(), context(), () => null)).toEqual({ action: "keep", reason: "unread" });
+  // A branch with no PR and nothing new may be a deploy branch updated by direct pushes.
+  expect(keep(facts(), context(), lookups({ aheadBy: () => 0 }))).toEqual({ action: "keep", reason: "contained" });
+  expect(keep(facts(), context(), lookups({ aheadBy: () => 3 }))).toEqual({ action: "keep", reason: "unmerged" });
+  expect(keep(facts(), context(), lookups({ aheadBy: () => null }))).toEqual({ action: "keep", reason: "unread" });
 });
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
@@ -55,17 +60,29 @@ else if(a[0]==='api'&&a[1]==='graphql'){
   const query=a.find(value=>value.startsWith('query='));
   const page=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
   if(query.includes('pullRequests(states:OPEN'))say({data:{repository:{pullRequests:page(s.openBases.map(baseRefName=>({baseRefName})))}}});
+  else if(query.includes('pullRequests(baseRefName'))say({data:{repository:{pullRequests:{totalCount:s.mergedInto[a.find(value=>value.startsWith('base=')).slice(5)]??0}}}});
   else{
-    const refs=remote('for-each-ref','refs/heads','--format=%(refname:lstrip=2) %(objectname) %(committerdate:iso-strict)').split('\\n').filter(Boolean).map(line=>{
-      const [name,oid,committedDate]=line.split(' '), prs=(s.prs[name]??[]).map(pr=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:false})).reverse();
-      return {name,branchProtectionRule:null,rules:{nodes:[]},target:{oid,committedDate},associatedPullRequests:{totalCount:prs.length,nodes:prs}};
+    // stale reports a branch at an older commit than it has, as a scan that raced a push would; ghosts are branches already deleted.
+    const listed=remote('for-each-ref','refs/heads','--format=%(refname:lstrip=2) %(objectname) %(committerdate:iso-strict)').split('\\n').filter(Boolean).map(line=>line.split(' '));
+    const refs=[...listed,...s.ghosts.map(([name,oid])=>[name,oid,null])].sort((x,y)=>x[0]<y[0]?-1:1).map(([name,oid,committedDate])=>{
+      const prs=(s.prs[name]??[]).map(pr=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:false})).reverse();
+      return {name,branchProtectionRule:null,rules:{nodes:[]},target:{oid:s.stale[name]??oid,committedDate},associatedPullRequests:{totalCount:prs.length,nodes:prs}};
     });
     say({data:{repository:{deleteBranchOnMerge:false,defaultBranchRef:{name:'main',target:{oid:remote('rev-parse','refs/heads/main')}},refs:page(refs)}}});
   }
 }
-else if(a[0]==='api'&&a.some(value=>value.includes('/compare/'))){const [base,head]=a.find(value=>value.includes('/compare/')).split('/compare/')[1].split('...');say({ahead_by:Number(remote('rev-list','--count',base+'..'+head))});}
-else if(a[0]==='api'&&a.includes('DELETE')){const name=decodeURIComponent(a.find(value=>value.includes('/git/refs/heads/')).split('/git/refs/heads/')[1]);appendFileSync(file+'.deleted',name+'\\n');remote('update-ref','-d','refs/heads/'+name);}
-else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1];say((s.prs[head]??[]).map(pr=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:false})));}
+else if(a[0]==='api'&&a.some(value=>value.includes('/compare/'))){
+  const [base,head]=a.find(value=>value.includes('/compare/')).split('/compare/')[1].split('...');
+  if(s.unrelated.includes(head)){console.error('gh: No common ancestor between main and '+head+'. (HTTP 404)');process.exit(1);}
+  say({ahead_by:Number(remote('rev-list','--count',base+'..'+head))});
+}
+else if(a[0]==='api'&&a.includes('DELETE')){
+  const name=decodeURIComponent(a.find(value=>value.includes('/git/refs/heads/')).split('/git/refs/heads/')[1]);
+  if(s.undeletable.includes(name)){console.error('gh: Cannot delete this protected branch (HTTP 422)');process.exit(1);}
+  appendFileSync(file+'.deleted',name+'\\n');remote('update-ref','-d','refs/heads/'+name);
+}
+else if(a[0]==='pr'&&a[1]==='list'&&a.includes('--base'))say(s.prs[a[a.indexOf('--base')+1]+'^base']??[]);
+else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1], open=a[a.indexOf('--state')+1]==='open';say((s.prs[head]??[]).filter(pr=>!open||pr.state==='OPEN').map(pr=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:false})));}
 else if(a[0]==='pr'&&a[1]==='close'){const target=all().find(pr=>pr.number===Number(a[2]));s.prs[target.head].find(pr=>pr.number===target.number).state='CLOSED';writeFileSync(file,JSON.stringify(s));writeFileSync(file+'.comment',a[a.indexOf('--comment')+1]);}
 else if(a[0]==='pr'&&a[1]==='view'){const target=all().find(pr=>pr.number===Number(a[2]));say({state:target.state,headRefOid:target.headRefOid});}
 else{console.error('unexpected gh call '+a.join(' '));process.exit(1);}
@@ -81,7 +98,9 @@ function pruneFixture() {
   const remote = path.join(root, ".git/remote.git"); git(["init", "--bare", remote]); git(["remote", "add", "origin", remote]); git(["push", "-q", "origin", "main"]);
   const bin = path.join(root, ".git/bin"); mkdirSync(bin); writeFileSync(path.join(bin, "gh"), GH); chmodSync(path.join(bin, "gh"), 0o755);
   const stateFile = path.join(root, ".git/api-state.json");
-  const save = (prs: Record<string, Array<{ number: number; state: string; headRefOid: string }>>, openBases: string[] = []) => writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases }));
+  /** PRs by head branch (`<branch>^base` lists open PRs into it), and what else GitHub reports. */
+  const save = (prs: Record<string, Array<{ number: number; state: string; headRefOid: string }>>, more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[] } = {}) =>
+    writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases: [], mergedInto: {}, stale: {}, ghosts: [], unrelated: [], undeletable: [], ...more }));
   save({});
   /** Commit on a new branch from main, push it, and return to main. */
   const branch = (name: string, commits = 1) => {
@@ -94,34 +113,57 @@ function pruneFixture() {
   return { root, git, save, branch, remoteHeads, run, stateFile };
 }
 
-test("branch prune previews, then deletes merged, closed, and contained branches and keeps the rest", () => {
+test("branch prune previews, then deletes only branches whose PR merged or closed at their tip", () => {
   const f = pruneFixture();
   const merged = f.branch("feat/merged"), closed = f.branch("feat/closed"), open = f.branch("feat/open"), base = f.branch("feat/base");
-  const moved = f.branch("feat/moved", 2), unmerged = f.branch("feat/unmerged");
-  f.git(["push", "-q", "origin", "main:refs/heads/feat/contained"]);
+  const moved = f.branch("feat/moved", 2), integration = f.branch("feat/integration"), unrelated = f.branch("feat/unrelated");
+  f.branch("feat/unmerged");
+  f.git(["push", "-q", "origin", "main:refs/heads/production"]);
   f.save({
     "feat/merged": [{ number: 1, state: "MERGED", headRefOid: merged }],
     "feat/closed": [{ number: 2, state: "CLOSED", headRefOid: closed }],
     "feat/open": [{ number: 3, state: "OPEN", headRefOid: open }],
     "feat/base": [{ number: 4, state: "MERGED", headRefOid: base }],
     "feat/moved": [{ number: 5, state: "CLOSED", headRefOid: f.git(["rev-parse", `${moved}^`]) }],
-  }, ["feat/base"]);
-  expect(unmerged).toMatch(/^[a-f0-9]{40}$/);
+    "feat/integration": [{ number: 6, state: "MERGED", headRefOid: integration }],
+  }, { openBases: ["feat/base"], mergedInto: { "feat/integration": 2 }, unrelated: [unrelated] });
   const preview = f.run(["branch", "prune"]);
   expect(preview.status).toBe(0);
   const report = JSON.parse(preview.stdout);
   expect(report).toMatchObject({ repo: "o/r", defaultBranch: "main", deleteBranchOnMerge: false, applied: false });
-  expect(Object.fromEntries(report.prune.map((branch: { name: string; reason: string }) => [branch.name, branch.reason]))).toEqual({ "feat/merged": "merged", "feat/closed": "closed", "feat/contained": "contained" });
-  expect(Object.fromEntries(report.keep.map((branch: { name: string; reason: string }) => [branch.name, branch.reason]))).toEqual({ main: "default", "feat/open": "open-pr", "feat/base": "pr-base", "feat/moved": "moved", "feat/unmerged": "unmerged" });
+  const reasons = (entries: Array<{ name: string; reason: string }>) => Object.fromEntries(entries.map(branch => [branch.name, branch.reason]));
+  expect(reasons(report.prune)).toEqual({ "feat/closed": "closed", "feat/merged": "merged" });
+  // A comparison GitHub refuses (unrelated histories) leaves that branch unread rather than failing the scan.
+  expect(reasons(report.keep)).toEqual({
+    main: "default", "feat/open": "open-pr", "feat/base": "pr-base", "feat/integration": "shared", "feat/moved": "moved",
+    production: "contained", "feat/unmerged": "unmerged", "feat/unrelated": "unread",
+  });
   expect(report.keep.find((branch: { name: string }) => branch.name === "feat/unmerged").aheadBy).toBe(1);
   expect(existsSync(f.stateFile + ".deleted")).toBe(false);
 
   const applied = f.run(["branch", "prune", "--apply"]);
   expect(applied.status).toBe(0);
-  expect(JSON.parse(applied.stdout).results).toEqual([
-    { name: "feat/closed", outcome: "deleted" }, { name: "feat/contained", outcome: "deleted" }, { name: "feat/merged", outcome: "deleted" },
+  expect(JSON.parse(applied.stdout).results).toEqual([{ name: "feat/closed", outcome: "deleted" }, { name: "feat/merged", outcome: "deleted" }]);
+  expect(f.remoteHeads()).toEqual(["feat/base", "feat/integration", "feat/moved", "feat/open", "feat/unmerged", "feat/unrelated", "main", "production"]);
+}, 40_000);
+
+test("branch prune skips a branch that moved or vanished after the scan and reports one it cannot delete", () => {
+  const f = pruneFixture();
+  const raced = f.branch("feat/raced", 2), locked = f.branch("feat/locked");
+  const scanned = f.git(["rev-parse", `${raced}^`]);
+  f.save({
+    "feat/raced": [{ number: 1, state: "MERGED", headRefOid: scanned }],
+    "feat/gone": [{ number: 2, state: "CLOSED", headRefOid: OLD }],
+    "feat/locked": [{ number: 3, state: "MERGED", headRefOid: locked }],
+  }, { stale: { "feat/raced": scanned }, ghosts: [["feat/gone", OLD]], undeletable: ["feat/locked"] });
+  const result = f.run(["branch", "prune", "--apply"]);
+  expect(result.status).toBe(1);
+  const results = JSON.parse(result.stdout).results as Array<{ name: string; outcome: string; error?: string }>;
+  expect(results.map(({ name, outcome }) => ({ name, outcome }))).toEqual([
+    { name: "feat/gone", outcome: "absent" }, { name: "feat/locked", outcome: "failed" }, { name: "feat/raced", outcome: "moved" },
   ]);
-  expect(f.remoteHeads()).toEqual(["feat/base", "feat/moved", "feat/open", "feat/unmerged", "main"]);
+  expect(results[1]!.error).toContain("HTTP 422");
+  expect(f.remoteHeads()).toEqual(["feat/locked", "feat/raced", "main"]);
 }, 40_000);
 
 test("branch abandon closes the open PR with its reason, deletes both refs, and returns to main", () => {
@@ -161,4 +203,29 @@ test("branch abandon deletes a pushed branch that never had a PR, and refuses mo
   expect(JSON.parse(applied.stdout)).toMatchObject({ closePr: null, switchToDefault: false, completed: ["deleted-remote-branch", "deleted-local-branch"] });
   expect(f.remoteHeads()).toEqual(["main"]); expect(f.git(["branch", "--list", "fix/never-opened"])).toBe("");
   for (const name of ["main", "-x"]) expect(f.run(["branch", "abandon", name, work, "--apply"]).status).toBe(1);
+}, 40_000);
+
+test("branch abandon refuses a base of open PRs and keeps a local branch with more work or in another worktree", () => {
+  const f = pruneFixture();
+  const stacked = f.branch("feat/stacked");
+  f.save({ "feat/stacked^base": [{ number: 11, state: "OPEN", headRefOid: OLD }] });
+  const refused = f.run(["branch", "abandon", "feat/stacked", stacked, "--apply"]);
+  expect(refused.status).toBe(1); expect(refused.stderr).toContain("base of open PR #11");
+  expect(f.remoteHeads()).toEqual(["feat/stacked", "main"]);
+
+  f.save({});
+  const ahead = f.branch("feat/ahead");
+  f.git(["switch", "-q", "feat/ahead"]); f.git(["commit", "-q", "--allow-empty", "-m", "feat: not pushed"]); f.git(["switch", "-q", "main"]);
+  const kept = f.run(["branch", "abandon", "feat/ahead", ahead, "--apply"]);
+  expect(kept.status).toBe(0);
+  expect(JSON.parse(kept.stdout)).toMatchObject({ localBranch: "moved", completed: ["deleted-remote-branch"] });
+  expect(f.git(["branch", "--list", "feat/ahead"])).not.toBe("");
+
+  const linked = path.join(f.root, ".git/linked");
+  f.git(["worktree", "add", "-q", linked, "feat/stacked"]);
+  const elsewhere = f.run(["branch", "abandon", "feat/stacked", stacked, "--apply"]);
+  expect(elsewhere.status).toBe(0);
+  expect(JSON.parse(elsewhere.stdout)).toMatchObject({ localBranch: "elsewhere", worktree: realpathSync(linked), completed: ["deleted-remote-branch"] });
+  expect(f.git(["rev-parse", "refs/heads/feat/stacked"])).toBe(stacked);
+  expect(f.remoteHeads()).toEqual(["main"]);
 }, 40_000);

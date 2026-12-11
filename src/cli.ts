@@ -51,7 +51,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   branch check [name...|--pre-push] | status
   branch create <name> [--base branch] [--remote origin]
   branch push <reviewed-head> [--remote origin]
-  branch prune [--apply]                GitHub branches whose PR merged or closed at their tip, or with nothing unmerged
+  branch prune [--apply]                Delete GitHub branches whose PR merged or closed at their tip
   branch abandon <branch> <head> [--body-file file] [--apply]  Close its open PR, delete it on GitHub and here
   commits check --range <range> [--exclude ref] [--exclude-remotes remote]
   commits check --message-file <file>    Commit-msg attribution and subject policy

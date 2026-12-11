@@ -142,8 +142,7 @@ with `--apply`: it closes the branch's open PR with that comment, deletes the
 branch on GitHub and here at exactly that head, and returns the checkout to the
 updated default branch. Report the abandoned branch and what superseded it.
 `agent-tool branch prune` lists branches earlier work left on GitHub, and with
-`--apply` deletes those whose PR merged or closed at their tip or that hold
-nothing the default branch lacks.
+`--apply` deletes those whose PR merged or closed at their tip.
 
 Before the final report, run `agent-tool teardown` in each repository this work
 touched. Stop what the work started (`teardown --apply`, `proc stop`), stop any

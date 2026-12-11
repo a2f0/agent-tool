@@ -762,40 +762,43 @@ Sessions working in parallel sometimes make the same change: one ships it, and
 the other's branch, pushed or not and with or without a PR, leads nowhere.
 `branch abandon` retires such a branch at the head its owner names. It refuses
 the default and `branch.exempt` branches, a head that a PR merged (`repo
-cleanup` prunes that), a branch heading more than one open PR, and an open PR,
-GitHub branch, or checked-out branch at any other commit. An open PR needs
-`--body-file`, which becomes its closing comment, so whoever finds the PR later
-learns what superseded it. With `--apply` it closes that PR, deletes the GitHub
-branch, and, when the checkout has the branch checked out (clean and at the
-head), switches to the updated default branch as cleanup does; it then deletes
-a local branch at the head and keeps one with further commits. The result is
-JSON naming the `completed` steps, as for cleanup. Its `--apply` belongs to the
-`release` class in [permissions](permissions.md), since it can delete commits no
-PR holds.
+cleanup` prunes that), a branch heading more than one open PR, the base of an
+open PR (GitHub would close that PR, which may be another session's work), and
+an open PR, GitHub branch, or checked-out branch at any other commit. An open PR
+needs `--body-file`, which becomes its closing comment, so whoever finds the PR
+later learns what superseded it. With `--apply` it closes that PR, deletes the
+GitHub branch, and, when the checkout has the branch checked out (clean and at
+the head), switches to the updated default branch as cleanup does; it then
+deletes a local branch at the head. A local branch with further commits
+(`localBranch: "moved"`) or checked out in another worktree (`"elsewhere"`,
+naming the `worktree`) is kept. The result is JSON naming the `completed`
+steps, as for cleanup. Its `--apply` belongs to the `release` class in
+[permissions](permissions.md), since it can delete commits no PR holds.
 
 `branch prune` finds what earlier work left behind. It reads every branch on
 GitHub with the same-repository PRs opened from it, and lists under `prune` the
-branches `--apply` deletes:
-
-- `merged` or `closed`: a PR at the branch's tip merged or closed, and none is
-  open. GitHub keeps those commits on the PR, whose page can restore the branch.
-- `contained`: no PR was opened from it, and it holds no commit the default
-  branch lacks.
+branches `--apply` deletes: those where a PR at the branch's tip `merged` or
+was `closed`, none is open, and no PR ever merged into the branch. GitHub keeps
+those commits on the PR, whose page can restore the branch.
 
 Under `keep` it lists the rest with a reason: the `default` branch, `exempt`
 branches, `protected` ones (classic protection, or a ruleset that forbids
 deletion), the head of an open PR (`open-pr`) or its base (`pr-base`, since
-deleting a base closes its PRs), a branch that merged more than once (`shared`,
-such as a `staging` branch missing from `branch.exempt`), commits pushed after
-its last PR (`moved`), commits on no PR and not on the default branch
-(`unmerged`, with `aheadBy`), and facts GitHub did not fully report
-(`unread`). Only an `unmerged` branch's owner can judge it: once its change is
+deleting a base closes its PRs), a long-lived branch (`shared`: it merged more
+than once or PRs merged into it, such as a `staging` branch missing from
+`branch.exempt`), commits pushed after its last PR (`moved`), no PR and nothing
+the default branch lacks (`contained`, which a deploy branch updated only by
+direct pushes can be), commits on no PR and not on the default branch
+(`unmerged`, with `aheadBy`), and facts GitHub did not fully report or a
+comparison it refused, such as of unrelated histories (`unread`). Only the
+owner of a `contained` or `unmerged` branch can judge it: once its change is
 known to be superseded, abandon it. Each deletion rereads the branch first and
-reports one that moved (`moved`) or disappeared (`absent`) without deleting it;
-a failed deletion is reported for that branch and makes the command exit 1. The
-report also gives `deleteBranchOnMerge`, GitHub's setting that deletes a merged
-PR's branch on its own. Prune changes no local branch, and its `--apply` is in
-the `share` class, like cleanup's.
+reports one that moved (`moved`) or disappeared (`absent`) without deleting
+it; before resending a deletion that failed in transit, it confirms no PR was
+opened from the branch. A failed deletion is reported for that branch and
+makes the command exit 1. The report also gives `deleteBranchOnMerge`,
+GitHub's setting that deletes a merged PR's branch on its own. Prune changes no
+local branch, and its `--apply` is in the `share` class, like cleanup's.
 
 ## Process teardown
 

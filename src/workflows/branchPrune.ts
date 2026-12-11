@@ -24,23 +24,26 @@ export interface PruneContext { defaultBranch: string; exempt: string[]; openPrB
 
 /**
  * Why a branch stays: the default or an exempt branch, protected, an open PR's head or base, a
- * long-lived branch that merged more than once (`shared`), commits pushed after its last PR
- * (`moved`), commits on no PR and not on the default branch (`unmerged`), or facts GitHub did not
- * fully report (`unread`).
+ * long-lived branch (`shared`: it merged more than once, or PRs merged into it), commits pushed
+ * after its last PR (`moved`), no PR and nothing the default branch lacks (`contained`, which a
+ * branch updated only by direct pushes, such as a deploy branch, can be), commits on no PR and
+ * not on the default branch (`unmerged`), or facts GitHub did not fully report (`unread`).
  */
-export type KeepReason = "default" | "exempt" | "protected" | "open-pr" | "pr-base" | "shared" | "moved" | "unmerged" | "unread";
-/**
- * Why a branch can go: its last PR merged or closed at the branch's tip (GitHub keeps those commits
- * on the PR, which can restore the branch), or it holds nothing the default branch lacks.
- */
-export type PruneReason = "merged" | "closed" | "contained";
-export type Verdict = { action: "keep"; reason: KeepReason } | { action: "delete"; reason: PruneReason; pr: BranchPr | null };
+export type KeepReason = "default" | "exempt" | "protected" | "open-pr" | "pr-base" | "shared" | "moved" | "contained" | "unmerged" | "unread";
+/** Why a branch can go: a PR at its tip merged or closed, so GitHub keeps its commits on the PR, which can restore it. */
+export type PruneReason = "merged" | "closed";
+export type Verdict = { action: "keep"; reason: KeepReason } | { action: "delete"; reason: PruneReason; pr: BranchPr };
 
-/**
- * Decide one branch. A branch with no PR is compared with the default branch only when
- * nothing else keeps it, so `aheadBy` (commits the default branch lacks) is read lazily.
- */
-export function classifyBranch(branch: BranchFacts, context: PruneContext, aheadBy: () => number | null): Verdict {
+/** Reads only some branches need, made lazily; null when GitHub could not answer. */
+export interface BranchLookups {
+  /** Commits the branch has that the default branch lacks. */
+  aheadBy(): number | null;
+  /** Whether a PR into this branch ever merged, which makes it an integration branch like `staging`. */
+  mergedInto(): boolean | null;
+}
+
+/** Decide one branch; `lookups` are asked only when nothing earlier decides it. */
+export function classifyBranch(branch: BranchFacts, context: PruneContext, lookups: BranchLookups): Verdict {
   const keep = (reason: KeepReason): Verdict => ({ action: "keep", reason });
   if (branch.name === context.defaultBranch) return keep("default");
   if (context.exempt.includes(branch.name)) return keep("exempt");
@@ -51,14 +54,17 @@ export function classifyBranch(branch: BranchFacts, context: PruneContext, ahead
   if (!branch.prsComplete) return keep("unread");
   if (branch.prs.filter(pr => pr.state === "MERGED").length > 1) return keep("shared");
   const atTip = branch.prs.filter(pr => pr.headRefOid === branch.oid);
-  const merged = atTip.find(pr => pr.state === "MERGED");
-  if (merged) return { action: "delete", reason: "merged", pr: merged };
-  const closed = atTip.find(pr => pr.state === "CLOSED");
-  if (closed) return { action: "delete", reason: "closed", pr: closed };
+  const ended = atTip.find(pr => pr.state === "MERGED") ?? atTip.find(pr => pr.state === "CLOSED");
+  if (ended) {
+    const integration = lookups.mergedInto();
+    if (integration === null) return keep("unread");
+    if (integration) return keep("shared");
+    return { action: "delete", reason: ended.state === "MERGED" ? "merged" : "closed", pr: ended };
+  }
   if (branch.prs.length) return keep("moved");
-  const ahead = aheadBy();
+  const ahead = lookups.aheadBy();
   if (ahead === null) return keep("unread");
-  return ahead === 0 ? { action: "delete", reason: "contained", pr: null } : keep("unmerged");
+  return keep(ahead === 0 ? "contained" : "unmerged");
 }
 
 interface RefNode {
@@ -71,6 +77,7 @@ interface RefNode {
 interface RepositoryRefs { deleteBranchOnMerge: boolean; defaultBranchRef: { name: string; target: { oid: string } } | null; refs: Page<RefNode> }
 
 const REFS_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){deleteBranchOnMerge defaultBranchRef{name target{oid}} refs(refPrefix:"refs/heads/",first:50,after:$cursor){nodes{name branchProtectionRule{pattern} rules(first:50){nodes{type}} target{oid ... on Commit{committedDate}} associatedPullRequests(first:20,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number state headRefOid url isCrossRepository}}} pageInfo{hasNextPage endCursor}}}}`;
+const MERGED_INTO_QUERY = `query($owner:String!,$name:String!,$base:String!){repository(owner:$owner,name:$name){pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
 const OPEN_BASES_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){nodes{baseRefName} pageInfo{hasNextPage endCursor}}}}`;
 
 /** Every node of a paginated GraphQL connection. */
@@ -109,10 +116,21 @@ export function scanBranches(repo: string, exempt: string[]): { defaultBranch: s
       prsComplete: ref.associatedPullRequests.totalCount <= ref.associatedPullRequests.nodes.length,
     };
     let aheadBy: number | undefined;
-    const verdict = classifyBranch(facts, context, () => {
-      const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}`, "--jq", "{ahead_by: .ahead_by}"]);
-      aheadBy = typeof compare.ahead_by === "number" ? compare.ahead_by : undefined;
-      return aheadBy ?? null;
+    // A read GitHub refuses, such as comparing unrelated histories, leaves that one branch `unread`.
+    const verdict = classifyBranch(facts, context, {
+      aheadBy: () => {
+        try {
+          const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}`, "--jq", "{ahead_by: .ahead_by}"]);
+          aheadBy = typeof compare.ahead_by === "number" ? compare.ahead_by : undefined;
+        } catch { aheadBy = undefined; }
+        return aheadBy ?? null;
+      },
+      mergedInto: () => {
+        try {
+          const count = graphql<{ repository: { pullRequests: { totalCount: unknown } } }>(MERGED_INTO_QUERY, { owner, name, base: facts.name }).repository.pullRequests.totalCount;
+          return typeof count === "number" ? count > 0 : null;
+        } catch { return null; }
+      },
     });
     return [{ name: facts.name, oid: facts.oid, committedDate: facts.committedDate, action: verdict.action, reason: verdict.reason, pr: verdict.action === "delete" ? verdict.pr : facts.prs[0] ?? null, ...(aheadBy === undefined ? {} : { aheadBy }) }];
   });
@@ -121,7 +139,7 @@ export function scanBranches(repo: string, exempt: string[]): { defaultBranch: s
 
 type PruneOutcome = { name: string; outcome: "deleted" | "absent" | "moved" } | { name: string; outcome: "failed"; error: string };
 
-/** `branch prune [--apply]`: delete branches on GitHub that no PR or unmerged work still needs. */
+/** `branch prune [--apply]`: delete branches on GitHub whose PR merged or closed at their tip. */
 export function pruneCommand(args: string[]): number {
   const apply = flag(args, "--apply");
   assert(!args.length, "Usage: branch prune [--apply]");
@@ -136,7 +154,7 @@ export function pruneCommand(args: string[]): number {
     try {
       const live = remoteBranchHead(url, branch.name);
       if (live !== branch.oid) return { name: branch.name, outcome: live ? "moved" : "absent" };
-      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid) ? "deleted" : "absent" };
+      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid, () => assertNoOpenPr(repo, branch.name)) ? "deleted" : "absent" };
     } catch (error) { return { name: branch.name, outcome: "failed", error: (error as Error).message }; }
   });
   output({ ...summary, applied: true, results });
@@ -144,6 +162,23 @@ export function pruneCommand(args: string[]): number {
 }
 
 interface AbandonPr extends BranchPr { isCrossRepository: boolean }
+
+/** Before resending a deletion, confirm nobody opened a PR from the branch meanwhile. */
+function assertNoOpenPr(repo: string, name: string): void {
+  const open = json<{ number: number }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number", "--limit", "1"]);
+  assert(!open.length, `PR #${open[0]?.number} was opened from ${name}; not retrying its deletion.`);
+}
+
+/** Another worktree of this repository that has the branch checked out, or null. */
+function worktreeHolding(name: string): string | null {
+  const here = git(["rev-parse", "--show-toplevel"]);
+  let current: string | null = null;
+  for (const line of git(["worktree", "list", "--porcelain"]).split("\n")) {
+    if (line.startsWith("worktree ")) current = line.slice("worktree ".length);
+    else if (line === `branch refs/heads/${name}` && current !== null && current !== here) return current;
+  }
+  return null;
+}
 
 /**
  * `branch abandon <branch> <head> [--body-file file] [--apply]`: retire work that is no longer
@@ -167,6 +202,9 @@ export function abandonCommand(args: string[], invoked: string): number {
   assert(open.length <= 1, `Branch ${name} heads ${open.length} open PRs; close them by hand.`);
   const pr = open[0];
   if (pr) assert(pr.headRefOid === expected, `Open PR #${pr.number} is at ${pr.headRefOid}, not ${expected}; inspect it before abandoning.`);
+  // GitHub closes the open PRs into a branch it deletes, and they may be other sessions' work.
+  const stacked = json<{ number: number }[]>(["pr", "list", "-R", repo.nameWithOwner, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]);
+  assert(!stacked.length, `Branch ${name} is the base of open PR ${stacked.map(entry => `#${entry.number}`).join(", ")}; deleting it would close them, so retarget or finish them first.`);
   const body = bodyFile === undefined ? undefined : readFileSync(path.resolve(invoked, bodyFile), "utf8").trim();
   assert(!pr || body, `Closing PR #${pr?.number} needs --body-file saying why, such as the change that superseded it.`);
   const url = resolveRepositoryGitUrl(repo.nameWithOwner);
@@ -175,17 +213,20 @@ export function abandonCommand(args: string[], invoked: string): number {
   const onBranch = git(["branch", "--show-current"]) === name;
   if (onBranch) { clean(); assert(head() === expected, `Checkout has commits beyond ${expected}; preserve them or abandon the newer head.`); }
   const local = localBranchOid(name);
+  // A local branch with further commits, or checked out in another worktree, is kept.
+  const elsewhere = local === null || onBranch ? null : worktreeHolding(name);
+  const localBranch = local === null ? "absent" : local !== expected ? "moved" : elsewhere ? "elsewhere" : "delete";
   const plan = {
     repo: repo.nameWithOwner, branch: name, head: expected, defaultBranch, closePr: pr ? { number: pr.number, url: pr.url } : null,
-    remoteBranch: remote ? "delete" : "absent", localBranch: local === null ? "absent" : local === expected ? "delete" : "keep", switchToDefault: onBranch,
+    remoteBranch: remote ? "delete" : "absent", localBranch, ...(elsewhere ? { worktree: elsewhere } : {}), switchToDefault: onBranch,
   };
   if (!apply) { output({ ...plan, applied: false }); return 0; }
   const completed: string[] = [];
   try {
     if (pr) { closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
-    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected)) completed.push("deleted-remote-branch");
+    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPr(repo.nameWithOwner, name))) completed.push("deleted-remote-branch");
     if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
-    if (local === expected) { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
+    if (localBranch === "delete") { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
     output({ ...plan, applied: true, completed }); return 0;
   } catch (error) { output({ ...plan, applied: true, completed, error: (error as Error).message }); return 1; }
 }

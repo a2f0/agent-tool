@@ -47,6 +47,9 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
     expect(allowed(rules.allow, `${invocation} skills install --apply`)).toBe(true);
     // Post-merge cleanup is gated on a confirmed MERGED PR, so it runs without a prompt.
     expect(allowed(rules.allow, `${invocation} repo cleanup 12 abc --apply`)).toBe(true);
+    // Prune deletes only branches a merged or closed PR can restore; abandon can delete unreviewed commits.
+    expect(allowed(rules.allow, `${invocation} branch prune --apply`)).toBe(true);
+    expect(allowed(rules.allow, `${invocation} branch abandon fix/x abc --body-file r.md --apply`)).toBe(false);
   }
   for (const command of ["bun add left-pad", "bunx cowsay", "npx cowsay", "gh pr merge 1", "npm publish"]) expect(allowed(rules.allow, command)).toBe(false);
   expect(rules.allow.some(rule => /agent-tool run(?:-group)? /.test(rule))).toBe(false);
@@ -60,6 +63,8 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
       expect({ command: `${invocation} ${command}`, allowed: codexAllows(codex, `${invocation} ${command}`) }).toEqual({ command: `${invocation} ${command}`, allowed: false });
     }
     expect(codexAllows(codex, `${invocation} repo cleanup 12 abc --apply`)).toBe(true);
+    expect(codexAllows(codex, `${invocation} branch prune --apply`)).toBe(true);
+    expect(codexAllows(codex, `${invocation} branch abandon fix/x abc --apply`)).toBe(false);
     expect(codexAllows(codex, `${invocation} perf diff a.png b.png`)).toBe(true);
     expect(codexAllows(codex, `${invocation} screenshots status --all --json`)).toBe(true);
   }
