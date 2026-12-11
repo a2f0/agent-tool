@@ -574,8 +574,9 @@ The policy is data only: no commitlint binary or JavaScript config runs.
 
 Which reviewers you can use depends on your own subscriptions and logins, not
 on the repository, so it lives in a per-user file that every repository on the
-machine shares: `AGENT_TOOL_USER_CONFIG` when set (the file must then exist),
-else `$XDG_CONFIG_HOME/agent-tool/config.json`, else
+machine shares: `AGENT_TOOL_USER_CONFIG` when set (relative to the directory
+agent-tool was invoked from; the file must then exist), else
+`$XDG_CONFIG_HOME/agent-tool/config.json`, else
 `~/.config/agent-tool/config.json`. It may be a link, for example into a
 dotfiles checkout. Without the file every reviewer is enabled.
 
@@ -592,9 +593,11 @@ disabled reviewer before taking a snapshot or starting a process, naming the
 file and the reviewers still enabled. `doctor` lists `reviewers.enabled` and
 `reviewers.disabled`, gives the file's path as `reviewers.userConfig`, and does
 not probe a disabled reviewer's CLI. Remove a name to turn that reviewer back
-on. Unknown settings, unknown or repeated names, and other schema versions fail
-those commands until the file is fixed. The bundled `cross-agent-review` skill
-chooses only among enabled reviewers.
+on. Unknown settings, unknown or repeated names, `null` values, and other
+schema versions fail those commands until the file is fixed, as do a dangling
+link and a file agent-tool cannot read, so a disabled reviewer never comes back
+on by accident. The bundled `cross-agent-review` skill chooses only among
+enabled reviewers.
 
 ### Versions
 

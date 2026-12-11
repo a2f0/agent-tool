@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { assertReviewerEnabled, enabledReviewers, loadUserConfig, parseUserConfig, userConfigPath } from "./userConfig";
@@ -48,6 +48,28 @@ test("names the case where every reviewer is disabled", () => {
   expect(() => assertReviewerEnabled("agy", config)).toThrow("Reviewer 'agy' is disabled in /c.json (review.disabled); no reviewer is enabled.");
 });
 
+test("fails closed on a dangling link rather than enabling every reviewer", () => {
+  const root = directory();
+  mkdirSync(path.join(root, "agent-tool"));
+  symlinkSync(path.join(root, "moved-dotfiles.json"), path.join(root, "agent-tool", "config.json"));
+  expect(() => loadUserConfig({ XDG_CONFIG_HOME: root })).toThrow("Cannot read agent-tool user config");
+  // A linked directory whose target is gone hides the file the same way.
+  const linkedDirectory = directory();
+  symlinkSync(path.join(linkedDirectory, "moved-dotfiles"), path.join(linkedDirectory, "agent-tool"));
+  expect(() => loadUserConfig({ XDG_CONFIG_HOME: linkedDirectory })).toThrow("Cannot read agent-tool user config");
+});
+
+test("fails closed on a file it cannot read", () => {
+  if (process.getuid?.() === 0) return; // root reads any file
+  const root = directory();
+  mkdirSync(path.join(root, "agent-tool"), { mode: 0o000 });
+  try {
+    expect(() => loadUserConfig({ XDG_CONFIG_HOME: root })).toThrow("Cannot read agent-tool user config");
+  } finally {
+    chmodSync(path.join(root, "agent-tool"), 0o755);
+  }
+});
+
 test("refuses a directory in place of the file", () => {
   const root = directory();
   mkdirSync(path.join(root, "agent-tool", "config.json"), { recursive: true });
@@ -64,6 +86,8 @@ test("accepts an empty review section and rejects malformed settings", () => {
     '{"schemaVersion":2}',
     '{"schemaVersion":1,"reveiw":{}}',
     '{"schemaVersion":1,"review":[]}',
+    '{"schemaVersion":1,"review":null}',
+    '{"schemaVersion":1,"review":{"disabled":null}}',
     '{"schemaVersion":1,"review":{"enabled":["claude"]}}',
     '{"schemaVersion":1,"review":{"disabled":"codex"}}',
     '{"schemaVersion":1,"review":{"disabled":["gemini"]}}',

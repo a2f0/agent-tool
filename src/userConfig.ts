@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -34,10 +34,10 @@ export function parseUserConfig(source: string, file: string): UserConfig {
   if (!isObject(input)) return invalid("expected an object");
   for (const key of Object.keys(input)) if (key !== "schemaVersion" && key !== "review") invalid(`unknown setting '${key}'`);
   if (input.schemaVersion !== 1) invalid("schemaVersion must be 1");
-  const review = input.review ?? {};
+  const review = input.review === undefined ? {} : input.review;
   if (!isObject(review)) return invalid("review must be an object");
   for (const key of Object.keys(review)) if (key !== "disabled") invalid(`unknown setting 'review.${key}'`);
-  const disabled = review.disabled ?? [];
+  const disabled = review.disabled === undefined ? [] : review.disabled;
   const known = (name: unknown): name is ReviewerName => REVIEWERS.includes(name as ReviewerName);
   if (!Array.isArray(disabled) || !disabled.every(known) || new Set(disabled).size !== disabled.length) {
     invalid(`review.disabled must list distinct reviewers from ${REVIEWERS.join(", ")}`);
@@ -45,15 +45,42 @@ export function parseUserConfig(source: string, file: string): UserConfig {
   return { path: file, review: { disabled: REVIEWERS.filter(name => (disabled as unknown[]).includes(name)) } };
 }
 
-/** A missing default file disables nothing; an explicit `AGENT_TOOL_USER_CONFIG` must exist. */
+/**
+ * Whether a missing path hangs off a dangling link: its nearest existing
+ * ancestor (or itself) is a link whose target is gone, as a dotfiles link to a
+ * moved checkout leaves.
+ */
+function danglingLink(file: string): boolean {
+  for (let current = file; ; current = path.dirname(current)) {
+    try { lstatSync(current); } catch {
+      if (current === path.dirname(current)) return false;
+      continue;
+    }
+    return !existsSync(current);
+  }
+}
+
+/**
+ * A default file that is truly absent disables nothing. Anything else that
+ * hides it fails closed, so a reviewer the user turned off never comes back on
+ * by accident: a dangling link, an unreadable file, or an explicit
+ * `AGENT_TOOL_USER_CONFIG` that does not exist.
+ */
 export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig {
   const file = userConfigPath(env);
-  if (!existsSync(file)) {
+  let stats: Stats;
+  try {
+    // Follows links, so the file can live in a dotfiles repository.
+    stats = statSync(file);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if ((code !== "ENOENT" && code !== "ENOTDIR") || danglingLink(file)) {
+      throw new Error(`Cannot read agent-tool user config ${file}: ${code === "ENOENT" ? "dangling link" : (code ?? String(error))}.`);
+    }
     if (env.AGENT_TOOL_USER_CONFIG) throw new Error(`agent-tool user config does not exist: ${file}`);
     return { path: file, review: { disabled: [] } };
   }
-  // Follows links, so the file can live in a dotfiles repository.
-  if (!statSync(file).isFile()) throw new Error(`agent-tool user config must be a regular file: ${file}`);
+  if (!stats.isFile()) throw new Error(`agent-tool user config must be a regular file: ${file}`);
   return parseUserConfig(readFileSync(file, "utf8"), file);
 }
 

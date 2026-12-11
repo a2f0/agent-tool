@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 import { doctor } from "./doctor";
 
 // Stub executables stand in for the real CLIs, so the probe never depends on what is
@@ -84,3 +85,20 @@ test("skips reviewers the user config disables and lists which are enabled", () 
 test("enables every reviewer without a user config", () => {
   expect(doctor(binDir).reviewers.enabled).toEqual(["agy", "claude", "codex", "opencode"]);
 });
+
+test("the doctor command exits 1 unless an enabled reviewer is compatible", () => {
+  const cli = process.env["AGENT_TOOL_TEST_CLI"] ?? resolve(import.meta.dir, "index.ts");
+  const userConfig = join(binDir, "user-config.json");
+  const exitCode = (disabled: string[]) => {
+    writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { disabled } }));
+    const result = spawnSync(process.execPath, [cli, "doctor"], { cwd: binDir, env: { ...process.env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 });
+    return result.status;
+  };
+  expect(exitCode(["codex", "opencode"])).toBe(0);
+  expect(exitCode(["agy", "claude", "codex", "opencode"])).toBe(1);
+  // Only the disabled reviewers would work: agy and claude lack the flags review needs.
+  stub("agy", "1.0.0", "--print --model");
+  stub("claude", "1.0.0", "--print");
+  expect(exitCode(["codex", "opencode"])).toBe(1);
+  expect(exitCode([])).toBe(0);
+}, 30_000);

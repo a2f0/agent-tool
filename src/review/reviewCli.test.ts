@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -185,6 +186,19 @@ describe("review --model validation and stderr review-receipt", () => {
     }
     expect(existsSync(spawnedMarker)).toBe(false);
     expect(readdirSync(setup.temp)).toEqual([]);
+
+    // A relative path names a file in the invoking directory, not the repository root review moves to.
+    const nested = path.join(setup.repo, "nested");
+    mkdirSync(nested);
+    const relative = spawnSync(process.execPath, [cli, "review", "codex", "--base", "main"], {
+      cwd: nested,
+      env: { ...env, AGENT_TOOL_USER_CONFIG: path.relative(nested, userConfig) },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(relative.status).toBe(1);
+    // The invoking directory comes back with symlinks resolved, as macOS's /var is.
+    expect(relative.stderr).toContain(`is disabled in ${realpathSync(userConfig)} (review.disabled)`);
 
     const enabled = cliRun("review", "claude", "--base", "main");
     expect(enabled.status).toBe(0);
