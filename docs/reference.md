@@ -542,7 +542,9 @@ when merging the base into a branch) and running `--apply` on the merged
 tree, not by merging entries by hand: a hand-merged entry can be a count that
 neither tree has. Starting from the base's entries, the recording lists the
 branch's own rises; starting from the branch's, a directory the base lowered
-and the branch refilled would not be listed.
+and the branch refilled would not be listed, because the branch's older,
+higher entry absorbs the refill. During a rebase the sides swap: take the
+base's side with `--ours`.
 
 Counts are directory-level, not recursive, and include every tracked file the
 scanner reads, as the working tree holds it. A duplicated block counts in each
