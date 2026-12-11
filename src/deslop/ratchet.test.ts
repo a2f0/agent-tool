@@ -124,8 +124,8 @@ describe("duplication ratchet", () => {
     expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 })).status).toBe("grew");
     expect(compareBaseline(baseline({ "src/a": 30 }, 10, DUPLICATION_COUNT_VERSION + 1), counts({}))).toEqual({
       status: "recount",
-      recorded: DUPLICATION_COUNT_VERSION + 1,
-      counted: DUPLICATION_COUNT_VERSION,
+      recordedVersion: DUPLICATION_COUNT_VERSION + 1,
+      countVersion: DUPLICATION_COUNT_VERSION,
     });
   });
 
@@ -158,6 +158,9 @@ describe("duplication ratchet", () => {
 
     const missing = run(["--baseline", "dup.json"], root);
     expect(missing).toEqual({ code: 1, text: "No duplication baseline at dup.json; record one with `agent-tool deslop --baseline dup.json --apply`." });
+    // The suggestion resolves from where the command ran, as --baseline does, and quotes what the shell would split.
+    expect(run(["--baseline", "../../dup.json"], path.join(root, "src", "a")).text).toContain("No duplication baseline at dup.json; record one with `agent-tool deslop --baseline ../../dup.json --apply`.");
+    expect(run(["--baseline", "my dup.json"], root).text).toContain("`agent-tool deslop --baseline 'my dup.json' --apply`");
 
     // The default threshold leaves this small fixture unrecorded; a lower one records both copies.
     expect(run(["--baseline", "dup.json", "--apply"], root)).toEqual({ code: 0, text: `Recorded 0 directories over the 100-line threshold in dup.json, a new baseline under count version ${DUPLICATION_COUNT_VERSION}.` });
@@ -201,6 +204,7 @@ describe("duplication ratchet", () => {
 
     symlinkSync(path.join(outside, "target.json"), path.join(root, "linked.json"));
     expect(run(["--baseline", "linked.json", "--apply"], root)).toEqual({ code: 1, text: "linked.json: Refusing to write through symbolic link linked.json." });
+    expect(run(["--baseline", "linked.json"], root)).toEqual({ code: 1, text: "linked.json: linked.json is not a regular file." });
 
     expect(run(["--baseline", "..dotted.json", "--apply"], root).code).toBe(0);
     writeFileSync(path.join(root, "bad.json"), "{}\n");

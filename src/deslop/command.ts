@@ -72,8 +72,8 @@ export const USAGE = `Usage: agent-tool deslop [path...] [--limit N] [--min-scor
 Ranks tracked source files by simplification leads: duplicated code blocks,
 parametric clones, oversized files, long functions, lint/type suppression
 clusters, exported thin-wrapper cascades, and single-caller micro-files.
-Read-only. Scans the repository holding the working directory, or the
-repository holding each named path.
+Ranking is read-only. It scans the repository holding the working directory,
+or the repository holding each named path.
 
   --limit N         files, directories, and clone clusters listed per repository (default 25; 0 lists all)
   --min-score N     skip files scoring below N (default 3)
@@ -310,6 +310,16 @@ function locateBaseline(root: string, file: string): { real: string; relative: s
   return { real, relative: relative.split(path.sep).join("/") };
 }
 
+/** A path as one shell word, quoted only when it needs it. */
+function shellWord(value: string): string {
+  return /^[\w./@:+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** What `--baseline` does: record (over an earlier baseline, if any) or check an existing one. */
+type RatchetMode =
+  | { readonly status: "record"; readonly baseline: DuplicationBaseline | undefined }
+  | { readonly status: "check"; readonly baseline: DuplicationBaseline };
+
 /** Exit status: 0 when no directory grew or the baseline was recorded, 1 otherwise, 2 for usage errors. */
 function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: string, print: (text: string) => void, invoked: string): number {
   const here = toplevel(cwd);
@@ -324,19 +334,24 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     return 2;
   }
   const { real, relative } = located;
-  const apply = `agent-tool deslop --baseline ${relative} --apply`;
-  let baseline: DuplicationBaseline | undefined;
+  // Suggested from where the command ran, since --baseline resolves from there.
+  const apply = `agent-tool deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
+  let mode: RatchetMode;
   try {
-    assertNoLinks(root, real);
+    // locateBaseline resolved every parent, so only the file itself could be a link;
+    // reading refuses that as irregular, and recording checks again before it writes.
+    if (options.apply) assertNoLinks(root, real);
     const read = readRegularFile(real);
     if (read.status === "irregular") throw new Error(`${relative} is not a regular file.`);
-    if (read.status === "file") baseline = parseBaseline(read.contents);
+    const baseline = read.status === "file" ? parseBaseline(read.contents) : undefined;
+    if (options.apply) mode = { status: "record", baseline };
+    else if (baseline) mode = { status: "check", baseline };
+    else {
+      print(`No duplication baseline at ${relative}; record one with \`${apply}\`.`);
+      return 1;
+    }
   } catch (error) {
     print(`${relative}: ${(error as Error).message}`);
-    return 1;
-  }
-  if (!baseline && !options.apply) {
-    print(`No duplication baseline at ${relative}; record one with \`${apply}\`.`);
     return 1;
   }
   const report = scanRepository(path.basename(root), root, { limit: 0, minScore: 0, includeTests: true, byDir: true });
@@ -345,30 +360,29 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     return 1;
   }
   const counts = duplicatedLinesByDirectory(report.directories ?? []);
-  if (options.apply) {
-    const recorded = recordBaseline(counts, baseline?.threshold ?? DEFAULT_THRESHOLD);
+  if (mode.status === "record") {
+    const recorded = recordBaseline(counts, mode.baseline?.threshold ?? DEFAULT_THRESHOLD);
     try {
       replaceFile(real, new TextEncoder().encode(formatBaseline(recorded)));
     } catch (error) {
       print(`${relative}: ${(error as Error).message}`);
       return 1;
     }
-    const changes = recordedChanges(baseline, recorded);
-    const fresh = startsOver(baseline);
+    const changes = recordedChanges(mode.baseline, recorded);
+    const fresh = startsOver(mode.baseline);
     print(options.json
-      ? JSON.stringify({ baseline: relative, threshold: recorded.threshold, recorded: Object.keys(recorded.directories).length, fresh, changes }, null, 2)
+      ? JSON.stringify({ baseline: relative, threshold: recorded.threshold, directories: Object.keys(recorded.directories).length, fresh, changes }, null, 2)
       : renderRecord(relative, recorded, changes, fresh));
     return 0;
   }
-  if (!baseline) return 1;
-  const result = compareBaseline(baseline, counts);
+  const result = compareBaseline(mode.baseline, counts);
   if (options.json) {
     const detail = result.status === "grew"
       ? { ...result, grew: result.grew.map(item => ({ ...item, files: duplicatedFiles(report.files, item.directory) })) }
       : result;
-    print(JSON.stringify({ baseline: relative, threshold: baseline.threshold, ...detail }, null, 2));
+    print(JSON.stringify({ baseline: relative, threshold: mode.baseline.threshold, ...detail }, null, 2));
   } else {
-    print(renderCheck(relative, baseline, result, report.files, apply));
+    print(renderCheck(relative, mode.baseline, result, report.files, apply));
   }
   return result.status === "pass" ? 0 : 1;
 }

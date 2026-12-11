@@ -41,7 +41,7 @@ export interface RatchetSlack {
 }
 
 export type RatchetResult =
-  | { readonly status: "recount"; readonly recorded: number; readonly counted: number }
+  | { readonly status: "recount"; readonly recordedVersion: number; readonly countVersion: number }
   | { readonly status: "grew"; readonly grew: RatchetGrowth[]; readonly slack: RatchetSlack[] }
   | { readonly status: "pass"; readonly slack: RatchetSlack[] };
 
@@ -118,7 +118,7 @@ export function formatBaseline(baseline: DuplicationBaseline): string {
  */
 export function compareBaseline(baseline: DuplicationBaseline, counts: ReadonlyMap<string, number>): RatchetResult {
   if (baseline.countVersion !== DUPLICATION_COUNT_VERSION) {
-    return { status: "recount", recorded: baseline.countVersion, counted: DUPLICATION_COUNT_VERSION };
+    return { status: "recount", recordedVersion: baseline.countVersion, countVersion: DUPLICATION_COUNT_VERSION };
   }
   const grew: RatchetGrowth[] = [];
   for (const [directory, current] of counts) {
@@ -182,7 +182,7 @@ function describeSlack(item: RatchetSlack, threshold: number): string {
 export function renderCheck(file: string, baseline: DuplicationBaseline, result: RatchetResult, files: readonly DeslopFileReport[], apply: string): string {
   if (result.status === "recount") {
     return [
-      `${file} was recorded with duplication count version ${result.recorded}, but this agent-tool counts with version ${result.counted}.`,
+      `${file} was recorded with duplication count version ${result.recordedVersion}, but this agent-tool counts with version ${result.countVersion}.`,
       `Re-record it with \`${apply}\` and review the new counts.`,
     ].join("\n");
   }
