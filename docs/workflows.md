@@ -769,10 +769,11 @@ long-lived branch), a branch with 100 or more PRs, a head that a PR
 merged (`repo cleanup` prunes that), a branch heading more than one open PR,
 the base of an open PR (GitHub would close that PR, which may be another
 session's work), and an open PR, GitHub branch, or checked-out branch at any
-other commit. Both commands read protection the same way, from a classic
-protection rule or a ruleset `deletion` rule. A token that cannot read a classic
-rule sees none, so GitHub refuses the deletion itself, after abandon has closed
-the PR. An open PR
+other commit, and a branch with nothing to abandon (no open PR, no GitHub
+branch, no local branch it may delete), which usually means a wrong head. Both
+commands read protection the same way: a classic protection rule (also visible
+without admin rights as a rule that forbids deletion), a ruleset `deletion`
+rule, or a rule list too long to read whole. An open PR
 needs `--body-file`, which becomes its closing comment, so whoever finds the PR
 later learns what superseded it. With `--apply` it closes that PR, deletes the
 GitHub branch, and, when the checkout has the branch checked out (clean and at

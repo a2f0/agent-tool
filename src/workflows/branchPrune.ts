@@ -72,14 +72,21 @@ export function classifyBranch(branch: BranchFacts, context: PruneContext, looku
   return { action: "keep", reason: ahead === 0 ? "contained" : "unmerged", aheadBy: ahead };
 }
 
-/** A ref's protection as GraphQL reports it: a classic rule, or ruleset rules that apply to it. */
-interface RefGuards { branchProtectionRule: { pattern: string } | null; rules: { nodes: { type: string }[] } | null }
 /**
- * Whether GitHub forbids deleting the branch: a classic protection rule, or a ruleset `deletion`
- * rule. Prune and abandon share it. A token that cannot read a classic rule sees none, and GitHub
- * then refuses the deletion itself.
+ * A ref's protection as GraphQL reports it: a classic rule (`branchProtectionRule` for admins,
+ * `refUpdateRule` for every token that can read the repository) and the ruleset rules that apply.
  */
-const deletionProtected = (ref: RefGuards): boolean => !!ref.branchProtectionRule || (ref.rules?.nodes ?? []).some(rule => rule.type === "DELETION");
+interface RefGuards {
+  branchProtectionRule: { pattern: string } | null;
+  refUpdateRule?: { allowsDeletions: boolean } | null;
+  rules: { nodes: { type: string }[]; pageInfo?: { hasNextPage: boolean } } | null;
+}
+/**
+ * Whether GitHub forbids deleting the branch, or might: a classic protection rule, one that forbids
+ * deletion, a ruleset `deletion` rule, or a rule list too long to read whole. Prune and abandon share it.
+ */
+const deletionProtected = (ref: RefGuards): boolean =>
+  !!ref.branchProtectionRule || ref.refUpdateRule?.allowsDeletions === false || !!ref.rules?.pageInfo?.hasNextPage || (ref.rules?.nodes ?? []).some(rule => rule.type === "DELETION");
 interface RefNode extends RefGuards {
   name: string;
   target: { oid: string; committedDate?: string } | null;
@@ -87,9 +94,9 @@ interface RefNode extends RefGuards {
 }
 interface RepositoryRefs { deleteBranchOnMerge: boolean; defaultBranchRef: { name: string; target: { oid: string } } | null; refs: Page<RefNode> }
 
-const REFS_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){deleteBranchOnMerge defaultBranchRef{name target{oid}} refs(refPrefix:"refs/heads/",first:50,after:$cursor){nodes{name branchProtectionRule{pattern} rules(first:50){nodes{type}} target{oid ... on Commit{committedDate}} associatedPullRequests(first:20,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number state headRefOid url isCrossRepository}}} pageInfo{hasNextPage endCursor}}}}`;
+const REFS_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){deleteBranchOnMerge defaultBranchRef{name target{oid}} refs(refPrefix:"refs/heads/",first:50,after:$cursor){nodes{name branchProtectionRule{pattern} refUpdateRule{allowsDeletions} rules(first:50){nodes{type} pageInfo{hasNextPage}} target{oid ... on Commit{committedDate}} associatedPullRequests(first:20,orderBy:{field:CREATED_AT,direction:DESC}){totalCount nodes{number state headRefOid url isCrossRepository}}} pageInfo{hasNextPage endCursor}}}}`;
 const MERGED_INTO_QUERY = `query($owner:String!,$name:String!,$base:String!){repository(owner:$owner,name:$name){pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
-const BRANCH_GUARDS_QUERY = `query($owner:String!,$name:String!,$ref:String!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){branchProtectionRule{pattern} rules(first:50){nodes{type}}} pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
+const BRANCH_GUARDS_QUERY = `query($owner:String!,$name:String!,$ref:String!,$base:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){branchProtectionRule{pattern} refUpdateRule{allowsDeletions} rules(first:50){nodes{type} pageInfo{hasNextPage}}} pullRequests(baseRefName:$base,states:MERGED,first:1){totalCount}}}`;
 const OPEN_BASES_QUERY = `query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$cursor){nodes{baseRefName} pageInfo{hasNextPage endCursor}}}}`;
 
 /** Every node of a paginated GraphQL connection. */
@@ -183,9 +190,10 @@ interface AbandonPr extends BranchPr { isCrossRepository: boolean }
  * deletion. `--head` also matches forks' branches of the same name, whose PRs this deletion leaves open.
  */
 function assertNoOpenPrs(repo: string, name: string, closed?: number): void {
+  // `closed` is a PR abandon just closed, which GitHub's list can still show as open; it counts only once reopened.
+  const reopened = (number: number) => json<{ state: PrState }>(["pr", "view", String(number), "-R", repo, "--json", "state"]).state !== "CLOSED";
   const open = [
-    // `closed` is a PR abandon just confirmed closed, which GitHub's list can still show as open.
-    ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository && pr.number !== closed),
+    ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository && (pr.number !== closed || reopened(pr.number))),
     ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]),
   ];
   assert(!open.length, `Open PR ${open.map(pr => `#${pr.number}`).join(", ")} would close with ${name}; not deleting it.`);
@@ -251,6 +259,7 @@ export function abandonCommand(args: string[], invoked: string): number {
     repo: repo.nameWithOwner, branch: name, head: expected, defaultBranch, closePr: pr ? { number: pr.number, url: pr.url } : null,
     remoteBranch: remote ? "delete" : "absent", localBranch, ...(elsewhere ? { worktree: elsewhere } : {}), switchToDefault: onBranch,
   };
+  assert(pr || remote || localBranch === "delete", `Nothing to abandon: ${name} has no open PR, no GitHub branch at ${expected}, and no local branch abandon may delete; check the branch and head.`);
   if (!apply) { output({ ...plan, applied: false }); return 0; }
   const completed: string[] = [];
   try {
