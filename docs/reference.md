@@ -168,7 +168,7 @@ For repository workflow commands added alongside these interfaces, see
 | `perf serve\|measure\|shot\|diff\|graph ...` | Serve a build as a CDN would, time cold loads and screenshot them through the repository's own Playwright, count differing pixels, or list a module graph ([page performance](#page-performance)) |
 | `seo probe [--page\|--headers\|--links\|--sitemap] <host> [path...]` | Report a website's live search and preview metadata as served before JavaScript runs, for the `seo-optimization` skill; changes nothing, but requests whatever URLs its arguments and the fetched pages name ([SEO probe](#seo-probe)) |
 | `deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]` | Rank tracked source files by simplification leads (duplicated blocks, parametric clones, oversized files, long functions, suppression clusters, thin-wrapper cascades, single-caller micro-files) and optional directory hotspots (`--by-dir`) in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
-| `deslop --baseline <file> [--apply] [--json]` | Check the [duplication ratchet](#duplication-ratchet): exit 1 when a directory's duplicated lines pass the larger of its entry and the file's threshold, or when the baseline is missing, malformed, or counted by another scanner version, and 2 when it is not a `.json` file inside the repository and outside every `.git`; `--apply` records current counts in the file |
+| `deslop --baseline <file> [--apply] [--json]` | Check the [duplication ratchet](#duplication-ratchet): exit 1 when a directory's duplicated lines pass the larger of its entry and the file's threshold, or when the baseline is missing, malformed, or counted by another scanner version, and 2 when the working directory is outside a Git repository or the baseline is not a `.json` file inside it and outside every `.git`; `--apply` records current counts in the file |
 | `state-machines [path...] [--limit N] [--min-score N] [--json]` | Rank tracked source files by signals of implicit state machines in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
 | `init` / `config show` | Create or inspect data-only project policy |
 | `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
@@ -559,9 +559,11 @@ as closely as a rise.
 
 Run the check in a push gate step and in CI. It reads every tracked source
 file, so it costs about as much as `deslop --include-tests`: about 13 seconds
-for 12,000 files. With `--json`, every outcome is one JSON object: a check's
-`status` is `pass`, `grew`, or `recount`, and a failure's is `missing`,
-`error`, or `usage`, with a `message`.
+for 12,000 files. With `--json`, every outcome is one JSON object with a
+`status`: a check's is `pass` (with `slack`), `grew` (with `grew` and
+`slack`), or `recount`; a recording's is `recorded`, with the number of
+`directories`, whether it was `fresh`, and its `changes`; and a failure's is
+`missing`, `error`, or `usage`, with a `message`.
 
 ## Configuration
 

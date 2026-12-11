@@ -430,6 +430,8 @@ export function deslopCommand(
   } catch (error) {
     const message = (error as Error).message;
     // The ratchet's --json promises one JSON object for every outcome, usage errors included.
+    // argv names --baseline here even when its value is missing, since parseOptions never
+    // takes a -- option as that value.
     print(argv.includes("--json") && argv.includes("--baseline") ? JSON.stringify({ status: "usage", message }, null, 2) : `${message}\n\n${USAGE}`);
     return 2;
   }
