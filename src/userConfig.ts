@@ -68,20 +68,24 @@ function danglingLink(file: string): boolean {
  */
 export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig {
   const file = userConfigPath(env);
+  const unreadable = (error: unknown, dangling = false): never => {
+    throw new Error(`Cannot read agent-tool user config ${file}: ${dangling ? "dangling link" : ((error as NodeJS.ErrnoException).code ?? String(error))}.`);
+  };
   let stats: Stats;
   try {
     // Follows links, so the file can live in a dotfiles repository.
     stats = statSync(file);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if ((code !== "ENOENT" && code !== "ENOTDIR") || danglingLink(file)) {
-      throw new Error(`Cannot read agent-tool user config ${file}: ${code === "ENOENT" ? "dangling link" : (code ?? String(error))}.`);
-    }
+    // A file where a directory belongs (ENOTDIR) is a misplaced config, not an absent one.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return unreadable(error);
+    if (danglingLink(file)) return unreadable(error, true);
     if (env.AGENT_TOOL_USER_CONFIG) throw new Error(`agent-tool user config does not exist: ${file}`);
     return { path: file, review: { disabled: [] } };
   }
   if (!stats.isFile()) throw new Error(`agent-tool user config must be a regular file: ${file}`);
-  return parseUserConfig(readFileSync(file, "utf8"), file);
+  let source: string;
+  try { source = readFileSync(file, "utf8"); } catch (error) { return unreadable(error); }
+  return parseUserConfig(source, file);
 }
 
 export function enabledReviewers(config: UserConfig): ReviewerName[] {

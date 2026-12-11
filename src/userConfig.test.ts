@@ -68,6 +68,15 @@ test("fails closed on a file it cannot read", () => {
   } finally {
     chmodSync(path.join(root, "agent-tool"), 0o755);
   }
+  const file = path.join(root, "agent-tool", "config.json");
+  writeFileSync(file, '{"schemaVersion":1,"review":{"disabled":["codex"]}}', { mode: 0o000 });
+  expect(() => loadUserConfig({ XDG_CONFIG_HOME: root })).toThrow(`Cannot read agent-tool user config ${file}: EACCES.`);
+});
+
+test("fails closed on a file where its directory belongs", () => {
+  const root = directory();
+  writeFileSync(path.join(root, "agent-tool"), '{"schemaVersion":1,"review":{"disabled":["codex"]}}');
+  expect(() => loadUserConfig({ XDG_CONFIG_HOME: root })).toThrow("Cannot read agent-tool user config");
 });
 
 test("refuses a directory in place of the file", () => {

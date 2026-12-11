@@ -595,8 +595,8 @@ file and the reviewers still enabled. `doctor` lists `reviewers.enabled` and
 not probe a disabled reviewer's CLI. Remove a name to turn that reviewer back
 on. Unknown settings, unknown or repeated names, `null` values, and other
 schema versions fail those commands until the file is fixed, as do a dangling
-link and a file agent-tool cannot read, so a disabled reviewer never comes back
-on by accident. The bundled `cross-agent-review` skill chooses only among
+link, a file where a directory belongs, and a file agent-tool cannot read, so a
+disabled reviewer never comes back on by accident. The bundled `cross-agent-review` skill chooses only among
 enabled reviewers.
 
 ### Versions
