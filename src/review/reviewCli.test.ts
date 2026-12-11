@@ -158,6 +158,39 @@ describe("review --model validation and stderr review-receipt", () => {
     expect(readdirSync(setup.temp)).toEqual([]);
   }, 60_000);
 
+  test("refuses a reviewer the user config disables before snapshotting or spawning it", () => {
+    const setup = createReviewFixture();
+    const spawnedMarker = path.join(setup.root, "spawned");
+    for (const tool of ["codex", "opencode"]) {
+      writeFileSync(path.join(setup.bin, tool), `#!/bin/sh\ntouch ${JSON.stringify(spawnedMarker)}\n`, { mode: 0o755 });
+    }
+    writeFileSync(path.join(setup.bin, "claude"), "#!/bin/sh\ncat > /dev/null\nprintf 'Claude notes\\nVERDICT: CLEAN\\n'\n", { mode: 0o755 });
+    const userConfig = path.join(setup.root, "user-config.json");
+    writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { disabled: ["codex", "opencode"] } }));
+    const env = { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig };
+    const cliRun = (...argv: string[]) =>
+      spawnSync(process.execPath, [cli, ...argv], { cwd: setup.repo, env, encoding: "utf8", timeout: 15_000 });
+
+    for (const argv of [
+      ["review", "codex", "--base", "main"],
+      ["review", "opencode", "high", "--base", "main", "--model", "openai/gpt-5.5"],
+      // Legacy actions obey the same setting.
+      ["solicitCodexReview"],
+      ["solicitOpencodeReview"],
+    ]) {
+      const result = cliRun(...argv);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(`is disabled in ${userConfig} (review.disabled); enabled reviewers: agy, claude.`);
+      expect(parseReceipt(result.stderr)).toBeNull();
+    }
+    expect(existsSync(spawnedMarker)).toBe(false);
+    expect(readdirSync(setup.temp)).toEqual([]);
+
+    const enabled = cliRun("review", "claude", "--base", "main");
+    expect(enabled.status).toBe(0);
+    expect(parseReceipt(enabled.stderr)?.verdict).toBe("CLEAN");
+  }, 60_000);
+
   test("overrides configured models per invocation without mutating agent-tool.json and emits stderr receipt", () => {
     const initialConfig = {
       schemaVersion: 1,

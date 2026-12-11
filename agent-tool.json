@@ -30,7 +30,7 @@
           "src/permissions/catalog.ts"
         ]
       },
-      {"name": "config", "include": ["src/config.ts"]},
+      {"name": "config", "include": ["src/config.ts", "src/userConfig.ts"]},
       {
         "name": "domains",
         "include": [

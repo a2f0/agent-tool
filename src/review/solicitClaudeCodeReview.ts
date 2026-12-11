@@ -17,6 +17,7 @@ import { buildReviewPrompt, CLAUDE_ACCESS_NOTE } from "./reviewPrompt";
 import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
+import { assertReviewerEnabled } from "../userConfig";
 
 /**
  * Tools the reviewer gets. Read-only, and deliberately not empty: the diff alone
@@ -131,6 +132,7 @@ export function solicitClaudeCodeReview(
   rootDir: string,
   effortArg?: string,
 ): Promise<number> {
+  assertReviewerEnabled("claude");
   const effort = resolveReviewEffort(effortArg, DEFAULT_CLAUDE_EFFORT);
   const context = resolveReviewContext();
   return withPinnedReviewInput(rootDir, context, (input) => {

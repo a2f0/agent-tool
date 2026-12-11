@@ -66,7 +66,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   release plan <package.json> [--github-output] [--allow-private-source]
   release verify <package> <version> <merge-oid> --workflow name [--timeout seconds]
   logs <file> [--max-bytes N] [--tail-lines N]  Bounded local log tail
-  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>]
+  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>]  Refuses a reviewer the user config disables
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
   pr open [title] [--body-file file]    Body from the file or stdin; branch already pushed
   pr merge <subject-or-empty> <head-oid> <base-branch>
@@ -110,7 +110,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
                                         Page load timing, seeded screenshots, and pixel diffs; perf --help lists options
   init                                  Create agent-tool.json without overwriting
   config show
-  doctor                                JSON versions and supported review flags
+  doctor                                JSON versions, supported review flags, and enabled reviewers
   --help | --version
 
 Legacy actions remain available: solicitClaudeCodeReview, solicitCodexReview,
@@ -172,7 +172,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "doctor") {
     usage(args.length === 0, "Usage: agent-tool doctor");
     const result = doctor(process.cwd()); output(result);
-    return result.tools.find(item => item.name === "git")?.compatible && result.tools.some(item => ["agy", "claude", "codex", "opencode"].includes(item.name) && item.compatible) ? 0 : 1;
+    return result.tools.find(item => item.name === "git")?.compatible && result.tools.some(item => (result.reviewers.enabled as readonly string[]).includes(item.name) && item.compatible) ? 0 : 1;
   }
   if (command === "images") {
     const action = args.shift();

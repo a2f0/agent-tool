@@ -19,6 +19,7 @@ import { buildReviewPrompt, OPENCODE_ACCESS_NOTE } from "./reviewPrompt";
 import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
+import { assertReviewerEnabled } from "../userConfig";
 
 /**
  * The model every opencode review runs under. Pinned so the review never
@@ -249,6 +250,7 @@ export function solicitOpencodeReview(
   rootDir: string,
   effortArg?: string,
 ): Promise<number> {
+  assertReviewerEnabled("opencode");
   const effort = resolveReviewEffort(effortArg, DEFAULT_OPENCODE_EFFORT);
   const context = resolveReviewContext();
   return withPinnedReviewInput(rootDir, context, (input) => {

@@ -23,6 +23,7 @@ import { buildReviewPrompt, CODEX_ACCESS_NOTE } from "./reviewPrompt";
 import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
 import { withReviewDiagnostics } from "./diagnostics";
 import { spawnReviewer } from "./reviewerProcess";
+import { assertReviewerEnabled } from "../userConfig";
 
 /**
  * Build the `codex exec` argv. `exec`, not `review`: `codex review` writes its
@@ -188,6 +189,7 @@ export function solicitCodexReview(
   rootDir: string,
   effortArg?: string,
 ): Promise<number> {
+  assertReviewerEnabled("codex");
   const effort = resolveReviewEffort(effortArg, DEFAULT_CODEX_EFFORT);
   const context = resolveReviewContext();
   return withPinnedReviewInput(rootDir, context, (input) => {

@@ -65,3 +65,22 @@ test("flags an agy build missing stream-json or --settings flags", () => {
   stub("agy", "1.0.0", "--print --model");
   expect(agy(binDir)).toEqual({ name: "agy", version: "1.0.0", compatible: false, missingFlags: ["--input-format", "--output-format", "--disable-slash-commands", "--settings", "--effort"] });
 });
+
+test("skips reviewers the user config disables and lists which are enabled", () => {
+  const userConfig = join(binDir, "user-config.json");
+  writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { disabled: ["opencode", "codex"] } }));
+  const previous = process.env.AGENT_TOOL_USER_CONFIG;
+  process.env.AGENT_TOOL_USER_CONFIG = userConfig;
+  try {
+    const report = doctor(binDir);
+    expect(report.reviewers).toEqual({ userConfig, enabled: ["agy", "claude"], disabled: ["codex", "opencode"] });
+    expect(report.tools.map(tool => tool.name)).toEqual(["git", "gh", "agy", "claude"]);
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_TOOL_USER_CONFIG;
+    else process.env.AGENT_TOOL_USER_CONFIG = previous;
+  }
+});
+
+test("enables every reviewer without a user config", () => {
+  expect(doctor(binDir).reviewers.enabled).toEqual(["agy", "claude", "codex", "opencode"]);
+});

@@ -1,0 +1,3 @@
+[test]
+# Keep the developer's agent-tool user config out of every test process.
+preload = ["./scripts/testing/isolateUserConfig.ts"]

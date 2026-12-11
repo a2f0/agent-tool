@@ -87,7 +87,8 @@ platform archives, a Homebrew formula, and Debian packages.
   or `opencode`. OpenCode must be 2.0 or newer: its `run` takes the variant as
   `--model provider/model#variant` and runs a private server with
   `--standalone`, replacing 1.x's `--variant` and `--pure`, and `doctor`
-  reports 1.x as incompatible.
+  reports 1.x as incompatible. Turn off a reviewer you cannot use, such as one
+  whose subscription lapsed, in the [user configuration](#user-configuration).
 - Bun 1.3.11 or newer to run the npm package.
 - Bun 1.4 or newer on `PATH` for `versions prepare`, with either install,
   because it refreshes workspace versions in `bun.lock`.
@@ -97,6 +98,7 @@ platform archives, a Homebrew formula, and Debian packages.
 
 Run `agent-tool doctor` to report installed versions and the flags the tool needs
 from each CLI, such as `gh pr checks --json` for merging, without calling a model.
+It also lists the enabled and disabled reviewers and skips probing disabled ones.
 
 ## Quick start
 
@@ -127,7 +129,7 @@ For repository workflow commands added alongside these interfaces, see
 | `proc start [--label text] [--keep] -- <command> [args...]` | Start a long-running process in its own group, logged privately and recorded for the repository |
 | `proc list` / `proc stop <id...>\|--all [--grace-ms N]` | Show recorded processes with their members and ports; stop them, SIGKILL after the grace period |
 | `teardown [--apply]` | Report what the checkout still runs or holds, and list the agent session's background `-c` shells by pid, age and name, never their arguments (`sessionShells`, never failing or stopped); `--apply` stops recorded processes not started with `--keep` |
-| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id]` | Review committed HEAD using a pinned raw-file snapshot |
+| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables |
 | `review carry <reviewed-head> <new-head> [--base ref]` | Read-only: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not |
 | `pr open [title] [--body-file file]` | Open a same-repository PR; body from the file or stdin; branch already pushed |
 | `pr checks [--wait] [--head oid] [--allow-behind] [--timeout seconds] [--interval seconds]` | Report or wait for the PR head's checks and whether the head is behind its live base; stop for that only under `merge.requireStrictBaseFreshness` |
@@ -168,7 +170,7 @@ For repository workflow commands added alongside these interfaces, see
 | `deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]` | Rank tracked source files by simplification leads (duplicated blocks, parametric clones, oversized files, long functions, suppression clusters, thin-wrapper cascades, single-caller micro-files) and optional directory hotspots (`--by-dir`) in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
 | `state-machines [path...] [--limit N] [--min-score N] [--json]` | Rank tracked source files by signals of implicit state machines in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
 | `init` / `config show` | Create or inspect data-only project policy |
-| `doctor` | Inspect local versions and required CLI flags without running a model |
+| `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
 
 Global options are `--repo <directory>` and `--config <file>`. Effort accepts
 `low`, `medium`, `high`, `xhigh`, and `max`; the default is `xhigh` for Claude
@@ -567,6 +569,32 @@ The policy is data only: no commitlint binary or JavaScript config runs.
   level missing from the map is passed to OpenCode unchanged. A review passes
   `<opencodeModel>#<variant>` as OpenCode's `--model`, so neither may contain
   `#`.
+
+### User configuration
+
+Which reviewers you can use depends on your own subscriptions and logins, not
+on the repository, so it lives in a per-user file that every repository on the
+machine shares: `AGENT_TOOL_USER_CONFIG` when set (the file must then exist),
+else `$XDG_CONFIG_HOME/agent-tool/config.json`, else
+`~/.config/agent-tool/config.json`. It may be a link, for example into a
+dotfiles checkout. Without the file every reviewer is enabled.
+
+```json
+{
+  "schemaVersion": 1,
+  "review": { "disabled": ["codex", "opencode"] }
+}
+```
+
+`review.disabled` lists reviewers to turn off, from `agy`, `claude`, `codex`,
+and `opencode`. `review` and the legacy `solicit*Review` actions refuse a
+disabled reviewer before taking a snapshot or starting a process, naming the
+file and the reviewers still enabled. `doctor` lists `reviewers.enabled` and
+`reviewers.disabled`, gives the file's path as `reviewers.userConfig`, and does
+not probe a disabled reviewer's CLI. Remove a name to turn that reviewer back
+on. Unknown settings, unknown or repeated names, and other schema versions fail
+those commands until the file is fixed. The bundled `cross-agent-review` skill
+chooses only among enabled reviewers.
 
 ### Versions
 

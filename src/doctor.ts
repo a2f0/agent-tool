@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "./config";
+import { enabledReviewers, loadUserConfig, type ReviewerName } from "./userConfig";
 
 const specifications = [
   { name: "git", help: [] as string[], flags: [] as string[] },
@@ -11,15 +12,25 @@ const specifications = [
   { name: "opencode", help: ["run", "--help"], flags: ["--standalone", "--agent", "--archived", "provider/model#variant"] },
 ];
 
+export interface DoctorReport {
+  schemaVersion: 1;
+  config: ReturnType<typeof loadConfig>;
+  /** Reviewers the user config turned off are listed here and never probed. */
+  reviewers: { userConfig: string; enabled: ReviewerName[]; disabled: ReviewerName[] };
+  tools: { name: string; version: string; compatible: boolean; missingFlags: string[] }[];
+}
+
 /** Probe only local versions and flags; never launch a model or print credentials. */
-export function doctor(rootDir: string): { schemaVersion: 1; config: ReturnType<typeof loadConfig>; tools: { name: string; version: string; compatible: boolean; missingFlags: string[] }[] } {
+export function doctor(rootDir: string): DoctorReport {
   const config = loadConfig(rootDir);
-  const tools = specifications.map(spec => {
+  const user = loadUserConfig();
+  const disabled: readonly string[] = user.review.disabled;
+  const tools = specifications.filter(spec => !disabled.includes(spec.name)).map(spec => {
     const version = spawnSync(spec.name, ["--version"], { encoding: "utf8", timeout: 3000, maxBuffer: 256 * 1024 });
     const help = spec.flags.length ? spawnSync(spec.name, spec.help, { encoding: "utf8", timeout: 3000, maxBuffer: 256 * 1024 }) : undefined;
     const helpText = `${help?.stdout ?? ""}\n${help?.stderr ?? ""}`;
     const missingFlags = spec.flags.filter(flag => !helpText.includes(flag));
     return { name: spec.name, version: version.stdout?.trim() || "unavailable", compatible: version.status === 0 && (!help || help.status === 0) && missingFlags.length === 0, missingFlags };
   });
-  return { schemaVersion: 1, config, tools };
+  return { schemaVersion: 1, config, reviewers: { userConfig: user.path, enabled: enabledReviewers(user), disabled: [...user.review.disabled] }, tools };
 }
