@@ -133,6 +133,18 @@ command, so they can be found and stopped.
    this session: fix it forward through this workflow before reporting the
    work done.
 
+When the change stops being needed at any step, such as when another session
+already shipped or opened the same fix or the user withdraws it, do not leave
+its branch behind, whether or not it was pushed or has a PR. Write why to a
+file, naming what superseded it (`Superseded by #<number>`), and preview
+`agent-tool branch abandon <branch> <head> --body-file <file>`, then run it
+with `--apply`: it closes the branch's open PR with that comment, deletes the
+branch on GitHub and here at exactly that head, and returns the checkout to the
+updated default branch. Report the abandoned branch and what superseded it.
+`agent-tool branch prune` lists branches earlier work left on GitHub, and with
+`--apply` deletes those whose PR merged or closed at their tip or that hold
+nothing the default branch lacks.
+
 Before the final report, run `agent-tool teardown` in each repository this work
 touched. Stop what the work started (`teardown --apply`, `proc stop`), stop any
 untracked process it started, and remove any detached scratch worktrees this

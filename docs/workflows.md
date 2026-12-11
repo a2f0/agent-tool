@@ -22,7 +22,12 @@ agent-tool branch check --pre-push < /tmp/push-refs
 agent-tool branch create chore/maintenance --base main --remote origin
 agent-tool branch status
 agent-tool branch push <reviewed-head-oid> --remote origin
+agent-tool branch prune [--apply]
+agent-tool branch abandon fix/duplicate <pushed-head-oid> --body-file /tmp/reason.md [--apply]
 ```
+
+`prune` and `abandon` remove branches on GitHub that no longer lead anywhere;
+[orphaned branches](#orphaned-branches) describes them.
 
 `check` accepts multiple names and always checks native Git ref validity. Naming
 policy is opt-in: adding a `branch` section enables it unless `enforce: false` is
@@ -535,7 +540,8 @@ retried after a transient failure: a network error (`i/o timeout`,
 deadline), HTTP 502, 503, or 504, or GraphQL's own query timeout. So is every
 read over Git's own transport: the `git ls-remote` of a branch that
 `pr checks`, `pr preflight`, `pr merge`, `pr open`, `repo context`,
-`repo cleanup`, `branch create`, and `branch push` use, and the base fetch
+`repo cleanup`, `branch create`, `branch push`, `branch prune`, and
+`branch abandon` use, and the base fetch
 behind `repo context --fetch`, `repo cleanup`, `pr merge`, reviews, and
 `branch create`. One classification serves every retried call, `gh` reads
 and `repo cleanup`'s checked delete included, and it also counts as transient
@@ -558,9 +564,9 @@ are never repeated blindly: `branch push` pushes once; `pr merge` sends its
 mutation once and, when it fails, reads the PR's state again to say whether it
 merged anyway (`MERGED` means do not merge again); replies, thread resolution,
 run cancellation, and `pr open` are sent once and can be rerun.
-`repo cleanup`'s REST deletion of the remote branch is the one mutation
-retried, only after rechecking it, as described under
-[checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own
+The REST deletion of a remote branch, by `repo cleanup`, `branch prune`, and
+`branch abandon`, is the one mutation retried, only after rechecking it, as
+described under [checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own
 `git ls-remote` is not retried: when it fails, the gate falls back to the old
 tip Git reported.
 
@@ -742,6 +748,54 @@ skills document that pruning: previewing cleanup before removing an ephemeral
 worktree that holds the shipped branch, and removing standalone named task
 clones after verification while preserving standing and numbered clones. Fork
 cleanup requires explicit manual remote handling and is refused by this command.
+
+## Orphaned branches
+
+```sh
+agent-tool branch abandon <branch> <head> [--body-file file]
+agent-tool branch abandon <branch> <head> [--body-file file] --apply
+agent-tool branch prune
+agent-tool branch prune --apply
+```
+
+Sessions working in parallel sometimes make the same change: one ships it, and
+the other's branch, pushed or not and with or without a PR, leads nowhere.
+`branch abandon` retires such a branch at the head its owner names. It refuses
+the default and `branch.exempt` branches, a head that a PR merged (`repo
+cleanup` prunes that), a branch heading more than one open PR, and an open PR,
+GitHub branch, or checked-out branch at any other commit. An open PR needs
+`--body-file`, which becomes its closing comment, so whoever finds the PR later
+learns what superseded it. With `--apply` it closes that PR, deletes the GitHub
+branch, and, when the checkout has the branch checked out (clean and at the
+head), switches to the updated default branch as cleanup does; it then deletes
+a local branch at the head and keeps one with further commits. The result is
+JSON naming the `completed` steps, as for cleanup. Its `--apply` belongs to the
+`release` class in [permissions](permissions.md), since it can delete commits no
+PR holds.
+
+`branch prune` finds what earlier work left behind. It reads every branch on
+GitHub with the same-repository PRs opened from it, and lists under `prune` the
+branches `--apply` deletes:
+
+- `merged` or `closed`: a PR at the branch's tip merged or closed, and none is
+  open. GitHub keeps those commits on the PR, whose page can restore the branch.
+- `contained`: no PR was opened from it, and it holds no commit the default
+  branch lacks.
+
+Under `keep` it lists the rest with a reason: the `default` branch, `exempt`
+branches, `protected` ones (classic protection, or a ruleset that forbids
+deletion), the head of an open PR (`open-pr`) or its base (`pr-base`, since
+deleting a base closes its PRs), a branch that merged more than once (`shared`,
+such as a `staging` branch missing from `branch.exempt`), commits pushed after
+its last PR (`moved`), commits on no PR and not on the default branch
+(`unmerged`, with `aheadBy`), and facts GitHub did not fully report
+(`unread`). Only an `unmerged` branch's owner can judge it: once its change is
+known to be superseded, abandon it. Each deletion rereads the branch first and
+reports one that moved (`moved`) or disappeared (`absent`) without deleting it;
+a failed deletion is reported for that branch and makes the command exit 1. The
+report also gives `deleteBranchOnMerge`, GitHub's setting that deletes a merged
+PR's branch on its own. Prune changes no local branch, and its `--apply` is in
+the `share` class, like cleanup's.
 
 ## Process teardown
 

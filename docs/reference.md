@@ -139,6 +139,8 @@ For repository workflow commands added alongside these interfaces, see
 | `push-gate hook` | Print the canonical `pre-push` body to commit as `scripts/git/hooks/pre-push` |
 | `push-gate run --pre-push <remote> <url>` | The hook's whole body: built-in trust guards, then the declared `pushGate` steps as a recorded run group, with a budget warning |
 | `push-gate check` | Read-only: the tracked hook is canonical and installed, and no declared step runs tests, builds, or installs without `allowSlow` |
+| `branch prune [--apply]` | Preview by default; delete GitHub branches whose PR merged or closed at their tip, or that hold nothing the default branch lacks ([orphaned branches](workflows.md#orphaned-branches)) |
+| `branch abandon <branch> <head> [--body-file file] [--apply]` | Preview by default; retire a branch that will not ship: close its open PR with the file as comment, delete it on GitHub and locally at that head, and return to the default branch |
 | `repo base-health [--branch name] [--limit N]` | Read the default branch's CI from GitHub: `green`, `red`, `pending`, or `no-ci`, with failing jobs, the breaking range, and open repairs |
 | `versions plan\|bump\|check <base-oid>` | Plan, rewrite, or check package versions against an exact base |
 | `versions prepare <base-oid>` | Bump, refresh `bun.lock`, validate, and commit versions; print a JSON receipt |
