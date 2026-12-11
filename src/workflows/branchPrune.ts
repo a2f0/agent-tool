@@ -72,10 +72,16 @@ export function classifyBranch(branch: BranchFacts, context: PruneContext, looku
   return { action: "keep", reason: ahead === 0 ? "contained" : "unmerged", aheadBy: ahead };
 }
 
-interface RefNode {
+/** A ref's protection as GraphQL reports it: a classic rule, or ruleset rules that apply to it. */
+interface RefGuards { branchProtectionRule: { pattern: string } | null; rules: { nodes: { type: string }[] } | null }
+/**
+ * Whether GitHub forbids deleting the branch: a classic protection rule, or a ruleset `deletion`
+ * rule. Prune and abandon share it. A token that cannot read a classic rule sees none, and GitHub
+ * then refuses the deletion itself.
+ */
+const deletionProtected = (ref: RefGuards): boolean => !!ref.branchProtectionRule || (ref.rules?.nodes ?? []).some(rule => rule.type === "DELETION");
+interface RefNode extends RefGuards {
   name: string;
-  branchProtectionRule: { pattern: string } | null;
-  rules: { nodes: { type: string }[] } | null;
   target: { oid: string; committedDate?: string } | null;
   associatedPullRequests: { totalCount: number; nodes: (BranchPr & { isCrossRepository: boolean })[] };
 }
@@ -117,7 +123,7 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
     if (!ref.target) return [{ name: ref.name, oid: null, committedDate: null, action: "keep", reason: "unread", pr: null }];
     const facts: BranchFacts = {
       name: ref.name, oid: ref.target.oid, committedDate: ref.target.committedDate ?? null,
-      protected: !!ref.branchProtectionRule || (ref.rules?.nodes ?? []).some(rule => rule.type === "DELETION"),
+      protected: deletionProtected(ref),
       prs: ref.associatedPullRequests.nodes.filter(pr => !pr.isCrossRepository).map(({ number, state, headRefOid, url }) => ({ number, state, headRefOid, url })),
       prsComplete: ref.associatedPullRequests.totalCount <= ref.associatedPullRequests.nodes.length,
     };
@@ -176,9 +182,10 @@ interface AbandonPr extends BranchPr { isCrossRepository: boolean }
  * GitHub closes the open PRs from or into a branch it deletes, so check for them right before each
  * deletion. `--head` also matches forks' branches of the same name, whose PRs this deletion leaves open.
  */
-function assertNoOpenPrs(repo: string, name: string): void {
+function assertNoOpenPrs(repo: string, name: string, closed?: number): void {
   const open = [
-    ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository),
+    // `closed` is a PR abandon just confirmed closed, which GitHub's list can still show as open.
+    ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository && pr.number !== closed),
     ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]),
   ];
   assert(!open.length, `Open PR ${open.map(pr => `#${pr.number}`).join(", ")} would close with ${name}; not deleting it.`);
@@ -225,10 +232,8 @@ export function abandonCommand(args: string[], invoked: string): number {
   assert(!stacked.length, `Branch ${name} is the base of open PR ${stacked.map(entry => `#${entry.number}`).join(", ")}; deleting it would close them, so retarget or finish them first.`);
   // Refuse before closing anything: GitHub would reject deleting a protected branch, and a branch PRs merged into is long-lived.
   const [owner, repoName] = repo.nameWithOwner.split("/") as [string, string];
-  const facts = graphql<{ repository: { ref: { branchProtectionRule: unknown; rules: { nodes: { type: string }[] } | null } | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
-  // GraphQL may hide a protection rule from a token without admin rights; REST's `protected` needs only read access.
-  const restProtected = facts.ref !== null && json<{ protected: unknown }>(["api", `repos/${repo.nameWithOwner}/branches/${encodeURIComponent(name)}`, "--jq", "{protected: .protected}"]).protected !== false;
-  assert(!restProtected && !facts.ref?.branchProtectionRule && !(facts.ref?.rules?.nodes ?? []).some(rule => rule.type === "DELETION"), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
+  const facts = graphql<{ repository: { ref: RefGuards | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
+  assert(!facts.ref || !deletionProtected(facts.ref), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
   // A count GitHub leaves out refuses too, as prune keeps such a branch `unread`.
   assert(facts.pullRequests?.totalCount === 0, `PRs have merged into ${name}, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const body = bodyFile === undefined ? undefined : readFileSync(path.resolve(invoked, bodyFile), "utf8").trim();
@@ -252,8 +257,8 @@ export function abandonCommand(args: string[], invoked: string): number {
     // Leave the branch first, as cleanup does: a switch that cannot happen stops abandon before GitHub changes.
     if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
     if (pr) { closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
-    if (remoteBranchHead(url, name)) assertNoOpenPrs(repo.nameWithOwner, name);
-    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPrs(repo.nameWithOwner, name))) completed.push("deleted-remote-branch");
+    if (remoteBranchHead(url, name)) assertNoOpenPrs(repo.nameWithOwner, name, pr?.number);
+    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPrs(repo.nameWithOwner, name, pr?.number))) completed.push("deleted-remote-branch");
     if (localBranch === "delete") { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
     output({ ...plan, applied: true, completed }); return 0;
   } catch (error) { output({ ...plan, applied: true, completed, error: (error as Error).message }); return 1; }
