@@ -555,10 +555,13 @@ scanner stops counting a block once it has more than 12 copies. A 13th copy of
 a block therefore lowers the counts of every directory that holds one instead
 of raising them, and the check passes. The ratchet catches a block's first
 copies, not its spread past a dozen; review a sharp drop in a directory's count
-as closely as a rise. Run the
-check in a push gate step and in CI. It reads every tracked source file, so
-it costs about as much as `deslop --include-tests`: about 13 seconds for
-12,000 files.
+as closely as a rise.
+
+Run the check in a push gate step and in CI. It reads every tracked source
+file, so it costs about as much as `deslop --include-tests`: about 13 seconds
+for 12,000 files. With `--json`, every outcome is one JSON object: a check's
+`status` is `pass`, `grew`, or `recount`, and a failure's is `missing`,
+`error`, or `usage`, with a `message`.
 
 ## Configuration
 

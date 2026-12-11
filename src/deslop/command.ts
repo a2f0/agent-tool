@@ -300,16 +300,26 @@ export function render(reports: DeslopRepoReport[]): string {
   return out.join("\n");
 }
 
-/** The baseline's real path and its path inside the repository, or why it cannot be used and the exit status. */
-function locateBaseline(root: string, file: string): { real: string; relative: string } | { error: string; exit: number } {
-  let parent: string;
-  try { parent = realpathSync(path.dirname(file)); } catch { return { error: `No duplication baseline at ${file}: ${path.dirname(file)} does not exist.`, exit: 1 }; }
-  const real = path.join(parent, path.basename(file));
-  const relative = path.relative(root, real);
-  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    return { error: `The baseline must be a file inside ${root}.`, exit: 2 };
+/** `file` with its nearest existing ancestor resolved, so a missing parent still has a real location. */
+function resolveExisting(file: string): string {
+  const missing: string[] = [path.basename(file)];
+  for (let directory = path.dirname(file); ; directory = path.dirname(directory)) {
+    try { return path.join(realpathSync(directory), ...missing); }
+    catch {
+      if (path.dirname(directory) === directory) return file;
+      missing.unshift(path.basename(directory));
+    }
   }
-  return { real, relative: relative.split(path.sep).join("/") };
+}
+
+/** The baseline's real path, its path inside the repository, and whether its directory exists; null when outside. */
+function locateBaseline(root: string, file: string): { real: string; relative: string; parentExists: boolean } | null {
+  const real = resolveExisting(file);
+  const relative = path.relative(root, real);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  let parentExists: boolean;
+  try { parentExists = realpathSync(path.dirname(real)) === path.dirname(real); } catch { parentExists = false; }
+  return { real, relative: relative.split(path.sep).join("/"), parentExists };
 }
 
 /** A path as one shell word, quoted only when it needs it. */
@@ -324,23 +334,27 @@ type RatchetMode =
 
 /** Exit status: 0 when no directory grew or the baseline was recorded, 1 otherwise, 2 for usage errors. */
 function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: string, print: (text: string) => void, invoked: string): number {
+  // With --json every outcome is one JSON object, failures included.
+  const fail = (status: "missing" | "error" | "usage", message: string, baseline?: string): number => {
+    print(options.json ? JSON.stringify({ ...(baseline === undefined ? {} : { baseline }), status, message }, null, 2) : message);
+    return status === "usage" ? 2 : 1;
+  };
   const here = toplevel(cwd);
-  if (!here) {
-    print(`${cwd} is not inside a git repository.`);
-    return 2;
-  }
+  if (!here) return fail("usage", `${cwd} is not inside a git repository.`);
   const root = realpathSync(here);
   const located = locateBaseline(root, path.resolve(invoked, options.baseline));
-  if ("error" in located) {
-    print(located.error);
-    return located.exit;
-  }
+  if (!located) return fail("usage", `The baseline must be a file inside ${root}.`);
   const { real, relative } = located;
   // Suggested from where the command ran, since --baseline resolves from there,
   // keeping --repo when that directory belongs to another repository.
   const invokedTop = toplevel(invoked);
   const repo = invokedTop && realpathSync(invokedTop) === root ? "" : `--repo ${shellWord(path.relative(invoked, root) || ".")} `;
   const apply = `agent-tool ${repo}deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
+  if (!located.parentExists) {
+    return options.apply
+      ? fail("error", `${path.posix.dirname(relative)} does not exist; create it before recording ${relative}.`, relative)
+      : fail("missing", `No duplication baseline at ${relative}; record one with \`${apply}\`.`, relative);
+  }
   let mode: RatchetMode;
   try {
     // locateBaseline resolved every parent, so only the file itself could be a link;
@@ -354,13 +368,9 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     }
     if (options.apply) mode = { status: "record", baseline };
     else if (baseline) mode = { status: "check", baseline };
-    else {
-      print(`No duplication baseline at ${relative}; record one with \`${apply}\`.`);
-      return 1;
-    }
+    else return fail("missing", `No duplication baseline at ${relative}; record one with \`${apply}\`.`, relative);
   } catch (error) {
-    print(`${relative}: ${(error as Error).message}`);
-    return 1;
+    return fail("error", `${relative}: ${(error as Error).message}`, relative);
   }
   const printCheck = (baseline: DuplicationBaseline, result: RatchetResult, files: DeslopFileReport[]): void => {
     if (!options.json) {
@@ -378,18 +388,14 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     return 1;
   }
   const report = scanRepository(path.basename(root), root, { limit: 0, minScore: 0, includeTests: true, byDir: true });
-  if (report.error) {
-    print(`${root}: ${report.error}`);
-    return 1;
-  }
+  if (report.error) return fail("error", `${root}: ${report.error}`, relative);
   const counts = duplicatedLinesByDirectory(report.directories ?? []);
   if (mode.status === "record") {
     const recorded = recordBaseline(counts, mode.baseline?.threshold ?? DEFAULT_THRESHOLD);
     try {
       replaceFile(real, new TextEncoder().encode(formatBaseline(recorded)));
     } catch (error) {
-      print(`${relative}: ${(error as Error).message}`);
-      return 1;
+      return fail("error", `${relative}: ${(error as Error).message}`, relative);
     }
     const changes = recordedChanges(mode.baseline, recorded);
     const fresh = startsOver(mode.baseline);

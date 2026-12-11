@@ -78,9 +78,10 @@ function count(value: unknown, context: string, minimum: number): number {
   return value;
 }
 
+/** A directory as Git lists it: "." for the root, else slash-separated names (a POSIX name may hold a backslash). */
 function isDirectoryKey(key: string): boolean {
   if (key === ".") return true;
-  return key.length > 0 && !key.includes("\\") && !key.includes("\0")
+  return key.length > 0 && !key.includes("\0")
     && key.split("/").every(part => part !== "" && part !== "." && part !== "..");
 }
 

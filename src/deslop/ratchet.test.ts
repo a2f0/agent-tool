@@ -80,7 +80,8 @@ describe("duplication ratchet", () => {
     expect(() => parseBaseline(JSON.stringify(baseline({}, 10, 0)))).toThrow("countVersion must be an integer of at least 1");
     expect(() => parseBaseline(JSON.stringify({ ...baseline({}), directories: [] }))).toThrow("directories must be an object");
     expect(() => parseBaseline(JSON.stringify(baseline({ "src/a": -1 })))).toThrow('directories["src/a"] must be an integer');
-    for (const key of ["", "/src", "src/../x", "src//a", "./src", "src\\a"]) {
+    expect(parseBaseline(formatBaseline(recordBaseline(counts({ "src/a\\b": 12 }), 10)))).toEqual(baseline({ "src/a\\b": 12 }));
+    for (const key of ["", "/src", "src/../x", "src//a", "./src", "src/\0"]) {
       expect(() => parseBaseline(JSON.stringify(baseline({ [key]: 1 })))).toThrow("not a repository-relative directory");
     }
   });
@@ -232,7 +233,15 @@ describe("duplication ratchet", () => {
     const root = repository({ "src/a.ts": BLOCK });
     const outside = realpathSync(tempDir("agent-tool-ratchet-outside"));
     expect(run(["--baseline", path.join(outside, "dup.json"), "--apply"], root).code).toBe(2);
-    expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toMatchObject({ code: 1 });
+    expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toEqual({
+      code: 1,
+      text: "No duplication baseline at missing/dup.json; record one with `agent-tool deslop --baseline missing/dup.json --apply`.",
+    });
+    expect(run(["--baseline", "missing/dup.json", "--apply"], root)).toEqual({ code: 1, text: "missing does not exist; create it before recording missing/dup.json." });
+    expect(run(["--baseline", path.join(outside, "missing", "dup.json")], root).code).toBe(2);
+    expect(JSON.parse(run(["--baseline", "missing/dup.json", "--json"], root).text)).toMatchObject({ baseline: "missing/dup.json", status: "missing" });
+    expect(JSON.parse(run(["--baseline", path.join(outside, "dup.json"), "--json"], root).text)).toMatchObject({ status: "usage" });
+    expect(run(["--baseline", "dup.json"], outside)).toEqual({ code: 2, text: `${outside} is not inside a git repository.` });
     // From another repository, the suggestion keeps --repo.
     const other = repository({ "x.ts": "export const x = 1;\n" });
     expect(run(["--baseline", path.join(root, "dup.json")], root).text).not.toContain("--repo");
@@ -247,6 +256,7 @@ describe("duplication ratchet", () => {
     expect(run(["--baseline", "..dotted.json", "--apply"], root).code).toBe(0);
     writeFileSync(path.join(root, "bad.json"), "{}\n");
     expect(run(["--baseline", "bad.json", "--apply"], root)).toEqual({ code: 1, text: "bad.json: The baseline's schemaVersion must be 1." });
+    expect(JSON.parse(run(["--baseline", "bad.json", "--json"], root).text)).toEqual({ baseline: "bad.json", status: "error", message: "bad.json: The baseline's schemaVersion must be 1." });
 
     writeFileSync(path.join(root, "old.json"), formatBaseline(baseline({ src: 50 }, 10, DUPLICATION_COUNT_VERSION + 1)));
     // Counts under other rules are never compared, so the check does not scan: a broken index cannot fail it.
