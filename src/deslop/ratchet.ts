@@ -40,7 +40,7 @@ export interface RatchetGrowth {
 /** A recorded directory under its entry, or one whose entry the threshold makes unnecessary. */
 export interface RatchetSlack {
   readonly directory: string;
-  readonly allowed: number;
+  readonly entry: number;
   readonly current: number;
 }
 
@@ -137,11 +137,11 @@ export function compareBaseline(baseline: DuplicationBaseline, counts: ReadonlyM
   }
   const grown = new Set(grew.map(item => item.directory));
   const slack: RatchetSlack[] = [];
-  for (const [directory, allowed] of Object.entries(baseline.directories)) {
+  for (const [directory, entry] of Object.entries(baseline.directories)) {
     const current = counts.get(directory) ?? 0;
     // A grown directory is re-recorded anyway; any other entry is slack when the
     // directory fell under it or the threshold alone would allow it.
-    if (!grown.has(directory) && (current < allowed || current <= baseline.threshold)) slack.push({ directory, allowed, current });
+    if (!grown.has(directory) && (current < entry || current <= baseline.threshold)) slack.push({ directory, entry, current });
   }
   grew.sort((a, b) => b.current - b.allowed - (a.current - a.allowed) || byCodeUnit(a.directory, b.directory));
   slack.sort((a, b) => byCodeUnit(a.directory, b.directory));
@@ -187,8 +187,8 @@ export function duplicatedFiles(files: readonly DeslopFileReport[], directory: s
 
 function describeSlack(item: RatchetSlack, threshold: number): string {
   return item.current <= threshold
-    ? `${item.directory}: ${item.current} duplicated lines, at or under the ${threshold}-line threshold; its entry of ${item.allowed} can go`
-    : `${item.directory}: ${item.current} duplicated lines, under its entry of ${item.allowed}`;
+    ? `${item.directory}: ${item.current} duplicated lines, at or under the ${threshold}-line threshold; its entry of ${item.entry} can go`
+    : `${item.directory}: ${item.current} duplicated lines, under its entry of ${item.entry}`;
 }
 
 /** Human-readable check report. `apply` is the command that records the baseline. */
@@ -219,9 +219,10 @@ export function renderCheck(file: string, baseline: DuplicationBaseline, result:
     out.push(`No directory's duplicated lines grew (${recorded} recorded over the ${baseline.threshold}-line threshold in ${file}).`);
   }
   if (result.slack.length > 0) {
-    const lines = result.slack.reduce((total, item) => total + Math.max(0, item.allowed - item.current), 0);
+    const lines = result.slack.reduce((total, item) => total + Math.max(0, item.entry - item.current), 0);
+    const one = result.slack.length === 1;
     out.push(
-      `${result.slack.length} recorded ${result.slack.length === 1 ? "directory is" : "directories are"} under the baseline by ${lines} lines in all; \`${apply}\` records the lower counts:`,
+      `${result.slack.length} recorded ${one ? "directory needs a lower entry or none" : "directories need lower entries or none"}${lines > 0 ? ` (${lines} lines under them in all)` : ""}; \`${apply}\` records the current counts:`,
       ...result.slack.map(item => `  ${describeSlack(item, baseline.threshold)}`),
     );
   }

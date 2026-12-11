@@ -537,8 +537,9 @@ lists the entries that rose. Each one needs a reason in review. To change the
 threshold, edit it and run `--apply`. A growing directory's report names the
 files that carry its duplicated lines and the peers they repeat, which is
 where reuse usually starts. When two branches both recorded the file, resolve
-a conflict in it by running `--apply` again on the merged tree rather than by
-hand: a hand-merged entry can be a count that neither tree has.
+a conflict in it by taking either side (`git checkout --theirs -- <file>`)
+and running `--apply` on the merged tree, not by merging entries by hand: a
+hand-merged entry can be a count that neither tree has.
 
 Counts are directory-level, not recursive, and include every tracked file the
 scanner reads, as the working tree holds it. A duplicated block counts in each

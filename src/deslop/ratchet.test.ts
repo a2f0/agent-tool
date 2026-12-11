@@ -12,6 +12,7 @@ import {
   recordBaseline,
   recordedChanges,
   renderCheck,
+  renderRecord,
   startsOver,
 } from "./ratchet";
 import { type DeslopDirectoryReport, scanSources } from "./scan";
@@ -110,20 +111,26 @@ describe("duplication ratchet", () => {
     const recorded = baseline({ "src/a": 30, "src/b": 20, "src/c": 15, "src/gone": 40, "src/even": 10 });
     expect(compareBaseline(recorded, counts({ "src/a": 30, "src/b": 20, "src/c": 15, "src/gone": 40, "src/even": 9 }))).toEqual({
       status: "pass",
-      slack: [{ directory: "src/even", allowed: 10, current: 9 }],
+      slack: [{ directory: "src/even", entry: 10, current: 9 }],
     });
     expect(compareBaseline(recorded, counts({ "src/a": 31, "src/b": 12, "src/c": 4, "src/even": 10, "src/new": 11, "src/small": 10 }))).toEqual({
       status: "grew",
       grew: [{ directory: "src/a", entry: 30, allowed: 30, current: 31 }, { directory: "src/new", entry: null, allowed: 10, current: 11 }],
       slack: [
-        { directory: "src/b", allowed: 20, current: 12 },
-        { directory: "src/c", allowed: 15, current: 4 },
-        { directory: "src/even", allowed: 10, current: 10 },
-        { directory: "src/gone", allowed: 40, current: 0 },
+        { directory: "src/b", entry: 20, current: 12 },
+        { directory: "src/c", entry: 15, current: 4 },
+        { directory: "src/even", entry: 10, current: 10 },
+        { directory: "src/gone", entry: 40, current: 0 },
       ],
     });
     // An entry only raises an allowance: one under the threshold allows the threshold, and can go.
-    expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 }))).toEqual({ status: "pass", slack: [{ directory: "src/a", allowed: 5, current: 6 }] });
+    const unneeded = compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 }));
+    expect(unneeded).toEqual({ status: "pass", slack: [{ directory: "src/a", entry: 5, current: 6 }] });
+    expect(renderCheck("dup.json", baseline({ "src/a": 5 }), unneeded, [], "apply")).toBe([
+      "No directory's duplicated lines grew (1 recorded over the 10-line threshold in dup.json).",
+      "1 recorded directory needs a lower entry or none; `apply` records the current counts:",
+      "  src/a: 6 duplicated lines, at or under the 10-line threshold; its entry of 5 can go",
+    ].join("\n"));
     expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 11 }))).toEqual({
       status: "grew",
       grew: [{ directory: "src/a", entry: 5, allowed: 10, current: 11 }],
@@ -147,6 +154,14 @@ describe("duplication ratchet", () => {
     ]);
     expect(recordedChanges(baseline({ "src/a": 30 }, 10, DUPLICATION_COUNT_VERSION + 1), after)).toHaveLength(4);
     expect(recordedChanges(undefined, after).map(change => change.before)).toEqual([null, null, null, null]);
+    expect(renderRecord("dup.json", after, recordedChanges(before, after), false)).toBe([
+      "Recorded 4 directories over the 10-line threshold in dup.json.",
+      "2 entries rose; give the reason in review:",
+      "  src/a: 30 -> 35",
+      "  src/d: new entry of 11",
+      "2 entries fell or were removed.",
+    ].join("\n"));
+    expect(renderRecord("dup.json", after, [], true)).toBe(`Recorded 4 directories over the 10-line threshold in dup.json, a new baseline under count version ${DUPLICATION_COUNT_VERSION}.`);
   });
 
   test("parses --baseline and --apply and refuses them with ranking options or paths", () => {
@@ -198,7 +213,7 @@ describe("duplication ratchet", () => {
     gitIn(root, "rm", "-q", "--cached", "src/a/three.ts", "src/b/two.ts");
     const slack = run(["--baseline", "dup.json"], root);
     expect(slack.code).toBe(0);
-    expect(slack.text).toContain("2 recorded directories are under the baseline by");
+    expect(slack.text).toContain(`2 recorded directories need lower entries or none (${entries["src/a"]! + entries["src/b"]!} lines under them in all)`);
     expect(slack.text).toContain("src/b: 0 duplicated lines, at or under the 2-line threshold; its entry of");
     expect(JSON.parse(run(["--baseline", "dup.json", "--apply", "--json"], root).text)).toEqual({
       baseline: "dup.json",

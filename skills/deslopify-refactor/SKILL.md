@@ -206,7 +206,8 @@ increase **wave throughput** rather than PR size:
    something stops it. Where the repository keeps a duplication ratchet, each
    slice records its lower counts (`agent-tool deslop --baseline <file> --apply`);
    where it keeps none, propose one before the second wave. Parallel slices
-   all rewrite that one file: after integrating the base, run `--apply` again
+   all rewrite that one file: when integrating the base conflicts there, take
+   either side (`git checkout --theirs -- <file>`) and run `--apply` again
    instead of merging its entries by hand.
 5. **Track cumulative progress**: keep per-PR accepted/deferred records in each
    PR body and record remaining campaign slices in a tracking issue (when
