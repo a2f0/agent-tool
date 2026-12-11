@@ -405,13 +405,20 @@ project's bezel with its label as a caption. Each slide is a `<picture>` whose
 light capture is the image and whose dark capture, when there is one, is a
 `(prefers-color-scheme: dark)` source. The row is a plain scroller that shows
 each slide once and stops at its ends: scrolling past the last slide goes no
-further, and neither does scrolling back before the first. Previous and next
-buttons scroll by the slides that fit, stopping at either end. A button whose
+further, and neither does scrolling back before the first. Vertical wheel input
+always scrolls the page, never the track. On desktop fine-pointer devices
+(`hover: hover` and `pointer: fine`), scroll snapping is disabled so horizontal
+wheel ticks, trackpad swipes, and scrollbar drags do not snap back, and a subtle
+thin horizontal scrollbar appears when the row overflows (styled with
+`--shots-scrollbar`); on touch and coarse-pointer devices, the track keeps
+mandatory horizontal scroll snapping and hides its scrollbar. The controls row
+stays below the track: previous and next buttons scroll by the slides that fit,
+stopping at either end. A button whose
 direction cannot move (previous at the start, next at the end, both when every
 slide fits) has `aria-disabled="true"`: it stays focusable, so keyboard focus
 is not lost on reaching the last page, screen readers announce it as
 unavailable, and pressing it does nothing. The state follows every scroll,
-whether by touch, trackpad, keyboard, or the buttons, and every resize. The
+whether by touch, trackpad, scrollbar, keyboard, or the buttons, and every resize. The
 first slide's image, which rests at the start edge on load, is eager with
 `fetchpriority="high"`; every other image is lazy. A `view-all-href` link
 renders with the controls (also when there is one screen and no step buttons),
@@ -461,6 +468,7 @@ Keep the button visible there, since it can hold keyboard focus.
 | `--shots-lightbox-radius` | Corner radius of a frameless lightbox image |
 | `--shots-expanded-z` | Stacking order of the expanded gallery |
 | `--shots-carousel-slide-width`, `--shots-carousel-gap`, `--shots-carousel-padding` | Carousel slide width, gap, and inline padding |
+| `--shots-scrollbar` | Horizontal scrollbar for the desktop carousel track, default muted ink at 45% opacity |
 | `--shots-link` | The carousel's view-all link, default `--shots-ink` |
 
 Class names (`shots-gallery`, `shots-toolbar`, `shots-track`, `shots-slide`,

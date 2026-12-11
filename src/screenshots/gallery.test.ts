@@ -587,4 +587,20 @@ describe("<screenshot-carousel> scrolling, on a simulated layout", () => {
     expect($$(carousel, "[data-clone]")).toEqual([]);
     carousel.remove();
   });
+
+  test("vertical wheel events over the track are left to page scroll without moving the carousel", async () => {
+    width = 600;
+    const carousel = mount(seven);
+    const track = $(carousel, ".shots-carousel-track");
+    const wheel = (deltaY: number, deltaX = 0) => {
+      const event = new WheelEvent("wheel", { deltaX, deltaY, bubbles: true, cancelable: true });
+      for (const [name, value] of Object.entries({ shiftKey: false, ctrlKey: false, metaKey: false })) Object.defineProperty(event, name, { value });
+      track.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    expect([wheel(120), wheel(-120), track.scrollLeft]).toEqual([false, false, 0]);
+    scroll(carousel, 264);
+    expect([wheel(120), wheel(-120), track.scrollLeft]).toEqual([false, false, 264]);
+    carousel.remove();
+  });
 });

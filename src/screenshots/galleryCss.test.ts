@@ -71,6 +71,31 @@ function selectors(css: string): string[] {
   return found;
 }
 
+/** Top-level blocks matching `prelude`, with comments stripped. */
+function blocks(source: string, prelude: string): string[] {
+  const clean = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const found: string[] = [];
+  let depth = 0, start = 0, bodyStart = -1, matched = false;
+  for (let index = 0; index < clean.length; index += 1) {
+    const char = clean[index];
+    if (char === "{") {
+      if (depth === 0) {
+        matched = clean.slice(start, index).trim() === prelude;
+        bodyStart = index + 1;
+      }
+      depth += 1;
+    } else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        if (matched) found.push(clean.slice(bodyStart, index).trim());
+        start = index + 1;
+        matched = false;
+      }
+    }
+  }
+  return found;
+}
+
 const css = readFileSync(new URL("./gallery.css", import.meta.url), "utf8");
 const all = selectors(css);
 const compare = (a: Specificity, b: Specificity) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -128,5 +153,33 @@ describe("gallery.css specificity", () => {
 
   test("no rule styles by data-theme, which sites use for their own themes", () => {
     expect(css).not.toMatch(/data-theme/);
+  });
+
+  test("carousel keeps touch scroll snapping and hidden scrollbars, and switches to free thin-scrollbar scrolling on fine pointers", () => {
+    const host = blocks(css, ":where(screenshot-gallery, screenshot-carousel)").join("\n");
+    expect(host).toContain("--_shots-scrollbar: var(--shots-scrollbar, color-mix(in srgb, var(--_shots-ink-muted) 45%, transparent));");
+
+    const track = blocks(css, ".shots-carousel-track").join("\n");
+    expect(track).toContain("overflow-x: auto;");
+    expect(track).toContain("overflow-y: hidden;");
+    expect(track).toContain("scroll-snap-type: x mandatory;");
+    expect(track).toContain("scrollbar-width: none;");
+    expect(blocks(css, ".shots-carousel-track::-webkit-scrollbar")).toEqual([]);
+
+    const coarse = blocks(css, "@media (hover: none), (pointer: coarse)").join("\n");
+    expect(blocks(coarse, ".shots-carousel-track::-webkit-scrollbar").join("\n")).toContain("display: none;");
+
+    const fine = blocks(css, "@media (hover: hover) and (pointer: fine)").join("\n");
+    const fineTrack = blocks(fine, ".shots-carousel-track").join("\n");
+    expect(fineTrack).toContain("padding-bottom: 1.5rem;");
+    expect(fineTrack).toContain("scroll-snap-type: none;");
+    expect(fineTrack).toContain("scrollbar-width: thin;");
+    expect(fineTrack).toContain("scrollbar-color: var(--_shots-scrollbar) transparent;");
+    expect(blocks(fine, ".shots-carousel-track::-webkit-scrollbar").join("\n")).toContain("height: 6px;");
+    expect(blocks(fine, ".shots-carousel-track::-webkit-scrollbar-track").join("\n")).toContain("background: transparent;");
+    const thumb = blocks(fine, ".shots-carousel-track::-webkit-scrollbar-thumb").join("\n");
+    expect(thumb).toContain("border-radius: 999px;");
+    expect(thumb).toContain("background: var(--_shots-scrollbar);");
+    expect(blocks(fine, ".shots-carousel-controls").join("\n")).toContain("margin-top: 0.75rem;");
   });
 });
