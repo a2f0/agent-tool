@@ -221,6 +221,7 @@ describe("duplication ratchet", () => {
     expect(slack.text).toContain("src/b: 0 duplicated lines, at or under the 2-line threshold; its entry of");
     expect(JSON.parse(run(["--baseline", "dup.json", "--apply", "--json"], root).text)).toEqual({
       baseline: "dup.json",
+      status: "recorded",
       threshold: 2,
       directories: 0,
       fresh: false,
@@ -245,7 +246,9 @@ describe("duplication ratchet", () => {
     expect(JSON.parse(run(["--baseline", "missing/dup.json", "--json"], root).text)).toMatchObject({ baseline: "missing/dup.json", status: "missing" });
     expect(JSON.parse(run(["--baseline", path.join(outside, "dup.json"), "--json"], root).text)).toMatchObject({ status: "usage" });
     expect(run(["--baseline", "dup.json"], outside)).toEqual({ code: 2, text: `${outside} is not inside a git repository.` });
-    expect(run(["--baseline", ".git/info/attributes", "--apply"], root)).toEqual({ code: 2, text: `The baseline must be a file inside ${root}, outside .git.` });
+    for (const target of [".git/info/exclude.json", ".GIT/dup.json", "sub/.git/dup.json", ".husky/pre-commit", "dup"]) {
+      expect(run(["--baseline", target, "--apply"], root)).toEqual({ code: 2, text: `The baseline must be a .json file inside ${root}, outside .git.` });
+    }
     for (const argv of [["--baseline", "dup.json", "--limit", "3", "--json"], ["--apply", "--json", "--baseline"]]) {
       expect(JSON.parse(run(argv, root).text)).toMatchObject({ status: "usage" });
     }
@@ -261,6 +264,7 @@ describe("duplication ratchet", () => {
     expect(run(["--baseline", "linked.json"], root)).toEqual({ code: 1, text: "linked.json: linked.json is not a regular file." });
 
     expect(run(["--baseline", "..dotted.json", "--apply"], root).code).toBe(0);
+    expect(run(["--baseline", "upper.JSON", "--apply"], root).code).toBe(0);
     writeFileSync(path.join(root, "bad.json"), "{}\n");
     expect(run(["--baseline", "bad.json", "--apply"], root)).toEqual({ code: 1, text: "bad.json: The baseline's schemaVersion must be 1." });
     expect(JSON.parse(run(["--baseline", "bad.json", "--json"], root).text)).toEqual({ baseline: "bad.json", status: "error", message: "bad.json: The baseline's schemaVersion must be 1." });

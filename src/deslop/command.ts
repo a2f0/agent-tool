@@ -317,8 +317,9 @@ function locateBaseline(root: string, file: string): { real: string; relative: s
   const real = resolveExisting(file);
   const relative = path.relative(root, real);
   if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
-  // Recording is allowed without a prompt, so it writes only working-tree files, never Git's own.
-  if (relative.split(path.sep)[0] === ".git") return null;
+  // Recording is allowed without a prompt, so it writes only a JSON file in the working tree:
+  // never into any repository's Git directory (in any case), and never a script a hook could run.
+  if (relative.split(path.sep).some(part => part.toLowerCase() === ".git") || path.extname(real).toLowerCase() !== ".json") return null;
   let parentExists: boolean;
   try { parentExists = realpathSync(path.dirname(real)) === path.dirname(real); } catch { parentExists = false; }
   return { real, relative: relative.split(path.sep).join("/"), parentExists };
@@ -345,7 +346,7 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   if (!here) return fail("usage", `${cwd} is not inside a git repository.`);
   const root = realpathSync(here);
   const located = locateBaseline(root, path.resolve(invoked, options.baseline));
-  if (!located) return fail("usage", `The baseline must be a file inside ${root}, outside .git.`);
+  if (!located) return fail("usage", `The baseline must be a .json file inside ${root}, outside .git.`);
   const { real, relative } = located;
   // Suggested from where the command ran, since --baseline resolves from there,
   // keeping --repo when that directory belongs to another repository.
@@ -359,8 +360,9 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   }
   let mode: RatchetMode;
   try {
-    // locateBaseline resolved every parent, so only the file itself could be a link;
-    // reading refuses that as irregular, and recording checks again before it writes.
+    // locateBaseline resolved every parent, so only the file itself could be a link:
+    // reading refuses one as irregular, and replaceFile's rename replaces a link
+    // instead of following it, even one made during the scan.
     if (options.apply) assertNoLinks(root, real);
     const read = readRegularFile(real);
     if (read.status === "irregular") throw new Error(`${relative} is not a regular file.`);
@@ -402,7 +404,7 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
     const changes = recordedChanges(mode.baseline, recorded);
     const fresh = startsOver(mode.baseline);
     print(options.json
-      ? JSON.stringify({ baseline: relative, threshold: recorded.threshold, directories: Object.keys(recorded.directories).length, fresh, changes }, null, 2)
+      ? JSON.stringify({ baseline: relative, status: "recorded", threshold: recorded.threshold, directories: Object.keys(recorded.directories).length, fresh, changes }, null, 2)
       : renderRecord(relative, recorded, changes, fresh));
     return 0;
   }
