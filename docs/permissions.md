@@ -26,7 +26,7 @@ out of agent sessions where that matters.
 | Class | Decision | Commands |
 | --- | --- | --- |
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry`, `perf diff`, and `screenshots status` |
-| `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, and applied skill or hook installs |
+| `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
 | `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
 | `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
@@ -239,7 +239,7 @@ and records what it owns in `.agent-tool-permissions.json`:
   asks gets no rule in either form. When both forms allow, they still allow.
   Generated grouping uses
   the stricter decision and, on a decision tie, the applied effect: cleanup is
-  grouped under `share`, teardown and applied skill/hook installs under `local`,
+  grouped under `share`, teardown, `deslop --apply`, and applied skill/hook installs under `local`,
   not their read-only previews. These labels are descriptive, not additional
   permission ranks. Reinstalling replaces the managed file and removes the
   forced prompts written by older versions. A locally edited rules file is
