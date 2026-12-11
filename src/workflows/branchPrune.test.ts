@@ -91,8 +91,15 @@ else if(a[0]==='api'&&a.includes('DELETE')){
   if(s.lostDelete===name){s.lostDelete=null;s.prs[name+'^base']=[{number:12,state:'OPEN',headRefOid:'c'.repeat(40)}];writeFileSync(file,JSON.stringify(s));console.error('Delete "https://api.github.com/repos/o/r/git/refs": dial tcp 140.82.112.6:443: i/o timeout');process.exit(1);}
   appendFileSync(file+'.deleted',name+'\\n');remote('update-ref','-d','refs/heads/'+name);
 }
-else if(a[0]==='pr'&&a[1]==='list'&&a.includes('--base'))say(s.prs[a[a.indexOf('--base')+1]+'^base']??[]);
-else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1], open=a[a.indexOf('--state')+1]==='open';say((s.prs[head]??[]).filter(pr=>!open||pr.state==='OPEN'||(s.lagging&&pr.state==='CLOSED')).map(({fork,...pr})=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:!!fork})));}
+else if(a[0]==='pr'&&a[1]==='list'&&a.includes('--base')){
+  // lateBase: a PR into the branch opens after the first look at its open PRs.
+  const base=a[a.indexOf('--base')+1];
+  if(s.lateBase===base){s.lateBaseCalls=(s.lateBaseCalls??0)+1;writeFileSync(file,JSON.stringify(s));if(s.lateBaseCalls>1){say([{number:13}]);process.exit(0);}}
+  say(s.prs[base+'^base']??[]);
+}
+else if(a[0]==='pr'&&a[1]==='list'){const head=a[a.indexOf('--head')+1], open=a[a.indexOf('--state')+1]==='open';
+  // movedOnCheck: someone pushes to the branch while prune checks it for open PRs.
+  if(open&&s.movedOnCheck===head){remote('update-ref','refs/heads/'+head,remote('rev-parse','refs/heads/main'));}say((s.prs[head]??[]).filter(pr=>!open||pr.state==='OPEN'||(s.lagging&&pr.state==='CLOSED')).map(({fork,...pr})=>({...pr,url:'https://github.com/o/r/pull/'+pr.number,isCrossRepository:!!fork})));}
 else if(a[0]==='pr'&&a[1]==='close'){
   // closeFails: 'lands' closes it and still reports an error, as a lost response would; 'fails' only errors.
   const target=all().find(pr=>pr.number===Number(a[2]));
@@ -118,7 +125,7 @@ function pruneFixture() {
   /** PRs by head branch (`<branch>^base` lists open PRs into it), and what else GitHub reports. */
   const save = (
     prs: Record<string, Array<{ number: number; state: string; headRefOid: string; fork?: boolean }>>,
-    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails"; denied?: boolean; lagging?: boolean; hiddenClassic?: string[]; manyRules?: string[]; reopened?: boolean } = {},
+    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails"; denied?: boolean; lagging?: boolean; hiddenClassic?: string[]; manyRules?: string[]; reopened?: boolean; movedOnCheck?: string; lateBase?: string } = {},
   ) => writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases: [], mergedInto: {}, stale: {}, ghosts: [], unrelated: [], undeletable: [], classic: [], deletionRule: [], truncated: [], targetless: [], hiddenClassic: [], manyRules: [], ...more }));
   save({});
   /** Commit on a new branch from main, push it, and return to main. */
@@ -413,4 +420,23 @@ test("branch abandon refuses a head with nothing to abandon, and stops when the 
   expect(result.status).toBe(1);
   expect(JSON.parse(result.stdout)).toMatchObject({ completed: ["closed-pr"], error: expect.stringContaining("Open PR #6 would close with fix/reopened") });
   expect(f.remoteHeads()).toEqual(["fix/reopened", "main"]);
+}, 40_000);
+
+test("prune reports a branch pushed during its last checks as moved, and abandon looks for PRs into the branch again before closing", () => {
+  const f = pruneFixture();
+  const racing = f.branch("feat/racing");
+  f.save({ "feat/racing": [{ number: 1, state: "MERGED", headRefOid: racing }] }, { movedOnCheck: "feat/racing" });
+  const pruned = f.run(["branch", "prune", "--apply"]);
+  expect(pruned.status).toBe(0);
+  expect(JSON.parse(pruned.stdout).results).toEqual([{ name: "feat/racing", outcome: "moved" }]);
+  expect(f.remoteHeads()).toEqual(["feat/racing", "main"]);
+
+  writeFileSync(path.join(f.root, ".git/reason.md"), "Superseded.\n");
+  const work = f.branch("fix/late");
+  f.save({ "fix/late": [{ number: 2, state: "OPEN", headRefOid: work }] }, { lateBase: "fix/late" });
+  const abandoned = f.run(["branch", "abandon", "fix/late", work, "--body-file", ".git/reason.md", "--apply"]);
+  expect(abandoned.status).toBe(1);
+  expect(JSON.parse(abandoned.stdout)).toMatchObject({ completed: [], error: expect.stringContaining("base of open PR #13") });
+  expect(existsSync(f.stateFile + ".comment")).toBe(false);
+  expect(f.remoteHeads()).toEqual(["feat/racing", "fix/late", "main"]);
 }, 40_000);

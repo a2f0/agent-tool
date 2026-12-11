@@ -43,15 +43,17 @@ export function deleteLocalBranch(name: string, expected: string): void {
  * the ref) are confirmed again before it is resent. Returns false when the
  * branch was already absent.
  */
+/** The error `deleteRemoteBranch` raises when the GitHub branch is no longer at the expected head. */
+export const REMOTE_BRANCH_MOVED = "Remote branch changed before deletion.";
 export function deleteRemoteBranch(repo: string, url: string, name: string, expected: string, recheck?: () => void): boolean {
   const live = remoteBranchHead(url, name);
   if (!live) return false;
-  assert(live === expected, "Remote feature branch changed before deletion.");
+  assert(live === expected, REMOTE_BRANCH_MOVED);
   retryCheckedGitHubMutation(() => { read("gh", ["api", "--method", "DELETE", `repos/${repo}/git/refs/heads/${encodeURIComponent(name)}`]); }, () => {
     // These reads retry on their own too, so a recheck can add its own bounded backoff to the delete's.
     recheck?.();
     const remote = remoteBranchHead(url, name);
-    assert(!remote || remote === expected, "Remote feature branch changed before deletion.");
+    assert(!remote || remote === expected, REMOTE_BRANCH_MOVED);
     return !remote;
   });
   return true;

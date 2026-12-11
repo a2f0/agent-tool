@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { remoteBranchHead, resolveRepositoryGitUrl } from "../git/prContext";
-import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, switchToUpdatedDefault } from "./branchRefs";
+import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, REMOTE_BRANCH_MOVED, switchToUpdatedDefault } from "./branchRefs";
 import { assert, clean, flag, git, graphql, head, json, nativeBranch, oid, option, output, read, repository, type Page } from "./core";
 
 /** A same-repository PR whose head is the branch, as GitHub reports it. */
@@ -184,7 +184,11 @@ export function pruneCommand(args: string[], exempt: string[], conforms: (name: 
       // The scan can take minutes; a PR opened or reopened since then would close with the branch.
       assertNoOpenPrs(repo, branch.name);
       return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid, () => assertNoOpenPrs(repo, branch.name)) ? "deleted" : "absent" };
-    } catch (error) { return { name: branch.name, outcome: "failed", error: (error as Error).message }; }
+    } catch (error) {
+      // A push between the reread and the deletion moves the branch too, and is not a failure.
+      if ((error as Error).message === REMOTE_BRANCH_MOVED) return { name: branch.name, outcome: "moved" };
+      return { name: branch.name, outcome: "failed", error: (error as Error).message };
+    }
   });
   output({ ...summary, applied: true, results });
   return results.some(result => result.outcome === "failed") ? 1 : 0;
@@ -201,9 +205,14 @@ function assertNoOpenPrs(repo: string, name: string, closed?: number): void {
   const reopened = (number: number) => json<{ state: PrState }>(["pr", "view", String(number), "-R", repo, "--json", "state"]).state !== "CLOSED";
   const open = [
     ...json<{ number: number; isCrossRepository: boolean }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository && (pr.number !== closed || reopened(pr.number))),
-    ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]),
+    ...openPrsInto(repo, name),
   ];
   assert(!open.length, `Open PR ${open.map(pr => `#${pr.number}`).join(", ")} would close with ${name}; not deleting it.`);
+}
+const openPrsInto = (repo: string, name: string) => json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]);
+function assertNoPrsInto(repo: string, name: string): void {
+  const stacked = openPrsInto(repo, name);
+  assert(!stacked.length, `Branch ${name} is the base of open PR ${stacked.map(entry => `#${entry.number}`).join(", ")}; deleting it would close them, so retarget or finish them first.`);
 }
 
 /** Another worktree of this repository that has the branch checked out, or null. */
@@ -243,8 +252,7 @@ export function abandonCommand(args: string[], invoked: string, exempt: string[]
   const pr = open[0];
   if (pr) assert(pr.headRefOid === expected, `Open PR #${pr.number} is at ${pr.headRefOid}, not ${expected}; inspect it before abandoning.`);
   // GitHub closes the open PRs into a branch it deletes, and they may be other sessions' work.
-  const stacked = json<{ number: number }[]>(["pr", "list", "-R", repo.nameWithOwner, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]);
-  assert(!stacked.length, `Branch ${name} is the base of open PR ${stacked.map(entry => `#${entry.number}`).join(", ")}; deleting it would close them, so retarget or finish them first.`);
+  assertNoPrsInto(repo.nameWithOwner, name);
   // Refuse before closing anything: GitHub would reject deleting a protected branch, and a branch PRs merged into is long-lived.
   const [owner, repoName] = repo.nameWithOwner.split("/") as [string, string];
   const facts = graphql<{ repository: { ref: RefGuards | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
@@ -272,7 +280,8 @@ export function abandonCommand(args: string[], invoked: string, exempt: string[]
   try {
     // Leave the branch first, as cleanup does: a switch that cannot happen stops abandon before GitHub changes.
     if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
-    if (pr) { closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
+    // A PR opened into the branch since the plan would close with it, so look again before closing anything.
+    if (pr) { assertNoPrsInto(repo.nameWithOwner, name); closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
     if (remoteBranchHead(url, name)) assertNoOpenPrs(repo.nameWithOwner, name, pr?.number);
     if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPrs(repo.nameWithOwner, name, pr?.number))) completed.push("deleted-remote-branch");
     if (localBranch === "delete") { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
