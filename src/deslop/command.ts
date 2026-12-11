@@ -3,12 +3,30 @@
  * leads (duplicated blocks, parametric clones, oversized files, long functions,
  * suppression clusters, thin-wrapper cascades, and single-caller micro-files)
  * and optional directory hotspots (`--by-dir`). Read-only; it points a person
- * or agent at files worth inspecting and never edits anything.
+ * or agent at files worth inspecting and never edits anything. `--baseline`
+ * checks per-directory duplicated lines against a committed ratchet instead,
+ * and with `--apply` records that baseline, the only file it ever writes.
  */
-import { lstatSync, realpathSync, writeSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, writeSync } from "node:fs";
 import path from "node:path";
 import { isolatedGit, toplevel } from "../system/checkouts";
-import { readRegularFile } from "../system/files";
+import { assertNoLinks, readRegularFile, replaceFile } from "../system/files";
+import {
+  compareBaseline,
+  DEFAULT_THRESHOLD,
+  DUPLICATION_COUNT_VERSION,
+  type DuplicationBaseline,
+  type RatchetResult,
+  duplicatedFiles,
+  duplicatedLinesByDirectory,
+  formatBaseline,
+  parseBaseline,
+  recordBaseline,
+  recordedChanges,
+  renderCheck,
+  renderRecord,
+  startsOver,
+} from "./ratchet";
 import {
   type DeslopDirectoryReport,
   type DeslopFileReport,
@@ -27,6 +45,9 @@ export interface DeslopOptions {
   readonly minScore: number;
   readonly includeTests: boolean;
   readonly byDir: boolean;
+  /** Check (or with `apply`, record) the duplication ratchet in this file instead of ranking. */
+  readonly baseline?: string;
+  readonly apply: boolean;
 }
 
 export interface DeslopRepoReport {
@@ -48,18 +69,29 @@ export interface DeslopTarget {
 }
 
 export const USAGE = `Usage: agent-tool deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]
+       agent-tool deslop --baseline <file> [--apply] [--json]
 
 Ranks tracked source files by simplification leads: duplicated code blocks,
 parametric clones, oversized files, long functions, lint/type suppression
 clusters, exported thin-wrapper cascades, and single-caller micro-files.
-Read-only. Scans the repository holding the working directory, or the
-repository holding each named path.
+Ranking is read-only. It scans the repository holding the working directory,
+or the repository holding each named path.
 
   --limit N         files, directories, and clone clusters listed per repository (default 25; 0 lists all)
   --min-score N     skip files scoring below N (default 3)
   --include-tests   include test and fixture files (skipped by default)
   --by-dir          include directory-level hotspot rankings and test/source ratios
-  --json            JSON output for agents`;
+  --json            JSON output for agents
+
+Duplication ratchet: --baseline checks the repository holding the working
+directory, counting each directory's duplicated lines (duplicate blocks plus
+parametric clones, tests included: the dup column of --by-dir
+--include-tests). It exits 1 when a directory passes the larger of its entry
+and the file's threshold (${DEFAULT_THRESHOLD} in a new file). Fewer lines than
+recorded pass and are listed.
+
+  --baseline <file> the committed baseline, inside the repository
+  --apply           record current counts in <file>, creating it if needed`;
 
 function count(flag: string, value: string | undefined): number {
   if (value === undefined || value.startsWith("--")) throw new Error(`${flag} needs a value.`);
@@ -74,17 +106,29 @@ export function parseOptions(argv: string[]): DeslopOptions {
   let minScore = 3;
   let includeTests = false;
   let byDir = false;
+  let baseline: string | undefined;
+  let apply = false;
+  const ranking: string[] = [];
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === "--json") json = true;
-    else if (arg === "--include-tests") includeTests = true;
-    else if (arg === "--by-dir") byDir = true;
-    else if (arg === "--limit") limit = count(arg, argv[++index]);
-    else if (arg === "--min-score") minScore = count(arg, argv[++index]);
+    else if (arg === "--include-tests") { includeTests = true; ranking.push(arg); }
+    else if (arg === "--by-dir") { byDir = true; ranking.push(arg); }
+    else if (arg === "--limit") { limit = count(arg, argv[++index]); ranking.push(arg); }
+    else if (arg === "--min-score") { minScore = count(arg, argv[++index]); ranking.push(arg); }
+    else if (arg === "--baseline") {
+      const value = argv[++index];
+      if (value === undefined || value === "" || value.startsWith("--")) throw new Error("--baseline needs a file.");
+      baseline = value;
+    }
+    else if (arg === "--apply") apply = true;
     else if (arg.startsWith("-")) throw new Error(`Unknown option ${arg}.`);
     else names.push(arg);
   }
-  return { names, json, limit, minScore, includeTests, byDir };
+  if (apply && baseline === undefined) throw new Error("--apply records a baseline; name it with --baseline <file>.");
+  if (baseline !== undefined && names.length > 0) throw new Error("--baseline checks the repository holding the working directory; drop the paths.");
+  if (baseline !== undefined && ranking.length > 0) throw new Error(`--baseline counts every file in a fixed way; drop ${ranking.join(", ")}.`);
+  return { names, json, limit, minScore, includeTests, byDir, ...(baseline === undefined ? {} : { baseline }), apply };
 }
 
 /**
@@ -256,7 +300,120 @@ export function render(reports: DeslopRepoReport[]): string {
   return out.join("\n");
 }
 
-/** Exit status: 0, 1 when a repository could not be listed, 2 for usage errors. */
+/** `file` with its nearest existing ancestor resolved, so a missing parent still has a real location. */
+function resolveExisting(file: string): string {
+  const missing: string[] = [path.basename(file)];
+  for (let directory = path.dirname(file); ; directory = path.dirname(directory)) {
+    try { return path.join(realpathSync(directory), ...missing); }
+    catch {
+      if (path.dirname(directory) === directory) return file;
+      missing.unshift(path.basename(directory));
+    }
+  }
+}
+
+/** The baseline's real path, its path inside the repository, and whether its directory exists; null when outside. */
+function locateBaseline(root: string, file: string): { real: string; relative: string; parentExists: boolean } | null {
+  const real = resolveExisting(file);
+  const relative = path.relative(root, real);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  // Recording is allowed without a prompt, so it writes only a JSON file in the working tree:
+  // never into any repository's Git directory (in any case), and never a script a hook could run.
+  if (relative.split(path.sep).some(part => part.toLowerCase() === ".git") || path.extname(real).toLowerCase() !== ".json") return null;
+  let parentExists: boolean;
+  try { parentExists = statSync(path.dirname(real)).isDirectory(); } catch { parentExists = false; }
+  return { real, relative: relative.split(path.sep).join("/"), parentExists };
+}
+
+/** A path as one shell word, quoted only when it needs it. */
+function shellWord(value: string): string {
+  return /^[\w./@:+-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** What `--baseline` does: record (over an earlier baseline, if any) or check an existing one. */
+type RatchetMode =
+  | { readonly status: "record"; readonly baseline: DuplicationBaseline | undefined }
+  | { readonly status: "check"; readonly baseline: DuplicationBaseline };
+
+/** Exit status: 0 when no directory grew or the baseline was recorded, 1 otherwise, 2 for usage errors. */
+function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: string, print: (text: string) => void, invoked: string): number {
+  // With --json every outcome is one JSON object, failures included.
+  const fail = (status: "missing" | "error" | "usage", message: string, baseline?: string): number => {
+    print(options.json ? JSON.stringify({ ...(baseline === undefined ? {} : { baseline }), status, message }, null, 2) : message);
+    return status === "usage" ? 2 : 1;
+  };
+  const here = toplevel(cwd);
+  if (!here) return fail("usage", `${cwd} is not inside a git repository.`);
+  const root = realpathSync(here);
+  const located = locateBaseline(root, path.resolve(invoked, options.baseline));
+  if (!located) return fail("usage", `The baseline must be a .json file inside ${root}, outside .git.`);
+  const { real, relative } = located;
+  // Suggested from where the command ran, since --baseline resolves from there,
+  // keeping --repo when that directory belongs to another repository.
+  const invokedTop = toplevel(invoked);
+  const repo = invokedTop && realpathSync(invokedTop) === root ? "" : `--repo ${shellWord(path.relative(invoked, root) || ".")} `;
+  const apply = `agent-tool ${repo}deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
+  if (!located.parentExists) {
+    return options.apply
+      ? fail("error", `${path.posix.dirname(relative)} is not a directory; create it before recording ${relative}.`, relative)
+      : fail("missing", `No duplication baseline at ${relative}; create ${path.posix.dirname(relative)}, then record one with \`${apply}\`.`, relative);
+  }
+  let mode: RatchetMode;
+  try {
+    // locateBaseline resolved every parent, so only the file itself could be a link:
+    // reading refuses one as irregular, and replaceFile's rename replaces a link
+    // instead of following it, even one made during the scan.
+    if (options.apply) assertNoLinks(root, real);
+    const read = readRegularFile(real);
+    if (read.status === "irregular") throw new Error(`${relative} is not a regular file.`);
+    const baseline = read.status === "file" ? parseBaseline(read.contents) : undefined;
+    if (options.apply && baseline && baseline.countVersion > DUPLICATION_COUNT_VERSION) {
+      throw new Error(`A newer agent-tool recorded it, with duplication count version ${baseline.countVersion}; this one counts with version ${DUPLICATION_COUNT_VERSION}. Run the agent-tool version the repository pins.`);
+    }
+    if (options.apply) mode = { status: "record", baseline };
+    else if (baseline) mode = { status: "check", baseline };
+    else return fail("missing", `No duplication baseline at ${relative}; record one with \`${apply}\`.`, relative);
+  } catch (error) {
+    return fail("error", `${relative}: ${(error as Error).message}`, relative);
+  }
+  const printCheck = (baseline: DuplicationBaseline, result: RatchetResult, files: DeslopFileReport[]): void => {
+    if (!options.json) {
+      print(renderCheck(relative, baseline, result, files, apply));
+      return;
+    }
+    const detail = result.status === "grew"
+      ? { ...result, grew: result.grew.map(item => ({ ...item, files: duplicatedFiles(files, item.directory) })) }
+      : result;
+    print(JSON.stringify({ baseline: relative, threshold: baseline.threshold, ...detail }, null, 2));
+  };
+  // Counts taken under other rules are never compared, so there is nothing to scan for.
+  if (mode.status === "check" && startsOver(mode.baseline)) {
+    printCheck(mode.baseline, compareBaseline(mode.baseline, new Map()), []);
+    return 1;
+  }
+  const report = scanRepository(path.basename(root), root, { limit: 0, minScore: 0, includeTests: true, byDir: true });
+  if (report.error) return fail("error", `${root}: ${report.error}`, relative);
+  const counts = duplicatedLinesByDirectory(report.directories ?? []);
+  if (mode.status === "record") {
+    const recorded = recordBaseline(counts, mode.baseline?.threshold ?? DEFAULT_THRESHOLD);
+    try {
+      replaceFile(real, new TextEncoder().encode(formatBaseline(recorded)));
+    } catch (error) {
+      return fail("error", `${relative}: ${(error as Error).message}`, relative);
+    }
+    const changes = recordedChanges(mode.baseline, recorded);
+    const fresh = startsOver(mode.baseline);
+    print(options.json
+      ? JSON.stringify({ baseline: relative, status: "recorded", threshold: recorded.threshold, directories: Object.keys(recorded.directories).length, fresh, changes }, null, 2)
+      : renderRecord(relative, recorded, changes, fresh));
+    return 0;
+  }
+  const result = compareBaseline(mode.baseline, counts);
+  printCheck(mode.baseline, result, report.files);
+  return result.status === "pass" ? 0 : 1;
+}
+
+/** Exit status: 0, 1 when a repository could not be listed, 2 for usage errors; `--baseline` as ratchetCommand says. */
 export function deslopCommand(
   argv: string[],
   cwd = process.cwd(),
@@ -271,9 +428,14 @@ export function deslopCommand(
   try {
     options = parseOptions(argv);
   } catch (error) {
-    print(`${(error as Error).message}\n\n${USAGE}`);
+    const message = (error as Error).message;
+    // The ratchet's --json promises one JSON object for every outcome, usage errors included.
+    // argv names --baseline here even when its value is missing, since parseOptions never
+    // takes a -- option as that value.
+    print(argv.includes("--json") && argv.includes("--baseline") ? JSON.stringify({ status: "usage", message }, null, 2) : `${message}\n\n${USAGE}`);
     return 2;
   }
+  if (options.baseline !== undefined) return ratchetCommand({ ...options, baseline: options.baseline }, cwd, print, invoked);
   let targets: DeslopTarget[];
   try {
     targets = resolveTargets(cwd, options.names, invoked);

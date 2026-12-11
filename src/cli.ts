@@ -102,6 +102,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   graph check                           Import cycles and layer violations per agent-tool.json
   deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]
                                         Rank files and directories by simplification leads (duplicates, parametric clones, size, wrappers, micro-files, suppressions)
+  deslop --baseline <file> [--apply] [--json]  Check per-directory duplicated lines against a baseline; --apply records it
   state-machines [path...] [--limit N] [--min-score N] [--json]  Rank files that look like implicit state machines
   seo probe [--page|--headers|--links|--sitemap] <host> [path...]  Live search and preview metadata of a site
   space [checkout-or-path...] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]

@@ -168,6 +168,7 @@ For repository workflow commands added alongside these interfaces, see
 | `perf serve\|measure\|shot\|diff\|graph ...` | Serve a build as a CDN would, time cold loads and screenshot them through the repository's own Playwright, count differing pixels, or list a module graph ([page performance](#page-performance)) |
 | `seo probe [--page\|--headers\|--links\|--sitemap] <host> [path...]` | Report a website's live search and preview metadata as served before JavaScript runs, for the `seo-optimization` skill; changes nothing, but requests whatever URLs its arguments and the fetched pages name ([SEO probe](#seo-probe)) |
 | `deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]` | Rank tracked source files by simplification leads (duplicated blocks, parametric clones, oversized files, long functions, suppression clusters, thin-wrapper cascades, single-caller micro-files) and optional directory hotspots (`--by-dir`) in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
+| `deslop --baseline <file> [--apply] [--json]` | Check the [duplication ratchet](#duplication-ratchet): exit 1 when a directory's duplicated lines pass the larger of its entry and the file's threshold, or when the baseline is missing, malformed, or counted by another scanner version, and 2 when the working directory is outside a Git repository or the baseline is not a `.json` file inside it and outside every `.git`; `--apply` records current counts in the file |
 | `state-machines [path...] [--limit N] [--min-score N] [--json]` | Rank tracked source files by signals of implicit state machines in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
 | `init` / `config show` | Create or inspect data-only project policy |
 | `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
@@ -502,6 +503,67 @@ backtracking regular expressions, so a hostile page of unterminated tags
 cannot stall the probe. `SEO_PROBE_SCHEME=http` (default `https`) exists for tests.
 The command ports the shell probe that `seo-optimization` carried in balebase,
 keeping its modes, lines, and exit statuses.
+
+### Duplication ratchet
+
+```sh
+agent-tool deslop --baseline scripts/duplication.json --apply   # record, or re-record
+agent-tool deslop --baseline scripts/duplication.json           # check; exit 1 on growth
+```
+
+A cleanup that removes duplicated code lasts only while nothing copies it back.
+The ratchet counts each directory's duplicated lines, meaning its files'
+duplicate blocks plus parametric clones with test files included (the `dup`
+column of `deslop --by-dir --include-tests`), and compares them with a
+committed baseline:
+
+```json
+{
+  "schemaVersion": 1,
+  "countVersion": 1,
+  "threshold": 100,
+  "directories": {
+    "packages/api/test/helpers": 2502
+  }
+}
+```
+
+A directory fails the check when it passes the larger of its entry and the
+threshold, so an entry only ever raises an allowance. Fewer lines than
+recorded pass and are listed, so an unrelated change that removes duplication
+does not fail. `--apply` rewrites the file from current counts: an entry for
+every directory over the threshold, raised, lowered, added, or removed, and
+lists the entries that rose. Each one needs a reason in review. To change the
+threshold, edit it and run `--apply`. A growing directory's report names the
+files that carry its duplicated lines and the peers they repeat, which is
+where reuse usually starts. When two branches both recorded the file, resolve
+a conflict in it by taking either side (`git checkout --theirs -- <file>`)
+and running `--apply` on the merged tree, not by merging entries by hand: a
+hand-merged entry can be a count that neither tree has.
+
+Counts are directory-level, not recursive, and include every tracked file the
+scanner reads, as the working tree holds it. A duplicated block counts in each
+of its copies' directories, so copying code from elsewhere also grows the
+source's directory when that code was not duplicated before. The scanner's
+version of the counting rules is the baseline's `countVersion`. A release that
+changes how lines are counted raises it, and the check then asks for a
+re-recording instead of comparing counts taken under different rules. An
+older agent-tool refuses to record over a newer count version.
+
+One blind spot: so that boilerplate cannot make clone matching quadratic, the
+scanner stops counting a block once it has more than 12 copies. A 13th copy of
+a block therefore lowers the counts of every directory that holds one instead
+of raising them, and the check passes. The ratchet catches a block's first
+copies, not its spread past a dozen; review a sharp drop in a directory's count
+as closely as a rise.
+
+Run the check in a push gate step and in CI. It reads every tracked source
+file, so it costs about as much as `deslop --include-tests`: about 13 seconds
+for 12,000 files. With `--json`, every outcome is one JSON object with a
+`status`: a check's is `pass` (with `slack`), `grew` (with `grew` and
+`slack`), or `recount`; a recording's is `recorded`, with the number of
+`directories`, whether it was `fresh`, and its `changes`; and a failure's is
+`missing`, `error`, or `usage`, with a `message`.
 
 ## Configuration
 

@@ -71,6 +71,7 @@ describe("agent-tool deslop", () => {
       minScore: 5,
       includeTests: true,
       byDir: true,
+      apply: false,
     });
     expect(() => parseOptions(["--bogus"])).toThrow("Unknown option --bogus.");
     expect(() => parseOptions(["--limit"])).toThrow("--limit needs a value.");
