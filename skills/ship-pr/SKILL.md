@@ -139,8 +139,8 @@ its branch behind, whether or not it was pushed or has a PR. Write why to a
 file, naming what superseded it (`Superseded by #<number>`), and preview
 `agent-tool branch abandon <branch> <head> --body-file <file>`, then run it
 with `--apply`: it closes the branch's open PR with that comment, deletes the
-branch on GitHub and here at exactly that head, and returns the checkout to the
-updated default branch. Report the abandoned branch and what superseded it.
+branch on GitHub and here at exactly that head, and, when the checkout holds
+the branch, returns it to the updated default branch. Report the abandoned branch and what superseded it.
 `agent-tool branch prune` lists branches earlier work left on GitHub, and with
 `--apply` deletes those whose PR merged or closed at their tip.
 

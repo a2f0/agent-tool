@@ -20,16 +20,18 @@ export interface BranchFacts {
   prsComplete: boolean;
 }
 
-export interface PruneContext { defaultBranch: string; exempt: string[]; openPrBases: Set<string> }
+/** `conforms` says whether a name passes the repository's branch naming policy; with none, every name does. */
+export interface PruneContext { defaultBranch: string; exempt: string[]; openPrBases: Set<string>; conforms: (name: string) => boolean }
 
 /**
- * Why a branch stays: the default or an exempt branch, protected, an open PR's head or base, a
- * long-lived branch (`shared`: it merged more than once, or PRs merged into it), commits pushed
+ * Why a branch stays: the default or an exempt branch, protected, a name the repository's branch
+ * naming policy rejects (`nonconforming`, such as `gh-pages` where agents push only
+ * `<type>/<topic>` branches), an open PR's head or base, a long-lived branch (`shared`: it merged more than once, or PRs merged into it), commits pushed
  * after its last PR (`moved`), no PR and nothing the default branch lacks (`contained`, which a
  * branch updated only by direct pushes, such as a deploy branch, can be), commits on no PR and
  * not on the default branch (`unmerged`), or facts GitHub did not fully report (`unread`).
  */
-export type KeepReason = "default" | "exempt" | "protected" | "open-pr" | "pr-base" | "shared" | "moved" | "contained" | "unmerged" | "unread";
+export type KeepReason = "default" | "exempt" | "protected" | "nonconforming" | "open-pr" | "pr-base" | "shared" | "moved" | "contained" | "unmerged" | "unread";
 /** Why a branch can go: a PR at its tip merged or closed, so GitHub keeps its commits on the PR, which can restore it. */
 export type PruneReason = "merged" | "closed";
 export type Verdict = { action: "keep"; reason: KeepReason } | { action: "delete"; reason: PruneReason; pr: BranchPr };
@@ -48,6 +50,7 @@ export function classifyBranch(branch: BranchFacts, context: PruneContext, looku
   if (branch.name === context.defaultBranch) return keep("default");
   if (context.exempt.includes(branch.name)) return keep("exempt");
   if (branch.protected) return keep("protected");
+  if (!context.conforms(branch.name)) return keep("nonconforming");
   if (branch.prs.some(pr => pr.state === "OPEN")) return keep("open-pr");
   // Deleting the base of an open PR would close that PR.
   if (context.openPrBases.has(branch.name)) return keep("pr-base");
@@ -96,19 +99,19 @@ function allPages<T, D>(query: string, variables: Record<string, string>, connec
   return nodes;
 }
 
-export interface BranchReport { name: string; oid: string; committedDate: string | null; action: Verdict["action"]; reason: KeepReason | PruneReason; pr: BranchPr | null; aheadBy?: number }
+export interface BranchReport { name: string; oid: string | null; committedDate: string | null; action: Verdict["action"]; reason: KeepReason | PruneReason; pr: BranchPr | null; aheadBy?: number }
 
 /** Classify every branch of the repository on GitHub. */
-export function scanBranches(repo: string, exempt: string[]): { defaultBranch: string; deleteBranchOnMerge: boolean; branches: BranchReport[] } {
+export function scanBranches(repo: string, exempt: string[], conforms: (name: string) => boolean): { defaultBranch: string; deleteBranchOnMerge: boolean; branches: BranchReport[] } {
   const [owner, name] = repo.split("/") as [string, string];
   let meta: Omit<RepositoryRefs, "refs"> | undefined;
   const refs = allPages<RefNode, { repository: RepositoryRefs }>(REFS_QUERY, { owner, name }, data => data.repository.refs, data => { meta = data.repository; });
   assert(meta?.defaultBranchRef, "Could not read the repository's default branch.");
   const { name: defaultBranch, target: { oid: defaultOid } } = meta.defaultBranchRef;
   const openPrBases = new Set(allPages<{ baseRefName: string }, { repository: { pullRequests: Page<{ baseRefName: string }> } }>(OPEN_BASES_QUERY, { owner, name }, data => data.repository.pullRequests).map(pr => pr.baseRefName));
-  const context: PruneContext = { defaultBranch, exempt, openPrBases };
+  const context: PruneContext = { defaultBranch, exempt, openPrBases, conforms };
   const branches = refs.flatMap((ref): BranchReport[] => {
-    if (!ref.target) return [];
+    if (!ref.target) return [{ name: ref.name, oid: null, committedDate: null, action: "keep", reason: "unread", pr: null }];
     const facts: BranchFacts = {
       name: ref.name, oid: ref.target.oid, committedDate: ref.target.committedDate ?? null,
       protected: !!ref.branchProtectionRule || (ref.rules?.nodes ?? []).some(rule => rule.type === "DELETION"),
@@ -139,12 +142,12 @@ export function scanBranches(repo: string, exempt: string[]): { defaultBranch: s
 
 type PruneOutcome = { name: string; outcome: "deleted" | "absent" | "moved" } | { name: string; outcome: "failed"; error: string };
 
-/** `branch prune [--apply]`: delete branches on GitHub whose PR merged or closed at their tip. */
-export function pruneCommand(args: string[]): number {
+/** `branch prune [--apply]`: delete branches on GitHub whose PR merged or closed at their tip; `conforms` applies the naming policy. */
+export function pruneCommand(args: string[], conforms: (name: string) => boolean): number {
   const apply = flag(args, "--apply");
   assert(!args.length, "Usage: branch prune [--apply]");
   const repo = repository().nameWithOwner;
-  const scan = scanBranches(repo, loadConfig().branch.exempt);
+  const scan = scanBranches(repo, loadConfig().branch.exempt, conforms);
   const prune = scan.branches.filter(branch => branch.action === "delete");
   const keep = scan.branches.filter(branch => branch.action === "keep");
   const summary = { repo, defaultBranch: scan.defaultBranch, deleteBranchOnMerge: scan.deleteBranchOnMerge, prune, keep };
@@ -154,7 +157,9 @@ export function pruneCommand(args: string[]): number {
     try {
       const live = remoteBranchHead(url, branch.name);
       if (live !== branch.oid) return { name: branch.name, outcome: live ? "moved" : "absent" };
-      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid, () => assertNoOpenPr(repo, branch.name)) ? "deleted" : "absent" };
+      // The scan can take minutes; a PR opened or reopened since then would close with the branch.
+      assertNoOpenPrs(repo, branch.name);
+      return { name: branch.name, outcome: deleteRemoteBranch(repo, url, branch.name, branch.oid!, () => assertNoOpenPrs(repo, branch.name)) ? "deleted" : "absent" };
     } catch (error) { return { name: branch.name, outcome: "failed", error: (error as Error).message }; }
   });
   output({ ...summary, applied: true, results });
@@ -163,10 +168,13 @@ export function pruneCommand(args: string[]): number {
 
 interface AbandonPr extends BranchPr { isCrossRepository: boolean }
 
-/** Before resending a deletion, confirm nobody opened a PR from the branch meanwhile. */
-function assertNoOpenPr(repo: string, name: string): void {
-  const open = json<{ number: number }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number", "--limit", "1"]);
-  assert(!open.length, `PR #${open[0]?.number} was opened from ${name}; not retrying its deletion.`);
+/** GitHub closes the open PRs from or into a branch it deletes, so check for them right before each deletion. */
+function assertNoOpenPrs(repo: string, name: string): void {
+  const open = [
+    ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--head", name, "--state", "open", "--json", "number", "--limit", "100"]),
+    ...json<{ number: number }[]>(["pr", "list", "-R", repo, "--base", name, "--state", "open", "--json", "number", "--limit", "100"]),
+  ];
+  assert(!open.length, `Open PR ${open.map(pr => `#${pr.number}`).join(", ")} would close with ${name}; not deleting it.`);
 }
 
 /** Another worktree of this repository that has the branch checked out, or null. */
@@ -224,17 +232,26 @@ export function abandonCommand(args: string[], invoked: string): number {
   const completed: string[] = [];
   try {
     if (pr) { closePullRequest(repo.nameWithOwner, pr.number, expected, body!); completed.push("closed-pr"); }
-    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPr(repo.nameWithOwner, name))) completed.push("deleted-remote-branch");
+    if (remoteBranchHead(url, name)) assertNoOpenPrs(repo.nameWithOwner, name);
+    if (deleteRemoteBranch(repo.nameWithOwner, url, name, expected, () => assertNoOpenPrs(repo.nameWithOwner, name))) completed.push("deleted-remote-branch");
     if (onBranch) { switchToUpdatedDefault(repo.nameWithOwner, defaultBranch); completed.push("updated-default"); }
     if (localBranch === "delete") { deleteLocalBranch(name, expected); completed.push("deleted-local-branch"); }
     output({ ...plan, applied: true, completed }); return 0;
   } catch (error) { output({ ...plan, applied: true, completed, error: (error as Error).message }); return 1; }
 }
 
-/** Close the PR with a comment, sent once; after a failure, a PR GitHub reports closed counts as closed. */
+/**
+ * Close the PR with a comment, only while it is still open at `expected`. The close is sent once;
+ * after a failure, a PR GitHub reports closed at `expected` counts as closed, and otherwise the
+ * close's own error is reported. The comment may have posted either way.
+ */
 function closePullRequest(repo: string, number: number, expected: string, body: string): void {
+  const view = () => json<{ state: string; headRefOid: string }>(["pr", "view", String(number), "-R", repo, "--json", "state,headRefOid"]);
+  const before = view();
+  assert(before.state === "OPEN" && before.headRefOid === expected, `PR #${number} is ${before.state} at ${before.headRefOid}, not open at ${expected}; inspect it before abandoning.`);
   try { read("gh", ["pr", "close", String(number), "-R", repo, "--comment", body]); } catch (error) {
-    const current = json<{ state: string; headRefOid: string }>(["pr", "view", String(number), "-R", repo, "--json", "state,headRefOid"]);
+    let current: { state: string; headRefOid: string };
+    try { current = view(); } catch { throw error; }
     if (current.state !== "CLOSED" || current.headRefOid !== expected) throw error;
   }
 }

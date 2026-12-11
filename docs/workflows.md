@@ -783,7 +783,9 @@ those commits on the PR, whose page can restore the branch.
 
 Under `keep` it lists the rest with a reason: the `default` branch, `exempt`
 branches, `protected` ones (classic protection, or a ruleset that forbids
-deletion), the head of an open PR (`open-pr`) or its base (`pr-base`, since
+deletion), names the repository's branch naming policy rejects
+(`nonconforming`, such as `gh-pages` where policy asks for `<type>/<topic>`;
+with no policy every name passes), the head of an open PR (`open-pr`) or its base (`pr-base`, since
 deleting a base closes its PRs), a long-lived branch (`shared`: it merged more
 than once or PRs merged into it, such as a `staging` branch missing from
 `branch.exempt`), commits pushed after its last PR (`moved`), no PR and nothing
@@ -794,8 +796,9 @@ comparison it refused, such as of unrelated histories (`unread`). Only the
 owner of a `contained` or `unmerged` branch can judge it: once its change is
 known to be superseded, abandon it. Each deletion rereads the branch first and
 reports one that moved (`moved`) or disappeared (`absent`) without deleting
-it; before resending a deletion that failed in transit, it confirms no PR was
-opened from the branch. A failed deletion is reported for that branch and
+it, and right before each deletion, including a resend after a failure in
+transit, it refuses one that an open PR now comes from or targets, since GitHub
+would close that PR. A failed deletion is reported for that branch and
 makes the command exit 1. The report also gives `deleteBranchOnMerge`,
 GitHub's setting that deletes a merged PR's branch on its own. Prune changes no
 local branch, and its `--apply` is in the `share` class, like cleanup's.
