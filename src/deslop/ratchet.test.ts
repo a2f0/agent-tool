@@ -1,0 +1,216 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/checkouts.testUtils";
+import { deslopCommand, parseOptions } from "./command";
+import {
+  compareBaseline,
+  DUPLICATION_COUNT_VERSION,
+  duplicatedLinesByDirectory,
+  formatBaseline,
+  parseBaseline,
+  recordBaseline,
+  recordedChanges,
+} from "./ratchet";
+import { type DeslopDirectoryReport, scanSources } from "./scan";
+
+useCheckoutFixtures();
+
+const BLOCK = [
+  "export function settleInvoiceLedger(ledger: Ledger, payment: Payment) {",
+  "  const outstandingCents = ledger.totalCents - ledger.settledCents - payment.amountCents;",
+  "  if (outstandingCents < 0) throw new Error('Payment exceeds the outstanding ledger balance');",
+  "  const settlementKey = `${ledger.accountId}:${ledger.periodStart}:${payment.reference}`;",
+  "  const receipt = issueSettlementReceipt(settlementKey, payment.amountCents, ledger.currency);",
+  "  if (!receipt.accepted) throw new Error('Settlement receipt was rejected by the clearing house');",
+  "  return { settlementKey, outstandingCents, receiptId: receipt.id };",
+  "}",
+].join("\n");
+
+/** Long enough for a parametric clone, which needs eight lines that differ only in names. */
+const MANIFEST = [
+  "export function reconcileShipmentManifest(manifest: Manifest, carrier: Carrier) {",
+  "  const declaredWeightGrams = manifest.parcels.reduce((sum, parcel) => sum + parcel.weightGrams, 0);",
+  "  if (declaredWeightGrams > carrier.maxWeightGrams) throw new Error('Manifest exceeds the carrier weight limit');",
+  "  const routingKey = `${manifest.originDepot}:${manifest.destinationDepot}:${carrier.serviceLevel}`;",
+  "  const quote = requestCarrierQuote(routingKey, declaredWeightGrams, manifest.insuredValueCents);",
+  "  if (!quote.available) throw new Error('Carrier cannot service the requested route today');",
+  "  const pickupWindow = scheduleDepotPickup(manifest.originDepot, quote.earliestPickupAt);",
+  "  if (pickupWindow.closed) throw new Error('Origin depot has no pickup window before the cutoff');",
+  "  return { routingKey, declaredWeightGrams, quoteId: quote.id, pickupAt: pickupWindow.startsAt };",
+  "}",
+].join("\n");
+
+function baseline(directories: Record<string, number>, threshold = 10, countVersion = DUPLICATION_COUNT_VERSION) {
+  return { schemaVersion: 1 as const, countVersion, threshold, directories };
+}
+
+function counts(entries: Record<string, number>): Map<string, number> {
+  return new Map(Object.entries(entries));
+}
+
+function run(argv: string[], cwd: string): { code: number; text: string } {
+  const output: string[] = [];
+  const code = deslopCommand(argv, cwd, text => output.push(text), cwd);
+  return { code, text: output.join("\n") };
+}
+
+function repository(files: Record<string, string>): string {
+  const root = realpathSync(tempDir("agent-tool-ratchet"));
+  gitInit(root);
+  write(root, files);
+  gitIn(root, "add", ".");
+  return root;
+}
+
+describe("duplication ratchet", () => {
+  test("parses baselines and refuses unknown fields and malformed entries", () => {
+    const text = formatBaseline(baseline({ "src/b": 20, "src/a": 30 }));
+    expect(text).toBe(`{\n  "schemaVersion": 1,\n  "countVersion": ${DUPLICATION_COUNT_VERSION},\n  "threshold": 10,\n  "directories": {\n    "src/a": 30,\n    "src/b": 20\n  }\n}\n`);
+    expect(parseBaseline(text)).toEqual(baseline({ "src/a": 30, "src/b": 20 }));
+    expect(parseBaseline(formatBaseline(baseline({ ".": 12 })))).toEqual(baseline({ ".": 12 }));
+    expect(() => parseBaseline("{")).toThrow("not valid JSON");
+    expect(() => parseBaseline("[]")).toThrow("must be a JSON object");
+    expect(() => parseBaseline(JSON.stringify({ ...baseline({}), extra: 1 }))).toThrow("unknown field extra");
+    expect(() => parseBaseline(JSON.stringify({ ...baseline({}), schemaVersion: 2 }))).toThrow("schemaVersion must be 1");
+    expect(() => parseBaseline(JSON.stringify(baseline({}, 1.5)))).toThrow("threshold must be an integer of at least 0");
+    expect(() => parseBaseline(JSON.stringify(baseline({}, 10, 0)))).toThrow("countVersion must be an integer of at least 1");
+    expect(() => parseBaseline(JSON.stringify({ ...baseline({}), directories: [] }))).toThrow("directories must be an object");
+    expect(() => parseBaseline(JSON.stringify(baseline({ "src/a": -1 })))).toThrow('directories["src/a"] must be an integer');
+    for (const key of ["", "/src", "src/../x", "src//a", "./src", "src\\a"]) {
+      expect(() => parseBaseline(JSON.stringify(baseline({ [key]: 1 })))).toThrow("not a repository-relative directory");
+    }
+  });
+
+  test("keeps the counting rules that DUPLICATION_COUNT_VERSION names", () => {
+    // Recorded baselines compare only under the same rules: when a scanner change
+    // moves these counts, raise DUPLICATION_COUNT_VERSION and update them together.
+    const sources = [
+      { path: "src/a/one.ts", text: BLOCK, syntax: "c" as const },
+      { path: "src/a/one.test.ts", text: BLOCK, syntax: "c" as const },
+      { path: "src/b/two.ts", text: MANIFEST, syntax: "c" as const },
+      { path: "src/c/three.ts", text: MANIFEST.replaceAll("Manifest", "Booking").replaceAll("manifest", "booking").replaceAll("carrier", "hauler"), syntax: "c" as const },
+    ];
+    expect(DUPLICATION_COUNT_VERSION).toBe(1);
+    expect([...duplicatedLinesByDirectory(scanSources(sources, 0, true).directories)]).toEqual([["src/a", 14], ["src/b", 9], ["src/c", 9]]);
+  });
+
+  test("counts duplicate and parametric lines per directory and records those over the threshold", () => {
+    const dir = (directory: string, duplicateLines: number, parametricLines: number) =>
+      ({ directory, duplicateLines, parametricLines }) as DeslopDirectoryReport;
+    const found = duplicatedLinesByDirectory([dir("src/b", 8, 4), dir("src/a", 0, 11), dir("src/c", 0, 0), dir("src/d", 10, 0)]);
+    expect([...found]).toEqual([["src/b", 12], ["src/a", 11], ["src/d", 10]]);
+    expect(recordBaseline(found, 10)).toEqual(baseline({ "src/a": 11, "src/b": 12 }));
+    expect(Object.keys(recordBaseline(counts({ "src/é": 20, "src/z": 20, "src/Z": 20 }), 0).directories)).toEqual(["src/Z", "src/z", "src/é"]);
+  });
+
+  test("fails on growth past an entry or past the threshold, and lists slack without failing", () => {
+    const recorded = baseline({ "src/a": 30, "src/b": 20, "src/c": 15, "src/gone": 40, "src/even": 10 });
+    expect(compareBaseline(recorded, counts({ "src/a": 30, "src/b": 20, "src/c": 15, "src/gone": 40, "src/even": 9 }))).toEqual({
+      status: "pass",
+      slack: [{ directory: "src/even", allowed: 10, current: 9 }],
+    });
+    expect(compareBaseline(recorded, counts({ "src/a": 31, "src/b": 12, "src/c": 4, "src/even": 10, "src/new": 11, "src/small": 10 }))).toEqual({
+      status: "grew",
+      grew: [{ directory: "src/a", allowed: 30, current: 31 }, { directory: "src/new", allowed: null, current: 11 }],
+      slack: [
+        { directory: "src/b", allowed: 20, current: 12 },
+        { directory: "src/c", allowed: 15, current: 4 },
+        { directory: "src/even", allowed: 10, current: 10 },
+        { directory: "src/gone", allowed: 40, current: 0 },
+      ],
+    });
+    // A hand-written entry under the threshold is still the directory's allowance.
+    expect(compareBaseline(baseline({ "src/a": 5 }), counts({ "src/a": 6 })).status).toBe("grew");
+    expect(compareBaseline(baseline({ "src/a": 30 }, 10, DUPLICATION_COUNT_VERSION + 1), counts({}))).toEqual({
+      status: "recount",
+      recorded: DUPLICATION_COUNT_VERSION + 1,
+      counted: DUPLICATION_COUNT_VERSION,
+    });
+  });
+
+  test("reports entries a recording adds, raises, lowers, and removes", () => {
+    const before = baseline({ "src/a": 30, "src/b": 20, "src/c": 15, "src/same": 12 });
+    const after = baseline({ "src/a": 35, "src/b": 18, "src/d": 11, "src/same": 12 });
+    expect(recordedChanges(before, after)).toEqual([
+      { directory: "src/a", before: 30, after: 35 },
+      { directory: "src/b", before: 20, after: 18 },
+      { directory: "src/c", before: 15, after: null },
+      { directory: "src/d", before: null, after: 11 },
+    ]);
+    expect(recordedChanges(baseline({ "src/a": 30 }, 10, DUPLICATION_COUNT_VERSION + 1), after)).toHaveLength(4);
+    expect(recordedChanges(undefined, after).map(change => change.before)).toEqual([null, null, null, null]);
+  });
+
+  test("parses --baseline and --apply and refuses them with ranking options or paths", () => {
+    expect(parseOptions(["--baseline", "dup.json", "--apply", "--json"])).toMatchObject({ baseline: "dup.json", apply: true, json: true });
+    expect(parseOptions([]).apply).toBe(false);
+    expect(() => parseOptions(["--apply"])).toThrow("name it with --baseline");
+    expect(() => parseOptions(["--baseline"])).toThrow("--baseline needs a file.");
+    expect(() => parseOptions(["--baseline", "--json"])).toThrow("--baseline needs a file.");
+    expect(() => parseOptions(["--baseline", "dup.json", "app"])).toThrow("drop the paths");
+    expect(() => parseOptions(["--baseline", "dup.json", "--by-dir", "--limit", "3"])).toThrow("drop --by-dir, --limit.");
+  });
+
+  test("records, checks, and re-records a repository's baseline", () => {
+    const root = repository({ "src/a/one.ts": BLOCK, "src/b/two.ts": BLOCK, "README.md": "# fixture\n" });
+    const file = path.join(root, "dup.json");
+
+    const missing = run(["--baseline", "dup.json"], root);
+    expect(missing).toEqual({ code: 1, text: "No duplication baseline at dup.json; record one with `agent-tool deslop --baseline dup.json --apply`." });
+
+    // The default threshold leaves this small fixture unrecorded; a lower one records both copies.
+    expect(run(["--baseline", "dup.json", "--apply"], root)).toEqual({ code: 0, text: `Recorded 0 directories over the 100-line threshold in dup.json, a new baseline under count version ${DUPLICATION_COUNT_VERSION}.` });
+    expect(parseBaseline(readFileSync(file, "utf8"))).toEqual(baseline({}, 100));
+    writeFileSync(file, formatBaseline(baseline({}, 2)));
+    const recorded = run(["--baseline", "dup.json", "--apply"], root);
+    expect(recorded.code).toBe(0);
+    expect(recorded.text).toContain("Recorded 2 directories over the 2-line threshold in dup.json.\n2 entries rose; give the reason in review:\n  src/a: new entry of ");
+    const entries = parseBaseline(readFileSync(file, "utf8")).directories;
+    expect(Object.keys(entries)).toEqual(["src/a", "src/b"]);
+    expect(entries["src/a"]).toBeGreaterThan(2);
+    expect(run(["--baseline", "dup.json"], root)).toEqual({ code: 0, text: "No directory's duplicated lines grew (2 recorded over the 2-line threshold in dup.json)." });
+
+    // A third tracked copy grows src/a; an untracked one is not counted.
+    write(root, { "src/a/three.ts": BLOCK.replace("settleInvoiceLedger", "settleRefundLedger"), "src/c/untracked.ts": BLOCK });
+    gitIn(root, "add", "src/a/three.ts");
+    const grew = run(["--baseline", "dup.json"], root);
+    expect(grew.code).toBe(1);
+    expect(grew.text).toContain(`Duplicated lines grew in 1 directory (dup.json):\n  src/a: ${entries["src/a"]} -> `);
+    expect(grew.text).toContain("src/a/three.ts: duplicate-block");
+    expect(grew.text).toContain("`agent-tool deslop --baseline dup.json --apply`");
+    expect(grew.text).not.toContain("src/c");
+    const json = JSON.parse(run(["--baseline", "dup.json", "--json"], root).text);
+    expect(json).toMatchObject({ baseline: "dup.json", threshold: 2, status: "grew", grew: [{ directory: "src/a", allowed: entries["src/a"] }] });
+    expect(json.grew[0].files.some((line: string) => line.startsWith("src/a/three.ts: duplicate-block"))).toBe(true);
+
+    // Removing the copies leaves slack, which passes and the next recording drops.
+    gitIn(root, "rm", "-q", "--cached", "src/a/three.ts", "src/b/two.ts");
+    const slack = run(["--baseline", "dup.json"], root);
+    expect(slack.code).toBe(0);
+    expect(slack.text).toContain("2 recorded directories are under the baseline by");
+    expect(slack.text).toContain("src/b: 0 duplicated lines, at or under the 2-line threshold; its entry of");
+    expect(run(["--baseline", "dup.json", "--apply"], root).text).toBe("Recorded 0 directories over the 2-line threshold in dup.json.\n2 entries fell or were removed.");
+  }, 20_000);
+
+  test("refuses a baseline outside the repository, through a link, malformed, or counted by another version", () => {
+    const root = repository({ "src/a.ts": BLOCK });
+    const outside = realpathSync(tempDir("agent-tool-ratchet-outside"));
+    expect(run(["--baseline", path.join(outside, "dup.json"), "--apply"], root).code).toBe(2);
+    expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toMatchObject({ code: 2 });
+
+    symlinkSync(path.join(outside, "target.json"), path.join(root, "linked.json"));
+    expect(run(["--baseline", "linked.json", "--apply"], root)).toEqual({ code: 1, text: "linked.json: Refusing to write through symbolic link linked.json." });
+
+    expect(run(["--baseline", "..dotted.json", "--apply"], root).code).toBe(0);
+    writeFileSync(path.join(root, "bad.json"), "{}\n");
+    expect(run(["--baseline", "bad.json", "--apply"], root)).toEqual({ code: 1, text: "bad.json: The baseline's schemaVersion must be 1." });
+
+    writeFileSync(path.join(root, "old.json"), formatBaseline(baseline({ src: 50 }, 10, DUPLICATION_COUNT_VERSION + 1)));
+    const recount = run(["--baseline", "old.json"], root);
+    expect(recount.code).toBe(1);
+    expect(recount.text).toContain(`was recorded with duplication count version ${DUPLICATION_COUNT_VERSION + 1}`);
+    expect(run(["--baseline", "old.json", "--apply"], root).code).toBe(0);
+    expect(parseBaseline(readFileSync(path.join(root, "old.json"), "utf8"))).toEqual(baseline({}, 10));
+  }, 20_000);
+});
