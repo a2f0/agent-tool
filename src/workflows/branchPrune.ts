@@ -6,7 +6,8 @@ import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, switchToUpdatedD
 import { assert, clean, flag, git, graphql, head, json, nativeBranch, oid, option, output, read, repository, type Page } from "./core";
 
 /** A same-repository PR whose head is the branch, as GitHub reports it. */
-export interface BranchPr { number: number; state: string; headRefOid: string; url: string }
+export type PrState = "OPEN" | "CLOSED" | "MERGED";
+export interface BranchPr { number: number; state: PrState; headRefOid: string; url: string }
 
 /** What GitHub says about one branch, and the PRs opened from it, newest first. */
 export interface BranchFacts {
@@ -120,20 +121,22 @@ export function scanBranches(repo: string, exempt: string[], conforms: (name: st
       prs: ref.associatedPullRequests.nodes.filter(pr => !pr.isCrossRepository).map(({ number, state, headRefOid, url }) => ({ number, state, headRefOid, url })),
       prsComplete: ref.associatedPullRequests.totalCount <= ref.associatedPullRequests.nodes.length,
     };
-    // A read GitHub refuses, such as comparing unrelated histories, leaves that one branch `unread`.
     const verdict = classifyBranch(facts, context, {
       aheadBy: () => {
         try {
           // One commit per page: only the count is read, not the commit and file lists.
           const compare = json<{ ahead_by: unknown }>(["api", `repos/${repo}/compare/${defaultOid}...${facts.oid}?per_page=1`, "--jq", "{ahead_by: .ahead_by}"]);
           return typeof compare.ahead_by === "number" ? compare.ahead_by : null;
-        } catch { return null; }
+        } catch (error) {
+          // GitHub refusing this one comparison, as for unrelated histories, leaves the branch `unread`;
+          // any other failure, such as authentication or a spent retry budget, ends the scan.
+          if (/\(HTTP (404|422)\)/.test((error as Error).message)) return null;
+          throw error;
+        }
       },
       mergedInto: () => {
-        try {
-          const count = graphql<{ repository: { pullRequests: { totalCount: unknown } } }>(MERGED_INTO_QUERY, { owner, name, base: facts.name }).repository.pullRequests.totalCount;
-          return typeof count === "number" ? count > 0 : null;
-        } catch { return null; }
+        const count = graphql<{ repository: { pullRequests: { totalCount: unknown } } }>(MERGED_INTO_QUERY, { owner, name, base: facts.name }).repository.pullRequests.totalCount;
+        return typeof count === "number" ? count > 0 : null;
       },
     });
     return [{ name: facts.name, oid: facts.oid, committedDate: facts.committedDate, action: verdict.action, reason: verdict.reason, pr: verdict.action === "delete" ? verdict.pr : facts.prs[0] ?? null, ...(verdict.action === "keep" && verdict.aheadBy !== undefined ? { aheadBy: verdict.aheadBy } : {}) }];
@@ -207,7 +210,9 @@ export function abandonCommand(args: string[], invoked: string): number {
   const repo = repository();
   const defaultBranch = repo.defaultBranchRef.name;
   assert(name !== defaultBranch && !loadConfig().branch.exempt.includes(name), `Refusing to abandon ${name}: it is the default or an exempt branch.`);
-  const prs = json<AbandonPr[]>(["pr", "list", "-R", repo.nameWithOwner, "--head", name, "--state", "all", "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "100"]).filter(pr => !pr.isCrossRepository);
+  const listed = json<AbandonPr[]>(["pr", "list", "-R", repo.nameWithOwner, "--head", name, "--state", "all", "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "100"]);
+  assert(listed.length < 100, `Branch ${name} has 100 or more PRs, more than abandon reads; retire it by hand.`);
+  const prs = listed.filter(pr => !pr.isCrossRepository);
   const merged = prs.find(pr => pr.state === "MERGED" && pr.headRefOid === expected);
   assert(!merged, `PR #${merged?.number} merged ${expected}; prune it with repo cleanup instead.`);
   assert(prs.filter(pr => pr.state === "MERGED").length <= 1, `More than one PR from ${name} merged, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
@@ -257,11 +262,11 @@ export function abandonCommand(args: string[], invoked: string): number {
  * close's own error is reported. The comment may have posted either way.
  */
 function closePullRequest(repo: string, number: number, expected: string, body: string): void {
-  const view = () => json<{ state: string; headRefOid: string }>(["pr", "view", String(number), "-R", repo, "--json", "state,headRefOid"]);
+  const view = () => json<{ state: PrState; headRefOid: string }>(["pr", "view", String(number), "-R", repo, "--json", "state,headRefOid"]);
   const before = view();
   assert(before.state === "OPEN" && before.headRefOid === expected, `PR #${number} is ${before.state} at ${before.headRefOid}, not open at ${expected}; inspect it before abandoning.`);
   try { read("gh", ["pr", "close", String(number), "-R", repo, "--comment", body]); } catch (error) {
-    let current: { state: string; headRefOid: string };
+    let current: { state: PrState; headRefOid: string };
     try { current = view(); } catch { throw error; }
     if (current.state !== "CLOSED" || current.headRefOid !== expected) throw error;
   }

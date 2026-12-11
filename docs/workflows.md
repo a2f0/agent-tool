@@ -542,8 +542,8 @@ read over Git's own transport: the `git ls-remote` of a branch that
 `pr checks`, `pr preflight`, `pr merge`, `pr open`, `repo context`,
 `repo cleanup`, `branch create`, `branch push`, `branch prune`, and
 `branch abandon` use, and the base fetch
-behind `repo context --fetch`, `repo cleanup`, `pr merge`, reviews, and
-`branch create`. One classification serves every retried call, `gh` reads
+behind `repo context --fetch`, `repo cleanup`, `branch abandon`, `pr merge`,
+reviews, and `branch create`. One classification serves every retried call, `gh` reads
 and `repo cleanup`'s checked delete included, and it also counts as transient
 an SSH connection failure that OpenSSH reports: a connect or banner exchange
 that timed out (`ssh: connect to host <host> port <n>: Operation timed out`,
@@ -764,7 +764,8 @@ Sessions working in parallel sometimes make the same change: one ships it, and
 the other's branch, pushed or not and with or without a PR, leads nowhere.
 `branch abandon` retires such a branch at the head its owner names. It refuses,
 before changing anything, the default and `branch.exempt` branches, a protected
-branch, a branch PRs have merged into (a long-lived branch), a head that a PR
+branch, a branch PRs have merged into or more than one PR merged from (a
+long-lived branch), a branch with 100 or more PRs, a head that a PR
 merged (`repo cleanup` prunes that), a branch heading more than one open PR,
 the base of an open PR (GitHub would close that PR, which may be another
 session's work), and an open PR, GitHub branch, or checked-out branch at any

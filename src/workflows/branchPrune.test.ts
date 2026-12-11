@@ -3,11 +3,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type BranchFacts, type BranchPr, classifyBranch, type PruneContext } from "./branchPrune";
+import { type BranchFacts, type BranchPr, classifyBranch, type PrState, type PruneContext } from "./branchPrune";
 
 const TIP = "a".repeat(40);
 const OLD = "b".repeat(40);
-const pr = (number: number, state: string, headRefOid = TIP): BranchPr => ({ number, state, headRefOid, url: `https://github.com/o/r/pull/${number}` });
+const pr = (number: number, state: PrState, headRefOid = TIP): BranchPr => ({ number, state, headRefOid, url: `https://github.com/o/r/pull/${number}` });
 const facts = (overrides: Partial<BranchFacts> = {}): BranchFacts => ({ name: "feat/work", oid: TIP, committedDate: null, protected: false, prs: [], prsComplete: true, ...overrides });
 const context = (overrides: Partial<PruneContext> = {}): PruneContext => ({ defaultBranch: "main", exempt: ["main"], openPrBases: new Set(), conforms: () => true, ...overrides });
 const never = () => { throw new Error("asked GitHub about a branch that something else decides"); };
@@ -78,6 +78,7 @@ else if(a[0]==='api'&&a[1]==='graphql'){
 else if(a[0]==='api'&&a.some(value=>value.includes('/compare/'))){
   const [base,head]=a.find(value=>value.includes('/compare/')).split('/compare/')[1].split('?')[0].split('...');
   if(s.unrelated.includes(head)){console.error('gh: No common ancestor between main and '+head+'. (HTTP 404)');process.exit(1);}
+  if(s.denied){console.error('gh: Bad credentials (HTTP 401)');process.exit(1);}
   say({ahead_by:Number(remote('rev-list','--count',base+'..'+head))});
 }
 else if(a[0]==='api'&&a.includes('DELETE')){
@@ -112,7 +113,7 @@ function pruneFixture() {
   /** PRs by head branch (`<branch>^base` lists open PRs into it), and what else GitHub reports. */
   const save = (
     prs: Record<string, Array<{ number: number; state: string; headRefOid: string; fork?: boolean }>>,
-    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails" } = {},
+    more: { openBases?: string[]; mergedInto?: Record<string, number>; stale?: Record<string, string>; ghosts?: string[][]; unrelated?: string[]; undeletable?: string[]; classic?: string[]; deletionRule?: string[]; truncated?: string[]; targetless?: string[]; lostDelete?: string; closeFails?: "lands" | "fails"; denied?: boolean } = {},
   ) => writeFileSync(stateFile, JSON.stringify({ remote, prs, openBases: [], mergedInto: {}, stale: {}, ghosts: [], unrelated: [], undeletable: [], classic: [], deletionRule: [], truncated: [], targetless: [], ...more }));
   save({});
   /** Commit on a new branch from main, push it, and return to main. */
@@ -310,8 +311,9 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   const f = pruneFixture();
   writeFileSync(path.join(f.root, ".git/reason.md"), "Superseded.\n");
   const abandon = (name: string, head: string) => f.run(["branch", "abandon", name, head, "--body-file", ".git/reason.md", "--apply"]);
-  const guarded = f.branch("feat/guarded"), integration = f.branch("feat/integration"), twice = f.branch("feat/twice");
+  const guarded = f.branch("feat/guarded"), integration = f.branch("feat/integration"), twice = f.branch("feat/twice"), develop = f.branch("feat/develop");
   f.save({
+    "feat/develop": [{ number: 5, state: "MERGED", headRefOid: OLD }, { number: 6, state: "MERGED", headRefOid: OLD }, { number: 7, state: "OPEN", headRefOid: develop }],
     "feat/guarded": [{ number: 1, state: "OPEN", headRefOid: guarded }],
     "feat/integration": [{ number: 2, state: "OPEN", headRefOid: integration }],
     "feat/twice": [{ number: 3, state: "OPEN", headRefOid: twice }, { number: 4, state: "OPEN", headRefOid: twice }],
@@ -319,6 +321,7 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   expect(abandon("feat/guarded", guarded).stderr).toContain("protected from deletion");
   expect(abandon("feat/integration", integration).stderr).toContain("long-lived branch");
   expect(abandon("feat/twice", twice).stderr).toContain("heads 2 open PRs");
+  expect(abandon("feat/develop", develop).stderr).toContain("More than one PR from feat/develop merged");
   expect(existsSync(f.stateFile + ".comment")).toBe(false);
 
   f.save({});
@@ -326,7 +329,7 @@ test("branch abandon refuses protected, long-lived, doubly opened, and dirty bra
   const dirty = f.run(["branch", "abandon", "feat/guarded", guarded, "--apply"]);
   expect(dirty.status).toBe(1); expect(dirty.stderr).toContain("local changes");
   expect(readFileSync(path.join(f.root, "tracked"), "utf8")).toBe("unsaved edit\n");
-  expect(f.remoteHeads()).toEqual(["feat/guarded", "feat/integration", "feat/twice", "main"]);
+  expect(f.remoteHeads()).toEqual(["feat/develop", "feat/guarded", "feat/integration", "feat/twice", "main"]);
 }, 40_000);
 
 test("branch abandon in a linked worktree stops before GitHub changes when it cannot leave the branch", () => {
@@ -342,4 +345,14 @@ test("branch abandon in a linked worktree stops before GitHub changes when it ca
   expect(JSON.parse(result.stdout)).toMatchObject({ completed: [], error: expect.stringContaining("git switch failed") });
   expect(existsSync(f.stateFile + ".comment")).toBe(false);
   expect(f.remoteHeads()).toEqual(["fix/linked", "main"]);
+}, 40_000);
+
+test("branch prune fails, rather than keeping branches unread, when a compare fails for any reason but a refusal", () => {
+  const f = pruneFixture();
+  f.branch("feat/no-pr");
+  f.save({}, { denied: true });
+  const result = f.run(["branch", "prune"]);
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain("Bad credentials");
+  expect(result.stdout).toBe("");
 }, 40_000);
