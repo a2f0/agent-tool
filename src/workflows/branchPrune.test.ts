@@ -230,9 +230,12 @@ test("branch abandon refuses a base of open PRs and keeps a local branch with mo
   f.save({});
   const ahead = f.branch("feat/ahead");
   f.git(["switch", "-q", "feat/ahead"]); f.git(["commit", "-q", "--allow-empty", "-m", "feat: not pushed"]); f.git(["switch", "-q", "main"]);
+  // A moved branch is kept whatever holds it, so the plan names no worktree.
+  f.git(["worktree", "add", "-q", path.join(f.root, ".git/ahead"), "feat/ahead"]);
   const kept = f.run(["branch", "abandon", "feat/ahead", ahead, "--apply"]);
   expect(kept.status).toBe(0);
   expect(JSON.parse(kept.stdout)).toMatchObject({ localBranch: "moved", completed: ["deleted-remote-branch"] });
+  expect(JSON.parse(kept.stdout).worktree).toBeUndefined();
   expect(f.git(["branch", "--list", "feat/ahead"])).not.toBe("");
 
   const linked = path.join(f.root, ".git/linked");

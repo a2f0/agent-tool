@@ -799,7 +799,11 @@ than once or PRs merged into it, such as a `staging` branch missing from
 the default branch lacks (`contained`, which a deploy branch updated only by
 direct pushes can be), commits on no PR and not on the default branch
 (`unmerged`, with `aheadBy`), and facts GitHub did not fully report or a
-comparison it refused, such as of unrelated histories (`unread`). Only the
+comparison it refused, such as of unrelated histories (`unread`); any other
+failed read ends the scan. The scan reads each branch's PRs with the branch
+list, then makes one call per branch whose PR ended (did PRs merge into it?)
+and one per branch without a PR (how far ahead is it?), so a repository with
+hundreds of stale branches takes a while and spends rate limit. Only the
 owner of a `contained` or `unmerged` branch can judge it: once its change is
 known to be superseded, abandon it. Each deletion rereads the branch first and
 reports one that moved (`moved`) or disappeared (`absent`) without deleting

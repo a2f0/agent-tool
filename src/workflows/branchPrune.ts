@@ -227,7 +227,8 @@ export function abandonCommand(args: string[], invoked: string): number {
   const [owner, repoName] = repo.nameWithOwner.split("/") as [string, string];
   const facts = graphql<{ repository: { ref: { branchProtectionRule: unknown; rules: { nodes: { type: string }[] } | null } | null; pullRequests: { totalCount: number } } }>(BRANCH_GUARDS_QUERY, { owner, name: repoName, ref: `refs/heads/${name}`, base: name }).repository;
   assert(!facts.ref?.branchProtectionRule && !(facts.ref?.rules?.nodes ?? []).some(rule => rule.type === "DELETION"), `Branch ${name} is protected from deletion; it is not a session's feature branch.`);
-  assert(!facts.pullRequests.totalCount, `PRs have merged into ${name}, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
+  // A count GitHub leaves out refuses too, as prune keeps such a branch `unread`.
+  assert(facts.pullRequests?.totalCount === 0, `PRs have merged into ${name}, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const body = bodyFile === undefined ? undefined : readFileSync(path.resolve(invoked, bodyFile), "utf8").trim();
   assert(!pr || body, `Closing PR #${pr?.number} needs --body-file saying why, such as the change that superseded it.`);
   const url = resolveRepositoryGitUrl(repo.nameWithOwner);
@@ -237,7 +238,7 @@ export function abandonCommand(args: string[], invoked: string): number {
   if (onBranch) { clean(); assert(head() === expected, `Checkout has commits beyond ${expected}; preserve them or abandon the newer head.`); }
   const local = localBranchOid(name);
   // A local branch with further commits, or checked out in another worktree, is kept.
-  const elsewhere = local === null || onBranch ? null : worktreeHolding(name);
+  const elsewhere = local !== expected || onBranch ? null : worktreeHolding(name);
   const localBranch = local === null ? "absent" : local !== expected ? "moved" : elsewhere ? "elsewhere" : "delete";
   const plan = {
     repo: repo.nameWithOwner, branch: name, head: expected, defaultBranch, closePr: pr ? { number: pr.number, url: pr.url } : null,
