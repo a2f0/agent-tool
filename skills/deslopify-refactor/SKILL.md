@@ -152,16 +152,20 @@ large `test/helpers` directories:
    - **Compare coverage**: run the slice's tests with lcov output from the same
      directory on the base and on the branch (such as
      `bun test --coverage --coverage-reporter=lcov`,
-     `vitest run --coverage.reporter=lcov`, or `cargo llvm-cov --lcov`), then
-     list what stopped running:
+     `vitest run --coverage.reporter=lcov`, or `cargo llvm-cov --lcov`), save
+     them as `base.lcov` and `branch.lcov`, then list what stopped running:
 
      ```sh
-     covered() {
-       awk '/^SF:/ { file = substr($0, 4) }
-         /^DA:/ { split(substr($0, 4), r, ","); if (r[2] > 0) print file ":" r[1] }
-         /^BRDA:/ { split(substr($0, 6), r, ","); if (r[4] != "-" && r[4] > 0) print file ":" r[1] ":" r[2] ":" r[3] }' "$1" | LC_ALL=C sort -u
-     }
-     covered base.lcov > base.lines && covered branch.lcov > branch.lines
+     for side in base branch; do
+       while IFS= read -r record; do
+         case "$record" in
+           SF:*) file=${record#SF:} ;;
+           DA:*,0 | DA:*,0,* | BRDA:*,- | BRDA:*,0) ;;
+           DA:*) entry=${record#DA:}; echo "$file:${entry%%,*}" ;;
+           BRDA:*) entry=${record#BRDA:}; echo "$file:${entry%,*}" ;;
+         esac
+       done < "$side.lcov" | LC_ALL=C sort -u > "$side.lines"
+     done
      LC_ALL=C comm -23 base.lines branch.lines   # covered on the base, not the branch
      ```
 
