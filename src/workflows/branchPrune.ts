@@ -244,8 +244,7 @@ export function abandonCommand(args: string[], invoked: string, exempt: string[]
   const listed = json<AbandonPr[]>(["pr", "list", "-R", repo.nameWithOwner, "--head", name, "--state", "all", "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "100"]);
   assert(listed.length < 100, `Branch ${name} has 100 or more PRs, more than abandon reads; retire it by hand.`);
   const prs = listed.filter(pr => !pr.isCrossRepository);
-  const merged = prs.find(pr => pr.state === "MERGED" && pr.headRefOid === expected);
-  assert(!merged, `PR #${merged?.number} merged ${expected}; prune it with repo cleanup instead.`);
+  assert(!prs.some(pr => pr.state === "MERGED" && pr.headRefOid === expected), `A PR merged ${expected}; prune it with repo cleanup instead.`);
   assert(prs.filter(pr => pr.state === "MERGED").length <= 1, `More than one PR from ${name} merged, so it is a long-lived branch; add it to branch.exempt or delete it by hand.`);
   const open = prs.filter(pr => pr.state === "OPEN");
   assert(open.length <= 1, `Branch ${name} heads ${open.length} open PRs; close them by hand.`);

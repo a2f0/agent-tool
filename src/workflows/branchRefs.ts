@@ -36,6 +36,8 @@ export function deleteLocalBranch(name: string, expected: string): void {
   mutateGitCaptured(["branch", "-D", "--", name]);
 }
 
+/** The error `deleteRemoteBranch` raises when the GitHub branch is no longer at the expected head. */
+export const REMOTE_BRANCH_MOVED = "Remote branch changed before deletion.";
 /**
  * Delete a branch on GitHub while it still points at `expected`. REST avoids
  * pre-push hooks, but GitHub has no expected-OID delete guard, so the ref is
@@ -43,8 +45,6 @@ export function deleteLocalBranch(name: string, expected: string): void {
  * the ref) are confirmed again before it is resent. Returns false when the
  * branch was already absent.
  */
-/** The error `deleteRemoteBranch` raises when the GitHub branch is no longer at the expected head. */
-export const REMOTE_BRANCH_MOVED = "Remote branch changed before deletion.";
 export function deleteRemoteBranch(repo: string, url: string, name: string, expected: string, recheck?: () => void): boolean {
   const live = remoteBranchHead(url, name);
   if (!live) return false;

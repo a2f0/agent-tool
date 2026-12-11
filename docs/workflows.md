@@ -796,7 +796,9 @@ finds the PR later learns what superseded it. With `--apply`, abandon:
 
 The result is JSON naming the `completed` steps, as for cleanup. Its `--apply`
 belongs to the `release` class in [permissions](permissions.md), since it can
-delete commits no PR holds.
+delete commits no PR holds. Harnesses whose rules cannot match a flag apply
+the stricter class to the whole command, so the previews of abandon and prune
+ask for approval too.
 
 `branch prune` finds what earlier work left behind. It reads every branch on
 GitHub with the same-repository PRs opened from it, and lists under `prune` the
