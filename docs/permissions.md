@@ -239,7 +239,7 @@ and records what it owns in `.agent-tool-permissions.json`:
   asks gets no rule in either form. When both forms allow, they still allow.
   Generated grouping uses
   the stricter decision and, on a decision tie, the applied effect: cleanup is
-  grouped under `share`, teardown and applied skill/hook installs under `local`,
+  grouped under `share`, teardown, `deslop --apply`, and applied skill/hook installs under `local`,
   not their read-only previews. These labels are descriptive, not additional
   permission ranks. Reinstalling replaces the managed file and removes the
   forced prompts written by older versions. A locally edited rules file is

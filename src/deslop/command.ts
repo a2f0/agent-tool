@@ -7,7 +7,7 @@
  * checks per-directory duplicated lines against a committed ratchet instead,
  * and with `--apply` records that baseline, the only file it ever writes.
  */
-import { lstatSync, realpathSync, writeSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, writeSync } from "node:fs";
 import path from "node:path";
 import { isolatedGit, toplevel } from "../system/checkouts";
 import { assertNoLinks, readRegularFile, replaceFile } from "../system/files";
@@ -321,7 +321,7 @@ function locateBaseline(root: string, file: string): { real: string; relative: s
   // never into any repository's Git directory (in any case), and never a script a hook could run.
   if (relative.split(path.sep).some(part => part.toLowerCase() === ".git") || path.extname(real).toLowerCase() !== ".json") return null;
   let parentExists: boolean;
-  try { parentExists = realpathSync(path.dirname(real)) === path.dirname(real); } catch { parentExists = false; }
+  try { parentExists = statSync(path.dirname(real)).isDirectory(); } catch { parentExists = false; }
   return { real, relative: relative.split(path.sep).join("/"), parentExists };
 }
 
@@ -355,8 +355,8 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   const apply = `agent-tool ${repo}deslop --baseline ${shellWord(path.relative(invoked, real) || real)} --apply`;
   if (!located.parentExists) {
     return options.apply
-      ? fail("error", `${path.posix.dirname(relative)} does not exist; create it before recording ${relative}.`, relative)
-      : fail("missing", `No duplication baseline at ${relative}; record one with \`${apply}\`.`, relative);
+      ? fail("error", `${path.posix.dirname(relative)} is not a directory; create it before recording ${relative}.`, relative)
+      : fail("missing", `No duplication baseline at ${relative}; create ${path.posix.dirname(relative)}, then record one with \`${apply}\`.`, relative);
   }
   let mode: RatchetMode;
   try {
@@ -413,7 +413,7 @@ function ratchetCommand(options: DeslopOptions & { baseline: string }, cwd: stri
   return result.status === "pass" ? 0 : 1;
 }
 
-/** Exit status: 0, 1 when a repository could not be listed, 2 for usage errors. */
+/** Exit status: 0, 1 when a repository could not be listed, 2 for usage errors; `--baseline` as ratchetCommand says. */
 export function deslopCommand(
   argv: string[],
   cwd = process.cwd(),

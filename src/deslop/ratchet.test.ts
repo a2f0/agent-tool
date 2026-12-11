@@ -257,9 +257,11 @@ describe("duplication ratchet", () => {
     expect(run(["--baseline", path.join(outside, "dup.json"), "--apply"], root).code).toBe(2);
     expect(run(["--baseline", path.join(root, "missing", "dup.json")], root)).toEqual({
       code: 1,
-      text: "No duplication baseline at missing/dup.json; record one with `agent-tool deslop --baseline missing/dup.json --apply`.",
+      text: "No duplication baseline at missing/dup.json; create missing, then record one with `agent-tool deslop --baseline missing/dup.json --apply`.",
     });
-    expect(run(["--baseline", "missing/dup.json", "--apply"], root)).toEqual({ code: 1, text: "missing does not exist; create it before recording missing/dup.json." });
+    expect(run(["--baseline", "missing/dup.json", "--apply"], root)).toEqual({ code: 1, text: "missing is not a directory; create it before recording missing/dup.json." });
+    // A parent that is a file is refused before the scan, like a missing one.
+    expect(run(["--baseline", "src/a.ts/dup.json", "--apply"], root)).toEqual({ code: 1, text: "src/a.ts is not a directory; create it before recording src/a.ts/dup.json." });
     expect(run(["--baseline", path.join(outside, "missing", "dup.json")], root).code).toBe(2);
     expect(JSON.parse(run(["--baseline", "missing/dup.json", "--json"], root).text)).toMatchObject({ baseline: "missing/dup.json", status: "missing" });
     expect(JSON.parse(run(["--baseline", path.join(outside, "dup.json"), "--json"], root).text)).toMatchObject({ status: "usage" });
