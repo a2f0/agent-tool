@@ -16,6 +16,14 @@ export function read(command: string, args: string[], cwd = process.cwd()): stri
 export function git(args: string[], cwd = process.cwd()): string { return read("git", args, cwd); }
 /** A read-only `gh` call's JSON output; transient failures are retried (`runRead`), so never pass a mutation. */
 export function json<T>(args: string[]): T { return JSON.parse(runRead("gh", args)) as T; }
+export interface Page<T> { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } }
+/** A GraphQL query, retried after a transient failure, or a mutation, which is sent once. */
+export function graphql<T>(query: string, variables: Record<string, string | number>, mutation = false): T {
+  const args = ["api", "graphql", "-f", `query=${query}`, ...Object.entries(variables).flatMap(([key, value]) => [typeof value === "number" ? "-F" : "-f", `${key}=${value}`])];
+  const response = (mutation ? JSON.parse(read("gh", args)) : json(args)) as { data?: T; errors?: unknown[] };
+  assert(response.data && !response.errors?.length, "GitHub GraphQL response was incomplete.");
+  return response.data;
+}
 /**
  * Mutating Git commands deliberately retain normal hooks and their environment.
  * This one streams Git's and its hooks' output to stderr for commands people

@@ -3,9 +3,10 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../config";
 import { remoteBranchHead, resolveFreshBaseRef, resolveRepositoryGitUrl, runRead } from "../git/prContext";
-import { retryCheckedGitHubMutation, retryGitHubResult } from "../system/githubRetry";
+import { retryGitHubResult } from "../system/githubRetry";
 import { viewCurrentBranchPr } from "../git/currentBranchPr";
-import { assert, clean, currentBranch, flag, git, head, mutateGitCaptured, oid, output, read, repository } from "./core";
+import { assert, clean, currentBranch, flag, git, head, oid, output, repository } from "./core";
+import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, switchToUpdatedDefault } from "./branchRefs";
 import { pullRequest } from "./pr";
 import { assertStrictBaseFreshness } from "../pr/baseFreshness";
 import { baseHealthCommand } from "./baseHealth";
@@ -41,9 +42,8 @@ export function repoCommand(args: string[]): number {
   const branch = currentBranch();
   assert(branch === pr.headRefName || branch === defaultBranch, "Checkout is on an unrelated branch.");
   if (branch === pr.headRefName) assert(head() === shipped, "Feature branch has commits beyond the shipped HEAD.");
-  const feature = spawnSync("git", ["rev-parse", "--verify", `refs/heads/${pr.headRefName}`], { encoding: "utf8" });
-  assert(feature.status === 0 || feature.status === 128, "Could not inspect feature branch.");
-  if (feature.status === 0) assert(feature.stdout.trim() === shipped, "Local feature branch no longer points to the shipped HEAD.");
+  const feature = localBranchOid(pr.headRefName);
+  if (feature) assert(feature === shipped, "Local feature branch no longer points to the shipped HEAD.");
   const url = resolveRepositoryGitUrl(repo.nameWithOwner);
   const remoteFeature = remoteBranchHead(url, pr.headRefName);
   assert(!remoteFeature || remoteFeature === shipped, "Remote feature branch moved beyond the shipped HEAD.");
@@ -52,36 +52,15 @@ export function repoCommand(args: string[]): number {
   if (!apply) { output({ ...plan, applied: false }); return 0; }
   const completed: string[] = [];
   try {
-    const defaultOid = resolveFreshBaseRef(repo.nameWithOwner, defaultBranch);
-    assert(git(["merge-base", defaultOid, mergeOid]) === mergeOid, "Default branch does not contain the confirmed merge commit.");
-    const localDefault = spawnSync("git", ["rev-parse", "--verify", `refs/heads/${defaultBranch}`], { encoding: "utf8" });
-    if (localDefault.status === 0) {
-      assert(git(["merge-base", localDefault.stdout.trim(), defaultOid]) === localDefault.stdout.trim(), "Local default branch diverged; preserve it for inspection.");
-      mutateGitCaptured(["switch", defaultBranch]);
-      mutateGitCaptured(["merge", "--ff-only", defaultOid]);
-    } else { assert(localDefault.status === 128, "Could not inspect local default branch."); mutateGitCaptured(["switch", "--no-track", "-c", defaultBranch, defaultOid]); }
-    assert(currentBranch() === defaultBranch && head() === defaultOid, "Checkout changed during default-branch update.");
-    clean(); completed.push("updated-default");
+    switchToUpdatedDefault(repo.nameWithOwner, defaultBranch, defaultOid => assert(git(["merge-base", defaultOid, mergeOid]) === mergeOid, "Default branch does not contain the confirmed merge commit."));
+    completed.push("updated-default");
     if (!keep) {
-      if (feature.status === 0) {
-        assert(git(["rev-parse", `refs/heads/${pr.headRefName}`]) === shipped, "Local feature branch changed before deletion.");
-        mutateGitCaptured(["branch", "-D", "--", pr.headRefName]); completed.push("deleted-local-branch");
-      }
-      const live = remoteBranchHead(url, pr.headRefName);
-      assert(!live || live === shipped, "Remote feature branch changed before deletion.");
-      if (live) {
-        // REST avoids pre-push hooks. GitHub has no expected-OID delete guard.
-        retryCheckedGitHubMutation(() => { read("gh", ["api", "--method", "DELETE", `repos/${repo.nameWithOwner}/git/refs/heads/${encodeURIComponent(pr.headRefName)}`]); }, () => {
-          // A delete that failed in transit may have landed: confirm the merge and the ref again before resending it.
-          // These reads retry on their own too, so a recheck can add its own bounded backoff to the delete's.
-          const current = pullRequest(args[0], repo.nameWithOwner);
-          assert(current.state === "MERGED" && current.headRefOid === shipped && current.mergeCommit?.oid === mergeOid, "PR is no longer confirmed MERGED at the shipped HEAD; not retrying the remote branch deletion.");
-          const remote = remoteBranchHead(url, pr.headRefName);
-          assert(!remote || remote === shipped, "Remote feature branch changed before deletion.");
-          return !remote;
-        });
-        completed.push("deleted-remote-branch");
-      }
+      if (feature) { deleteLocalBranch(pr.headRefName, shipped); completed.push("deleted-local-branch"); }
+      const deleted = deleteRemoteBranch(repo.nameWithOwner, url, pr.headRefName, shipped, () => {
+        const current = pullRequest(args[0], repo.nameWithOwner);
+        assert(current.state === "MERGED" && current.headRefOid === shipped && current.mergeCommit?.oid === mergeOid, "PR is no longer confirmed MERGED at the shipped HEAD; not retrying the remote branch deletion.");
+      });
+      if (deleted) completed.push("deleted-remote-branch");
     }
     output({ ...plan, applied: true, completed, branch: currentBranch(), headOid: head() }); return 0;
   } catch (error) { output({ ...plan, applied: true, completed, error: (error as Error).message }); return 1; }

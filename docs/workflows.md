@@ -22,7 +22,12 @@ agent-tool branch check --pre-push < /tmp/push-refs
 agent-tool branch create chore/maintenance --base main --remote origin
 agent-tool branch status
 agent-tool branch push <reviewed-head-oid> --remote origin
+agent-tool branch prune [--apply]
+agent-tool branch abandon fix/duplicate <pushed-head-oid> --body-file /tmp/reason.md [--apply]
 ```
+
+`prune` and `abandon` remove branches on GitHub that no longer lead anywhere;
+[orphaned branches](#orphaned-branches) describes them.
 
 `check` accepts multiple names and always checks native Git ref validity. Naming
 policy is opt-in: adding a `branch` section enables it unless `enforce: false` is
@@ -535,9 +540,10 @@ retried after a transient failure: a network error (`i/o timeout`,
 deadline), HTTP 502, 503, or 504, or GraphQL's own query timeout. So is every
 read over Git's own transport: the `git ls-remote` of a branch that
 `pr checks`, `pr preflight`, `pr merge`, `pr open`, `repo context`,
-`repo cleanup`, `branch create`, and `branch push` use, and the base fetch
-behind `repo context --fetch`, `repo cleanup`, `pr merge`, reviews, and
-`branch create`. One classification serves every retried call, `gh` reads
+`repo cleanup`, `branch create`, `branch push`, `branch prune`, and
+`branch abandon` use, and the base fetch
+behind `repo context --fetch`, `repo cleanup`, `branch abandon`, `pr merge`,
+reviews, and `branch create`. One classification serves every retried call, `gh` reads
 and `repo cleanup`'s checked delete included, and it also counts as transient
 an SSH connection failure that OpenSSH reports: a connect or banner exchange
 that timed out (`ssh: connect to host <host> port <n>: Operation timed out`,
@@ -556,11 +562,13 @@ decides nothing. When the budget runs out the command fails with GitHub's last
 error and the number of attempts; rerun it once GitHub is reachable. Mutations
 are never repeated blindly: `branch push` pushes once; `pr merge` sends its
 mutation once and, when it fails, reads the PR's state again to say whether it
-merged anyway (`MERGED` means do not merge again); replies, thread resolution,
+merged anyway (`MERGED` means do not merge again); `branch abandon` closes its
+PR once and, when that fails, reads the PR again, counting it closed only when
+GitHub reports it closed at the abandoned head; replies, thread resolution,
 run cancellation, and `pr open` are sent once and can be rerun.
-`repo cleanup`'s REST deletion of the remote branch is the one mutation
-retried, only after rechecking it, as described under
-[checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own
+The REST deletion of a remote branch, by `repo cleanup`, `branch prune`, and
+`branch abandon`, is the one mutation retried, only after rechecking it, as
+described under [checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own
 `git ls-remote` is not retried: when it fails, the gate falls back to the old
 tip Git reported.
 
@@ -742,6 +750,94 @@ skills document that pruning: previewing cleanup before removing an ephemeral
 worktree that holds the shipped branch, and removing standalone named task
 clones after verification while preserving standing and numbered clones. Fork
 cleanup requires explicit manual remote handling and is refused by this command.
+
+## Orphaned branches
+
+```sh
+agent-tool branch abandon <branch> <head> [--body-file file]
+agent-tool branch abandon <branch> <head> [--body-file file] --apply
+agent-tool branch prune
+agent-tool branch prune --apply
+```
+
+Sessions working in parallel sometimes make the same change: one ships it, and
+the other's branch, pushed or not and with or without a PR, leads nowhere.
+`branch abandon` retires such a branch at the head its owner names. Before
+changing anything, it refuses:
+
+- the default and `branch.exempt` branches, and a protected branch;
+- a long-lived branch: one PRs have merged into, or that more than one PR
+  merged from;
+- a branch with 100 or more PRs, more than it reads;
+- a head that a PR merged (`repo cleanup` prunes that);
+- a branch heading more than one open PR;
+- the base of an open PR, since GitHub would close that PR, which may be
+  another session's work;
+- an open PR, GitHub branch, or checked-out branch at any other commit;
+- a branch with nothing to abandon (no open PR, no GitHub branch, no local
+  branch it may delete), which usually means a wrong head.
+
+Both commands read protection the same way: a classic protection rule (also
+visible without admin rights as a rule that forbids deletion), a ruleset
+`deletion` rule, or a rule list too long to read whole.
+
+An open PR needs `--body-file`, which becomes its closing comment, so whoever
+finds the PR later learns what superseded it. With `--apply`, abandon:
+
+1. switches to the updated default branch first, as cleanup does, when the
+   checkout has the branch checked out (clean and at the head), so a switch
+   that cannot happen (the default branch checked out in another worktree, or
+   a diverged local default) stops it before anything on GitHub changes;
+2. closes the open PR, after checking again that no PR targets the branch;
+3. deletes the GitHub branch;
+4. deletes a local branch at the head. A local branch at any other commit,
+   whether ahead, behind, or diverged (`localBranch: "moved"`), or checked out
+   in another worktree (`"elsewhere"`, naming the `worktree`), is kept.
+
+The result is JSON naming the `completed` steps, as for cleanup. Its `--apply`
+belongs to the `release` class in [permissions](permissions.md), since it can
+delete commits no PR holds. Harnesses whose rules cannot match a flag apply
+the stricter class to the whole command, so the previews of abandon and prune
+ask for approval too.
+
+`branch prune` finds what earlier work left behind. It reads every branch on
+GitHub with the same-repository PRs opened from it, and lists under `prune` the
+branches `--apply` deletes: those where a PR at the branch's tip `merged` or
+was `closed`, none is open, and no PR ever merged into the branch. GitHub keeps
+those commits on the PR, whose page can restore the branch. Under `keep` it
+lists the rest with a reason:
+
+- `default` and `exempt` branches;
+- `protected`: protected as described above;
+- `nonconforming`: a name the repository's branch naming policy rejects, such
+  as `gh-pages` where policy asks for `<type>/<topic>`; with no policy every
+  name passes;
+- `open-pr`: the head of an open PR;
+- `pr-base`: the base of an open PR, since deleting a base closes its PRs;
+- `shared`: a long-lived branch that merged more than once or that PRs merged
+  into, such as a `staging` branch missing from `branch.exempt`;
+- `moved`: commits pushed after its last PR;
+- `contained`: no PR and nothing the default branch lacks, as for a deploy
+  branch updated only by direct pushes;
+- `unmerged`: commits on no PR and not on the default branch, with `aheadBy`;
+- `unread`: facts GitHub did not fully report, or a comparison it refused, such
+  as of unrelated histories. Any other failed read ends the scan.
+
+Only the owner of a `contained` or `unmerged` branch can judge it: once its
+change is known to be superseded, abandon it. The scan reads each branch's PRs
+with the branch list, then makes one call per branch whose PR ended (did PRs
+merge into it?) and one per branch without a PR (how far ahead is it?), so a
+repository with hundreds of stale branches takes a while and spends rate limit.
+
+Each deletion rereads the branch first and reports one that moved (`moved`) or
+disappeared (`absent`) without deleting it. Right before each deletion,
+including a resend after a failure in transit, it refuses one that an open PR
+now comes from or targets, since GitHub would close that PR. A failed deletion
+is reported for that branch and makes the command exit 1. The report also gives
+`deleteBranchOnMerge`, GitHub's setting that deletes a merged PR's branch on its
+own. Prune changes no local branch. Its `--apply` belongs to the `release`
+class: unlike cleanup, which acts on the one PR its caller merged, it deletes
+branches across the repository, whoever owns them.
 
 ## Process teardown
 

@@ -34,6 +34,12 @@ export const CATALOG: CatalogEntry[] = [
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
   { command: "repo cleanup", class: "read", applyClass: "share" },
+  // Prune reaches every branch in the repository, whoever owns it, including a closed PR's branch
+  // someone may reopen and a long-lived branch with no naming policy to mark it; each PR can restore
+  // its branch, but its --apply asks.
+  { command: "branch prune", class: "read", applyClass: "release" },
+  // Abandon closes an open PR and can delete commits no PR holds, so its --apply asks.
+  { command: "branch abandon", class: "read", applyClass: "release" },
   { command: "bun add", class: "intake" },
   // Legacy action names stay classified so a broad user rule cannot reach them unclassified.
   ...["checkVersions"].map(command => ({ command, class: "read" as const })),

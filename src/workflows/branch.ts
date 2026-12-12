@@ -5,6 +5,7 @@ import { remoteBranchHead } from "../git/prContext";
 import { gitEnvironment } from "../git/environment";
 import { retryGitHubRead } from "../system/githubRetry";
 import { assert, clean, currentBranch, flag, git, head, mutateGit, mutateGitCaptured, nativeBranch, oid, option, output, repository } from "./core";
+import { abandonCommand, pruneCommand } from "./branchPrune";
 
 export function branchErrors(name: string, config: AgentToolConfig): string[] {
   const errors: string[] = [];
@@ -41,7 +42,8 @@ export function remoteUrl(remote: string, push = false): string {
   return urls[0]!;
 }
 
-export function branchCommand(args: string[]): number {
+/** `invoked` is where agent-tool was started, before `--repo` or the root change; file arguments resolve from it. */
+export function branchCommand(args: string[], invoked = process.cwd()): number {
   const action = args.shift();
   const config = loadConfig();
   if (action === "check") {
@@ -58,6 +60,8 @@ export function branchCommand(args: string[]): number {
     output({ branch: git(["branch", "--show-current"]) || null, headOid: head(), status: git(["status", "--porcelain=v1", "--branch"]), upstream: spawnSync("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], { encoding: "utf8", env: gitEnvironment() }).stdout?.trim() || null });
     return 0;
   }
+  if (action === "prune") return pruneCommand(args, config.branch.exempt, name => !branchErrors(name, config).length);
+  if (action === "abandon") return abandonCommand(args, invoked, config.branch.exempt);
   const remote = option(args, "--remote") ?? "origin";
   if (action === "create") {
     const base = option(args, "--base") ?? repository().defaultBranchRef.name;
