@@ -49,6 +49,20 @@ const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
 const INTERPRETER_BOOL_FLAGS = new Set(["--", "--bun", "--no-warnings", "--no-deprecation", "--enable-source-maps", "-I", "-u", "-B", "-S", "-E", "-s"]);
 const HERMES_PYTHON = /^(?:\S*\/)?python[0-9.]*(?:\s+-[A-Za-z]+)*\s+(?:-m\s+hermes[\w.]*(?:\s|$)|-c\s+.*\bhermes_(?:cli|agent)\b|(?:\S*\/)?hermes(?:\s|$))/;
 
+/** The entry script token for an interpreter invocation (`node mcp-server.js`), failing closed on unknown flags. */
+function interpreterEntry(tokens: string[]): string | undefined {
+  if (tokens.length < 2) return undefined;
+  const first = path.basename(tokens[0]!).replace(/^-/, "");
+  if (!INTERPRETER.test(first)) return undefined;
+  for (let i = 1; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
+    if (token.startsWith("-")) return undefined;
+    return token;
+  }
+  return undefined;
+}
+
 /**
  * Whether `proc` is a known coding-agent harness.
  * For interpreter-launched wrappers (`node /opt/bin/codex`), accepts only
@@ -59,17 +73,8 @@ export function isHarness(proc: Proc): boolean {
   if (HARNESSES.has(proc.name)) return true;
   const trimmed = proc.args.trim();
   if (HERMES_PYTHON.test(trimmed)) return true;
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
-  if (tokens.length < 2) return false;
-  const first = path.basename(tokens[0]!).replace(/^-/, "");
-  if (!INTERPRETER.test(first)) return false;
-  for (let i = 1; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
-    if (token.startsWith("-")) return false;
-    return HARNESSES.has(path.basename(token));
-  }
-  return false;
+  const entry = interpreterEntry(trimmed.split(/\s+/).filter(Boolean));
+  return entry !== undefined && HARNESSES.has(path.basename(entry));
 }
 
 export interface RunnerPackage {
@@ -138,15 +143,8 @@ export function isMcpServer(proc: Proc): boolean {
   const pkg = runnerPackage(proc.args);
   if (pkg) return MCP_PACKAGE.test(pkg.spec);
 
-  if (INTERPRETER.test(first)) {
-    for (let i = 1; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
-      if (token.startsWith("-")) return false;
-      return MCP_BIN.test(path.basename(token));
-    }
-  }
-  return false;
+  const entry = interpreterEntry(tokens);
+  return entry !== undefined && MCP_BIN.test(path.basename(entry));
 }
 
 export const PIPELINE_FILTERS = new Set(["head", "tail", "less", "more", "cat", "tee", "grep", "rg", "sed", "awk", "jq", "sort", "uniq", "wc", "cut", "tr", "column"]);
@@ -331,26 +329,15 @@ function parseCwds(lsofOutput: string): { cwds: Map<number, string>; unreadable:
 
 const SCOPED_PACKAGE = /^@[^/\s]+\/[^/\s]+$/;
 
-/** The entry script token for an interpreter invocation (`node mcp-server.js`), if any. */
-function interpreterEntry(tokens: string[]): string | undefined {
-  if (tokens.length < 2) return undefined;
-  const first = path.basename(tokens[0]!).replace(/^-/, "");
-  if (!INTERPRETER.test(first)) return undefined;
-  for (let i = 1; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
-    if (token.startsWith("-")) return undefined;
-    return token;
-  }
-  return undefined;
-}
-
 /**
- * Absolute paths that a command line's path-like arguments (`a/b`, `--flag=./x`, `-C ../dir`) resolve to;
- * without a working directory, only the absolute ones. When `includeLaunchedPaths` is true (for a quiet
- * MCP process whose inherited cwd is ignored), `@scope/pkg` tokens are skipped as relative paths while
- * `argv[0]` (when path-like) and any bare interpreter entry script (`node mcp-server.js`) are resolved
- * against `cwd` so a binary or script running out of build output still marks its repository busy.
+ * Absolute paths that a command line's executable (`argv[0]`, when path-like) and
+ * path-like arguments (`a/b`, `--flag=./x`, `-C ../dir`) resolve to; without a
+ * working directory, only the absolute ones. When `includeLaunchedPaths` is true
+ * (for a quiet MCP process whose inherited cwd is ignored), `@scope/pkg` tokens
+ * are skipped as relative paths while any bare interpreter entry script
+ * (`node mcp-server.js`, excluding package runners like `bun x @scope/pkg`) is
+ * resolved against `cwd` so a script running out of build output still marks its
+ * repository busy.
  */
 function argumentPaths(args: string, cwd: string | undefined, includeLaunchedPaths = false): string[] {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -358,7 +345,7 @@ function argumentPaths(args: string, cwd: string | undefined, includeLaunchedPat
   if (tokens.length > 0) {
     const exe = tokens[0]!;
     if (cwd === undefined ? path.isAbsolute(exe) : exe.includes("/")) paths.push(path.resolve(cwd ?? "/", exe));
-    if (includeLaunchedPaths) {
+    if (includeLaunchedPaths && !runnerPackage(args)) {
       const entry = interpreterEntry(tokens);
       if (entry && !SCOPED_PACKAGE.test(entry) && (cwd !== undefined || path.isAbsolute(entry))) {
         paths.push(path.resolve(cwd ?? "/", entry));
@@ -413,17 +400,8 @@ function quietProcesses(procs: Proc[], minAgeMs: number, self: number, ancestors
   }
   const isQuietMcpLeafChild = (proc: Proc, pkg: RunnerPackage): boolean => {
     if ((children.get(proc.pid)?.length ?? 0) !== 0) return false;
-    const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length < 2) return false;
-    const first = path.basename(tokens[0]!).replace(/^-/, "");
-    if (!INTERPRETER.test(first)) return false;
-    for (let i = 1; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
-      if (token.startsWith("-")) return false;
-      return scriptMatchesMcpPackage(token, pkg);
-    }
-    return false;
+    const entry = interpreterEntry(proc.args.trim().split(/\s+/).filter(Boolean));
+    return entry !== undefined && scriptMatchesMcpPackage(entry, pkg);
   };
   const mcpRuntimeChildren = (mcp: Proc): Proc[] | undefined => {
     const direct = children.get(mcp.pid) ?? [];

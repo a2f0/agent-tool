@@ -69,19 +69,19 @@ function isInstallHelper(name: string): boolean {
 
 /**
  * Whether `child` of a one-off runner is its already-launched target binary
- * rather than a shell, fetch helper, or exec-replaced lifecycle/native-build script.
+ * rather than a shell, fetch/build helper (`git`, `cargo`, `go`, `ninja`), or
+ * exec-replaced lifecycle/native-build script.
  */
 function isLaunchedTargetChild(child: Proc, target: RunnerPackage | undefined): boolean {
   if (isInstallHelper(child.name)) return false;
-  if (!INTERPRETER.test(child.name)) return true;
   const tokens = child.args.trim().split(/\s+/).filter(Boolean);
-  const script = tokens.slice(1).find(token => !token.startsWith("-"));
-  if (!script) return false;
-  const base = path.basename(script);
+  const candidatePath = INTERPRETER.test(child.name) ? tokens.slice(1).find(token => !token.startsWith("-")) : tokens[0] ?? child.name;
+  if (!candidatePath) return false;
+  const base = path.basename(candidatePath);
   if (LIFECYCLE_OR_BUILD_SCRIPT.test(base)) return false;
-  if (/(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(script)) return true;
+  if (/(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(candidatePath)) return true;
   if (!target) return false;
-  const segments = script.toLowerCase().split(/[/\\]/);
+  const segments = candidatePath.toLowerCase().split(/[/\\]/);
   return segments.some(segment => segment === target.stem || segment.startsWith(`${target.stem}.`));
 }
 

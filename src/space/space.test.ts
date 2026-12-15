@@ -969,7 +969,10 @@ describe("space cleanup", () => {
     expect(recordedBusyProcesses(realNestedWt, dirs.commonDir, [root, realNestedWt], () => nestedTable)).toEqual([{ pid: 77780, name: "bun", cwd: realNestedWt }]);
     rmSync(path.join(procDir, "ef567890.json"), { force: true });
     rmSync(path.join(root, ".claude"), { recursive: true, force: true });
-    // Multi-step cherry-pick/revert sequencer state marks a repository busy even between conflicts.
+    // Multi-step cherry-pick/revert sequencer state marks a repository busy; a stale REBASE_HEAD without rebase-merge/rebase-apply does not.
+    writeFileSync(path.join(dirs.gitDir, "REBASE_HEAD"), "0".repeat(40));
+    expect(gitLockReason(dirs.gitDir)).toBeUndefined();
+    rmSync(path.join(dirs.gitDir, "REBASE_HEAD"), { force: true });
     mkdirSync(path.join(dirs.gitDir, "sequencer"), { recursive: true });
     expect(gitLockReason(dirs.gitDir)).toBe("git cherry-pick or revert in progress");
     rmSync(path.join(dirs.gitDir, "sequencer"), { recursive: true, force: true });
@@ -1209,10 +1212,11 @@ describe("space cleanup", () => {
     const twoHours = 2 * 3600;
     const eightHoursMs = 8 * 3600_000;
     const procs: Proc[] = [
-      // Long-idle agy with only a Sentry MCP server subtree.
+      // Long-idle agy with Sentry MCP server launchers (`npm exec` and `bun x`).
       { pid: 100, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/idle" },
       { pid: 101, ppid: 100, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
       { pid: 102, ppid: 101, name: "node", args: "node /cache/mcp-server/index.js", ageSeconds: nineHours, cwd: "/w/matrix" },
+      { pid: 103, ppid: 100, name: "bun", args: "bun x @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
       // Newly started agy (< 8h): must stay busy.
       { pid: 200, ppid: 1, name: "agy", args: "agy", ageSeconds: twoHours, cwd: "/w/fresh" },
       // Long-running agy with an active worker child: must stay busy.
@@ -1351,6 +1355,7 @@ describe("space cleanup", () => {
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 17, ppid: 10, name: "node", args: "node /x/node_modules/mcp-server/postinstall.js", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 18, ppid: 10, name: "node", args: "node /x/node_modules/.bin/node-gyp-build", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 19, ppid: 10, name: "node", args: "node /x/node_modules/.bin/prebuild-install", cwd: "/w" }])).toBe(true);
+    expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 22, ppid: 10, name: "cargo", args: "cargo build --release", cwd: "/w" }])).toBe(true);
     const gitNpx: Proc = { pid: 15, ppid: 1, name: "npx", args: "npx github:owner/repo", cwd: "/w" };
     expect(isInstallingProcess(gitNpx, [gitNpx, { pid: 16, ppid: 15, name: "git", args: "git clone https://github.com/owner/repo", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild, { pid: 13, ppid: 11, name: "bun", args: "bun install", cwd: "/w" }])).toBe(true);

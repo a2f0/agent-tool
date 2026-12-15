@@ -58,7 +58,6 @@ const GIT_LOCKS: ReadonlyArray<readonly [string, string]> = [
   ["index.lock", "git index.lock"],
   ["HEAD.lock", "git HEAD.lock"],
   ["MERGE_HEAD", "git merge in progress"],
-  ["REBASE_HEAD", "git rebase in progress"],
   ["rebase-merge", "git rebase in progress"],
   ["rebase-apply", "git rebase in progress"],
   ["CHERRY_PICK_HEAD", "git cherry-pick in progress"],

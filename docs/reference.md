@@ -333,7 +333,7 @@ or a credentials or database name (`.git`, `.env*` but not `*.example`,
 `*.sample`, or `*.template`, `.secrets`, `*.sqlite`, `*.sqlite3`, `*.db`), and
 nothing under it is one, except the `build.db` that Xcode writes in
 `XCBuildData/` and SwiftPM in `.build/`. It never runs `git clean`. A repository another
-process is working in (by working directory or a path argument, other than
+process is working in (by working directory, executable path, or a path argument, other than
 this process, its ancestors, its children, idle shells, and text filters in
 its pipeline), one with a live or orphaned `agent-tool proc` record in its
 repository ledger, or one with an active Git lock or in-progress merge, rebase,
