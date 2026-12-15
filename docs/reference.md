@@ -340,8 +340,8 @@ repository ledger, or one with an active Git lock or in-progress merge, rebase,
 cherry-pick, revert, or bisect is skipped, judged again from a fresh process
 list just before it is cleaned; `--include-busy` skips those busy checks.
 `--min-age <duration>` (such as `30m`, `8h`, or `1d`) also skips any repository
-whose Git state (`HEAD`, `index`, `ORIG_HEAD`, `packed-refs`, `logs/HEAD`,
-`refs/heads/*`; excluding `FETCH_HEAD` so passive fetches do not look like edits),
+whose Git state (`HEAD`, `index`, `ORIG_HEAD`, `logs/HEAD`,
+`refs/heads/*`; excluding `FETCH_HEAD` and `packed-refs` so passive fetches do not look like edits),
 dirty working-tree paths, or selected build/cache outputs were modified within
 `<duration>` (rechecked right before cleaning). When `--min-age` is set and
 `--deps` is not requested, a known agent harness running at least `<duration>`

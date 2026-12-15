@@ -118,7 +118,7 @@ function displayName(root: string, parent: string): string {
  * repository (by `origin` remote and `matrix.json` / rename aliases), matching
  * checkouts inside sibling matrix workspaces, and linked worktrees.
  */
-export function resolveTargets(cwd: string, names: string[], options?: ResolveOptions): { workspace?: string; targets: Target[] } {
+export function resolveTargets(cwd: string, names: string[], options?: ResolveOptions): { workspace?: string; anchor: string; targets: Target[] } {
   const { here, workspace } = workspaceAt(cwd);
   let seed: Target[];
   if (names.length === 0) {
@@ -132,9 +132,9 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
     });
     seed = resolved.filter((target, index) => resolved.findIndex(other => other.root === target.root) === index);
   }
-  if (!options?.siblings) return { workspace, targets: seed };
-
   const anchor = workspace ?? seed[0]!.root;
+  if (!options?.siblings) return { workspace, anchor, targets: seed };
+
   const primaryParent = path.dirname(anchor);
   const parents = [...new Set([primaryParent, ...seed.map(target => path.dirname(target.root))])];
   const allowed = new Set<string>();
@@ -183,5 +183,5 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
   const targets = [...matched]
     .map(root => ({ name: displayName(root, primaryParent), root }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return { workspace, targets };
+  return { workspace, anchor, targets };
 }

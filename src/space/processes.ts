@@ -1,7 +1,7 @@
 /** Which repositories other processes are working in. */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
-import { HARNESSES, programOf } from "../processes/session";
+import { HARNESSES } from "../processes/session";
 
 export interface Proc {
   readonly pid: number;
@@ -47,11 +47,29 @@ const MANAGER_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir", "-F", "
 const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
 /** Zero-argument interpreter flags that may safely precede a script path (fail closed on unknown flags). */
 const INTERPRETER_BOOL_FLAGS = new Set(["--", "--bun", "--no-warnings", "--no-deprecation", "--enable-source-maps", "-I", "-u", "-B", "-S", "-E", "-s"]);
-const HERMES_PYTHON = /^(?:\S*\/)?python[0-9.]*(?:\s+-[A-Za-z]+)*\s+(?:-m\s+hermes[\w.]*(?:\s|$)|-c\s+.*\bhermes_(?:cli|agent)\b|(?:\S*\/)?hermes(?:\.py)?(?:\s|$))/;
+const HERMES_PYTHON = /^(?:\S*\/)?python[0-9.]*(?:\s+-[A-Za-z]+)*\s+(?:-m\s+hermes[\w.]*(?:\s|$)|-c\s+.*\bhermes_(?:cli|agent)\b|(?:\S*\/)?hermes(?:\s|$))/;
 
-/** Whether `proc` is a known coding-agent harness (including Hermes running through Python). */
+/**
+ * Whether `proc` is a known coding-agent harness.
+ * For interpreter-launched wrappers (`node /opt/bin/codex`), accepts only
+ * extensionless bin entrypoints in `HARNESSES` (not project scripts such as
+ * `node dist/gemini.js`, `bun src/goose.ts`, or `python3 hermes.py`).
+ */
 export function isHarness(proc: Proc): boolean {
-  return HARNESSES.has(proc.name) || HARNESSES.has(programOf(proc.args)) || HERMES_PYTHON.test(proc.args.trim());
+  if (HARNESSES.has(proc.name)) return true;
+  const trimmed = proc.args.trim();
+  if (HERMES_PYTHON.test(trimmed)) return true;
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return false;
+  const first = path.basename(tokens[0]!).replace(/^-/, "");
+  if (!INTERPRETER.test(first)) return false;
+  for (let i = 1; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
+    if (token.startsWith("-")) return false;
+    return HARNESSES.has(path.basename(token));
+  }
+  return false;
 }
 
 /**

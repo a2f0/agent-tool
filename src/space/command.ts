@@ -235,9 +235,8 @@ export function space(
     return 0;
   }
   const options = parseOptions(argv);
-  const { workspace, targets } = resolveTargets(cwd, options.names, { siblings: options.siblings });
-  const volume = workspace ?? targets[0]?.root ?? cwd;
-  const before = free(volume);
+  const { workspace, anchor, targets } = resolveTargets(cwd, options.names, { siblings: options.siblings });
+  const before = free(anchor);
   const quietHarnessMinAgeMs = options.minAgeMs !== undefined && !options.tiers.has("deps") ? options.minAgeMs : undefined;
   const procs = listProcesses(discover, options.includeBusy);
   const busy = busyRoots(
@@ -259,7 +258,7 @@ export function space(
     // --include-busy covers repositories only: package caches and DerivedData always wait for installs and builds.
     failures += applyMachine(machine, discover);
   }
-  const after = options.apply ? free(volume) : undefined;
+  const after = options.apply ? free(anchor) : undefined;
 
   const report: Report = { options, workspace, before, after, totals: tierTotals(repos), repos, machine };
   print(options.json ? jsonReport(report) : textReport(report));
@@ -295,7 +294,14 @@ function scanRepo(
   loadTable: () => Map<number, ProcessRow>,
   nowMs: number,
 ): RepoState {
-  const repo: RepoState = { ...target, busy: workersOf(busy.get(target.root)), candidates: [], outcome: { status: "ready" } };
+  const liveBusy = workersOf(busy.get(target.root));
+  const repo: RepoState = {
+    ...target,
+    // Kept informational only under --include-busy; otherwise busy state lives solely in `outcome`.
+    ...(options.includeBusy && liveBusy ? { busy: liveBusy } : {}),
+    candidates: [],
+    outcome: { status: "ready" },
+  };
   const dirs = gitDirs(target.root);
   if (!dirs) {
     repo.outcome = repoTransition(repo.outcome, { type: "scan-error", error: "could not locate git directory" });
@@ -322,7 +328,7 @@ function scanRepo(
 
   if (!options.includeBusy) {
     const recorded = recordedBusyProcesses(target.root, dirs.commonDir, loadTable);
-    const mergedBusy = mergeBusy(repo.busy, recorded);
+    const mergedBusy = mergeBusy(liveBusy, recorded);
     const busyReason = gitLockReason(dirs.gitDir);
     const blocked = busyEvent(mergedBusy, busyReason);
     if (blocked) {

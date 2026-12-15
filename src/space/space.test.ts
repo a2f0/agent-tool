@@ -903,6 +903,13 @@ describe("space cleanup", () => {
     expect(multiParent.targets.map(target => target.root)).toContain(app2);
     expect(multiParent.targets.map(target => target.root)).toContain(web);
     expect(multiParent.targets.map(target => target.root)).toContain(web2);
+
+    // An out-of-parent linked worktree sorts first by its leading `/`, but `anchor` stays the seed repository.
+    const externalWt = path.join(tempDir("space-siblings-ext"), "wt");
+    gitIn(app, "worktree", "add", "-q", "-b", "feat/ext", externalWt);
+    const withExternal = resolveTargets(app, [], { siblings: true });
+    expect(withExternal.targets[0]!.root).toBe(realpathSync(externalWt));
+    expect(withExternal.anchor).toBe(app);
   }, 30_000);
 
   test("skips repositories with active git locks or live recorded agent-tool processes", () => {
@@ -913,6 +920,9 @@ describe("space cleanup", () => {
     let output = "";
     expect(main([root, "--apply", "--json"], root, () => [], text => { output += text; })).toBe(0);
     expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busyReason: "git index.lock" });
+    let textOutput = "";
+    expect(main([root], root, () => [], text => { textOutput += text; })).toBe(0);
+    expect(textOutput).toContain(`${path.basename(root)} skipped, busy: git index.lock`);
     expect(existsSync(path.join(root, ".turbo"))).toBe(true);
     rmSync(path.join(dirs.gitDir, "index.lock"));
 
@@ -981,6 +991,23 @@ describe("space cleanup", () => {
     // Once the recorded process exits, the same repository cleans cleanly.
     expect(main([root, "--apply"], root, () => [], () => {}, Date.now, () => new Map())).toBe(0);
     expect(existsSync(path.join(root, ".turbo"))).toBe(false);
+
+    // Busy at scan, idle at apply: transitions busy -> ready -> cleaned with no stale `busy` or `skipped` in JSON.
+    const transient = realpathSync(fixture());
+    let transientCalls = 0;
+    output = "";
+    expect(
+      main(
+        [transient, "--apply", "--json"],
+        transient,
+        () => (transientCalls++ === 0 ? [{ pid: 900222, ppid: 1, name: "node", args: "vite", cwd: transient }] : []),
+        text => { output += text; },
+      ),
+    ).toBe(0);
+    const cleanedTransient = JSON.parse(output).repos[0];
+    expect(cleanedTransient.removed).toContain(".turbo");
+    expect(cleanedTransient.busy).toBeUndefined();
+    expect(cleanedTransient.skipped).toBeUndefined();
   }, 30_000);
 
   test("enforces --min-age across git state, dirty files, and candidates while ignoring passive FETCH_HEAD", () => {
@@ -1024,10 +1051,20 @@ describe("space cleanup", () => {
       }
     };
     ageAll(root);
-    // Passive FETCH_HEAD touch does not make an otherwise quiet repository look recently edited.
+    // Passive FETCH_HEAD and packed-refs touches do not make an otherwise quiet repository look recently edited.
     writeFileSync(path.join(dirs.gitDir, "FETCH_HEAD"), "abc\n");
+    writeFileSync(path.join(dirs.gitDir, "packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n");
     const candidates = findCandidates(root);
     expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches"]), [], now, eightHours)).toBeUndefined();
+
+    // A newly created dirty symlink is detected by its own lstat mtime without following into its target.
+    const oldTarget = tempDir("space-symlink-target");
+    write(oldTarget, { "file.txt": "x" });
+    utimesSync(path.join(oldTarget, "file.txt"), oldTime, oldTime);
+    utimesSync(oldTarget, oldTime, oldTime);
+    symlinkSync(oldTarget, path.join(root, "new-link"));
+    expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches"]), ["new-link"], now, eightHours)).toMatchObject({ path: "new-link" });
+    rmSync(path.join(root, "new-link"));
 
     // Touching a build candidate marks the repo recent when --builds is selected, but not for caches alone.
     const recentTime = new Date(now - 5 * 60_000);
@@ -1035,7 +1072,10 @@ describe("space cleanup", () => {
     expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches"]), [], now, eightHours)).toBeUndefined();
     expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches", "builds"]), [], now, eightHours)).toMatchObject({ path: "dist/index.js" });
 
-    // A dry run / apply with --min-age 8h skips a recently modified repo and reports `recent`.
+    // A dry run / apply with --min-age 8h skips a recently modified repo and reports `recent` in both text and JSON.
+    let recentText = "";
+    expect(main([root, "--builds", "--min-age", "8h"], root, () => [], text => { recentText += text; }, () => now)).toBe(0);
+    expect(recentText).toContain(`${path.basename(root)} skipped, recent: dist/index.js (5m ago)`);
     let output = "";
     expect(main([root, "--builds", "--min-age", "8h", "--apply", "--json"], root, () => [], text => { output += text; }, () => now)).toBe(0);
     expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "recent", recent: { path: "dist/index.js" } });
@@ -1208,7 +1248,11 @@ describe("space cleanup", () => {
     expect(isMcpServer({ pid: 1, ppid: 0, name: "cargo", args: "cargo test -p mcp-server" })).toBe(false);
     expect(isMcpServer({ pid: 1, ppid: 0, name: "node", args: "node /Users/me/mcp-server/dist/index.js" })).toBe(false);
     expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m hermes" })).toBe(true);
+    expect(isHarness({ pid: 1, ppid: 0, name: "node", args: "node /opt/bin/codex" })).toBe(true);
     expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m http.server --directory dist" })).toBe(false);
+    expect(isHarness({ pid: 1, ppid: 0, name: "node", args: "node dist/gemini.js" })).toBe(false);
+    expect(isHarness({ pid: 1, ppid: 0, name: "bun", args: "bun src/goose.ts" })).toBe(false);
+    expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "python3 hermes.py" })).toBe(false);
 
     // Pure repository outcome transitions keep terminal scan errors and cleaned states sticky.
     const err = repoTransition({ status: "ready" }, { type: "scan-error", error: "git status failed" });

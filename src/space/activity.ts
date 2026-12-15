@@ -134,8 +134,8 @@ export function dirtyWorkingPaths(root: string): string[] | undefined {
   return parsePorcelain(status.stdout).dirty;
 }
 
-/** Git metadata paths that reflect local repository work (excluding FETCH_HEAD so passive fetches do not look like edits). */
-const GIT_STATE_FILES = ["HEAD", "index", "ORIG_HEAD", "packed-refs", "logs/HEAD"];
+/** Git metadata paths that reflect local repository work (excluding FETCH_HEAD and packed-refs, which passive fetches touch). */
+const GIT_STATE_FILES = ["HEAD", "index", "ORIG_HEAD", "logs/HEAD"];
 
 function checkTreeRecent(fullPath: string, displayPath: string, cutoffMs: number, nowMs: number, recurse: boolean): RecentHit | undefined {
   let stat;
@@ -144,11 +144,10 @@ function checkTreeRecent(fullPath: string, displayPath: string, cutoffMs: number
   } catch {
     return undefined;
   }
-  if (stat.isSymbolicLink()) return undefined;
   if (stat.mtimeMs >= cutoffMs) {
     return { path: displayPath, ageSeconds: Math.max(0, Math.floor((nowMs - stat.mtimeMs) / 1000)) };
   }
-  if (!recurse || !stat.isDirectory()) return undefined;
+  if (stat.isSymbolicLink() || !recurse || !stat.isDirectory()) return undefined;
   let entries;
   try {
     entries = readdirSync(fullPath, { withFileTypes: true });
