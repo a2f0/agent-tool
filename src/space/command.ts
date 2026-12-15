@@ -28,22 +28,49 @@ import { applyMachine, type MachineItem, machineItems } from "./machine";
 import { busyRoots, type Proc, processes } from "./processes";
 import { resolveTargets, type Target } from "./targets";
 
-interface RepoReport {
+export type RepoOutcome =
+  | { readonly status: "ready" }
+  | { readonly status: "busy"; readonly busy?: BusyProcess[]; readonly busyReason?: string }
+  | { readonly status: "recent"; readonly recent: RecentHit }
+  | { readonly status: "error"; readonly error: string }
+  | { readonly status: "cleaned"; readonly removed: string[]; readonly failed: Array<{ path: string; error: string }> };
+
+export type RepoEvent =
+  | { readonly type: "scan-error"; readonly error: string }
+  | { readonly type: "busy"; readonly busy?: BusyProcess[]; readonly busyReason?: string }
+  | { readonly type: "recent"; readonly recent: RecentHit }
+  | { readonly type: "ready" }
+  | { readonly type: "apply-error"; readonly error: string }
+  | { readonly type: "cleaned"; readonly removed: string[]; readonly failed: Array<{ path: string; error: string }> };
+
+/** Pure state transition for one repository across scan and apply phases. */
+export function repoTransition(state: RepoOutcome, event: RepoEvent): RepoOutcome {
+  if (state.status === "error") return state;
+  switch (event.type) {
+    case "scan-error":
+    case "apply-error":
+      return { status: "error", error: event.error };
+    case "busy":
+      return { status: "busy", ...(event.busy?.length ? { busy: event.busy } : {}), ...(event.busyReason ? { busyReason: event.busyReason } : {}) };
+    case "recent":
+      return { status: "recent", recent: event.recent };
+    case "ready":
+      return { status: "ready" };
+    case "cleaned":
+      return { status: "cleaned", removed: event.removed, failed: event.failed };
+  }
+}
+
+interface RepoState {
   readonly name: string;
   readonly root: string;
-  busy?: BusyProcess[];
-  busyReason?: string;
-  recent?: RecentHit;
-  error?: string;
   candidates: Candidate[];
-  removed?: string[];
-  failed?: Array<{ path: string; error: string }>;
+  outcome: RepoOutcome;
 }
 
 interface RepoMeta {
   readonly gitDir?: string;
   readonly commonDir?: string;
-  readonly dirty: string[];
 }
 
 export interface Options {
@@ -150,7 +177,7 @@ function tierBytes(candidates: Candidate[], tier: Tier): number {
 }
 
 /** Bytes each tier would free across every repository. */
-function tierTotals(repos: RepoReport[]): Record<Tier, number> {
+function tierTotals(repos: RepoState[]): Record<Tier, number> {
   const totals: Record<Tier, number> = { caches: 0, builds: 0, deps: 0 };
   for (const tier of TIERS) for (const repo of repos) totals[tier] += tierBytes(repo.candidates, tier);
   return totals;
@@ -217,11 +244,11 @@ export function space(
   const scanTable = lazyTable(loadProcessTable);
   const scanNow = now();
   const meta = new Map<string, RepoMeta>();
-  const repos: RepoReport[] = targets.map(target => scanRepo(target, busy, options, scanTable, scanNow, meta));
+  const repos: RepoState[] = targets.map(target => scanRepo(target, busy, options, scanTable, scanNow, meta));
   const machine = options.machine ? machineItems(procs) : [];
 
   // A repository that could not be scanned was not cleaned: report it as a failure.
-  let failures = repos.filter(repo => repo.error).length;
+  let failures = repos.filter(repo => repo.outcome.status === "error").length;
   if (options.apply) {
     failures += cleanRepos(repos, targets, options, discover, quietHarnessMinAgeMs, now, loadProcessTable, meta);
     // --include-busy covers repositories only: package caches and DerivedData always wait for installs and builds.
@@ -241,7 +268,7 @@ interface Report {
   readonly before: number;
   readonly after: number | undefined;
   readonly totals: Record<Tier, number>;
-  readonly repos: RepoReport[];
+  readonly repos: RepoState[];
   readonly machine: MachineItem[];
 }
 
@@ -263,37 +290,48 @@ function scanRepo(
   loadTable: () => Map<number, ProcessRow>,
   nowMs: number,
   meta: Map<string, RepoMeta>,
-): RepoReport {
-  const report: RepoReport = { ...target, candidates: [] };
+): RepoState {
+  const repo: RepoState = { ...target, candidates: [], outcome: { status: "ready" } };
   const dirs = gitDirs(target.root);
-  const recorded = dirs ? recordedBusyProcesses(target.root, dirs.commonDir, loadTable) : [];
-  report.busy = mergeBusy(workersOf(busy.get(target.root)), recorded);
-  report.busyReason = dirs ? gitLockReason(dirs.gitDir) : undefined;
+  meta.set(target.root, { gitDir: dirs?.gitDir, commonDir: dirs?.commonDir });
+
   let dirty: string[] = [];
   try {
     const scanned = scanWorkingTree(target.root);
-    report.candidates = scanned.candidates;
+    repo.candidates = scanned.candidates;
     dirty = scanned.dirty;
   } catch (error) {
-    report.error = (error as Error).message;
+    repo.outcome = repoTransition(repo.outcome, { type: "scan-error", error: (error as Error).message });
+    return repo;
   }
-  meta.set(target.root, { gitDir: dirs?.gitDir, commonDir: dirs?.commonDir, dirty });
+
   // du counts a directory once per call, so a nested cache measured alongside its parent
   // would read as empty: measure outer paths and nested ones in separate calls.
-  const nested = (candidate: Candidate) => report.candidates.some(other => candidate.path.startsWith(`${other.path}/`));
-  for (const group of [report.candidates.filter(candidate => !nested(candidate)), report.candidates.filter(nested)]) {
+  const nested = (candidate: Candidate) => repo.candidates.some(other => candidate.path.startsWith(`${other.path}/`));
+  for (const group of [repo.candidates.filter(candidate => !nested(candidate)), repo.candidates.filter(nested)]) {
     const sizes = measure(group.map(candidate => path.join(target.root, candidate.path)));
     for (const candidate of group) candidate.bytes = sizes.get(path.join(target.root, candidate.path)) ?? 0;
   }
-  if (!report.error && options.minAgeMs !== undefined && (options.includeBusy || (!report.busy && !report.busyReason))) {
-    report.recent = recentActivity(target.root, dirs?.gitDir, report.candidates, options.tiers, dirty, nowMs, options.minAgeMs);
+
+  if (!options.includeBusy) {
+    const recorded = dirs ? recordedBusyProcesses(target.root, dirs.commonDir, loadTable) : [];
+    const mergedBusy = mergeBusy(workersOf(busy.get(target.root)), recorded);
+    const busyReason = dirs ? gitLockReason(dirs.gitDir) : undefined;
+    if (mergedBusy || busyReason) {
+      repo.outcome = repoTransition(repo.outcome, { type: "busy", busy: mergedBusy, busyReason });
+      return repo;
+    }
   }
-  return report;
+  if (options.minAgeMs !== undefined) {
+    const hit = recentActivity(target.root, dirs?.gitDir, repo.candidates, options.tiers, dirty, nowMs, options.minAgeMs);
+    if (hit) repo.outcome = repoTransition(repo.outcome, { type: "recent", recent: hit });
+  }
+  return repo;
 }
 
 /** Removes the chosen tiers from every scanned repository that is not busy or recent; returns the number of failed removals. */
 function cleanRepos(
-  repos: RepoReport[],
+  repos: RepoState[],
   targets: Target[],
   options: Options,
   discover: () => Proc[],
@@ -305,47 +343,50 @@ function cleanRepos(
   let failures = 0;
   const targetRoots = targets.map(target => target.root);
   for (const repo of repos) {
-    if (repo.error) continue;
+    if (repo.outcome.status === "error") continue;
     const dirs = gitDirs(repo.root) ?? meta.get(repo.root);
     // Scans and earlier removals take a while; judge each repository from a fresh process list.
     if (!options.includeBusy) {
-      let procs: Proc[];
+      let mergedBusy: BusyProcess[] | undefined;
       try {
-        procs = discover();
+        const procs = discover();
+        const recorded = dirs?.commonDir ? recordedBusyProcesses(repo.root, dirs.commonDir, lazyTable(loadProcessTable)) : [];
+        mergedBusy = mergeBusy(workersOf(busyRoots(procs, targetRoots, process.pid, { quietHarnessMinAgeMs }).get(repo.root)), recorded);
       } catch (error) {
         // Earlier repositories were cleaned already: report this one as not cleaned, and the run's removals.
-        repo.error = `not cleaned: ${(error as Error).message}`;
-        // The scan-time list is stale and the repository was not judged busy: only the error stands.
-        repo.busy = undefined;
-        repo.busyReason = undefined;
-        repo.recent = undefined;
+        repo.outcome = repoTransition(repo.outcome, { type: "apply-error", error: `not cleaned: ${(error as Error).message}` });
         failures++;
         continue;
       }
-      const recorded = dirs?.commonDir ? recordedBusyProcesses(repo.root, dirs.commonDir, lazyTable(loadProcessTable)) : [];
-      repo.busy = mergeBusy(workersOf(busyRoots(procs, targetRoots, process.pid, { quietHarnessMinAgeMs }).get(repo.root)), recorded);
-      repo.busyReason = dirs?.gitDir ? gitLockReason(dirs.gitDir) : undefined;
-      if (repo.busy || repo.busyReason) {
-        repo.recent = undefined;
+      const busyReason = dirs?.gitDir ? gitLockReason(dirs.gitDir) : undefined;
+      if (mergedBusy || busyReason) {
+        repo.outcome = repoTransition(repo.outcome, { type: "busy", busy: mergedBusy, busyReason });
         continue;
       }
     }
     if (options.minAgeMs !== undefined) {
       const dirty = dirtyWorkingPaths(repo.root);
-      repo.recent = recentActivity(repo.root, dirs?.gitDir, repo.candidates, options.tiers, dirty, now(), options.minAgeMs);
-      if (repo.recent) continue;
+      if (dirty === undefined) {
+        repo.outcome = repoTransition(repo.outcome, { type: "apply-error", error: "not cleaned: git status failed" });
+        failures++;
+        continue;
+      }
+      const hit = recentActivity(repo.root, dirs?.gitDir, repo.candidates, options.tiers, dirty, now(), options.minAgeMs);
+      if (hit) {
+        repo.outcome = repoTransition(repo.outcome, { type: "recent", recent: hit });
+        continue;
+      }
     }
+    repo.outcome = repoTransition(repo.outcome, { type: "ready" });
     failures += removeCandidates(repo, options.tiers);
   }
   return failures;
 }
 
 /** Removes one repository's chosen candidates, rechecking each first; returns the number that failed. */
-function removeCandidates(repo: RepoReport, tiers: Set<Tier>): number {
+function removeCandidates(repo: RepoState, tiers: Set<Tier>): number {
   const removed: string[] = [];
   const failed: Array<{ path: string; error: string }> = [];
-  repo.removed = removed;
-  repo.failed = failed;
   for (const candidate of selected(repo.candidates, tiers)) {
     // Re-check at removal time: the tree may have changed since the scan.
     const reason = unsafeReason(repo.root, candidate.path);
@@ -360,14 +401,24 @@ function removeCandidates(repo: RepoReport, tiers: Set<Tier>): number {
       failed.push({ path: candidate.path, error: (error as Error).message });
     }
   }
+  repo.outcome = repoTransition(repo.outcome, { type: "cleaned", removed, failed });
   return failed.length;
 }
 
-function skipReason(repo: RepoReport, includeBusy: boolean): "busy" | "recent" | undefined {
-  if (repo.error) return undefined;
-  if (!includeBusy && (repo.busy || repo.busyReason)) return "busy";
-  if (repo.recent) return "recent";
-  return undefined;
+function serializeRepo(repo: RepoState) {
+  const { name, root, candidates, outcome } = repo;
+  switch (outcome.status) {
+    case "ready":
+      return { name, root, candidates };
+    case "busy":
+      return { name, root, ...(outcome.busy ? { busy: outcome.busy } : {}), ...(outcome.busyReason ? { busyReason: outcome.busyReason } : {}), candidates, skipped: "busy" as const };
+    case "recent":
+      return { name, root, recent: outcome.recent, candidates, skipped: "recent" as const };
+    case "error":
+      return { name, root, error: outcome.error, candidates };
+    case "cleaned":
+      return { name, root, candidates, removed: outcome.removed, failed: outcome.failed };
+  }
 }
 
 function jsonReport({ options, workspace, before, after, totals, repos, machine }: Report): string {
@@ -379,8 +430,7 @@ function jsonReport({ options, workspace, before, after, totals, repos, machine 
       ...(options.minAgeMs !== undefined && { minAgeMs: options.minAgeMs }),
       free: { before, ...(after !== undefined && { after }) },
       totals,
-      // A repository that could not be scanned reports its error, as the text report does, not also a busy/recent skip.
-      repos: repos.map(repo => ({ ...repo, skipped: skipReason(repo, options.includeBusy) })),
+      repos: repos.map(serializeRepo),
       ...(options.machine && { machine: machine.map(({ apply: _apply, ...item }) => item) }),
     },
     null,
@@ -404,35 +454,43 @@ function textReport({ options, workspace, before, after, totals, repos, machine 
 }
 
 /** One repository's section: its status, per-tier sizes, largest chosen paths, and failures. */
-function repoLines(repo: RepoReport, options: Options): string[] {
+function repoLines(repo: RepoState, options: Options): string[] {
   const chosen = selected(repo.candidates, options.tiers);
   const perTier = TIERS.map(tier => `${tier} ${size(tierBytes(repo.candidates, tier))}`).join(", ");
-  const lines = [`\n${repo.name}${repoStatus(repo, options.includeBusy)}\n  ${perTier}`];
+  const lines = [`\n${repo.name}${repoStatus(repo.outcome)}\n  ${perTier}`];
+  const removed = repo.outcome.status === "cleaned" ? repo.outcome.removed : undefined;
+  const failed = repo.outcome.status === "cleaned" ? repo.outcome.failed : [];
   for (const candidate of chosen.toSorted((a, b) => b.bytes - a.bytes).slice(0, 8))
     lines.push(
-      `  ${options.apply && repo.removed?.includes(candidate.path) ? "removed" : candidate.tier.padEnd(7)} ${size(candidate.bytes).padStart(10)}  ${candidate.path}`,
+      `  ${options.apply && removed?.includes(candidate.path) ? "removed" : candidate.tier.padEnd(7)} ${size(candidate.bytes).padStart(10)}  ${candidate.path}`,
     );
   if (chosen.length > 8) lines.push(`  ... and ${chosen.length - 8} more`);
-  for (const failure of repo.failed ?? []) lines.push(`  FAILED ${failure.path}: ${failure.error}`);
+  for (const failure of failed) lines.push(`  FAILED ${failure.path}: ${failure.error}`);
   return lines;
 }
 
-function repoStatus(repo: RepoReport, includeBusy: boolean): string {
-  if (repo.error) return ` error: ${repo.error}`;
-  if (!includeBusy && (repo.busy || repo.busyReason)) {
-    const parts: string[] = [];
-    if (repo.busy?.length) {
-      const shown = repo.busy
-        .slice(0, 3)
-        .map(proc => `${proc.name} ${proc.pid}`)
-        .join(", ");
-      parts.push(`${shown}${repo.busy.length > 3 ? ", ..." : ""}`);
+function repoStatus(outcome: RepoOutcome): string {
+  switch (outcome.status) {
+    case "error":
+      return ` error: ${outcome.error}`;
+    case "busy": {
+      const parts: string[] = [];
+      if (outcome.busy?.length) {
+        const shown = outcome.busy
+          .slice(0, 3)
+          .map(proc => `${proc.name} ${proc.pid}`)
+          .join(", ");
+        parts.push(`${shown}${outcome.busy.length > 3 ? ", ..." : ""}`);
+      }
+      if (outcome.busyReason) parts.push(outcome.busyReason);
+      return ` skipped, busy: ${parts.join("; ")}`;
     }
-    if (repo.busyReason) parts.push(repo.busyReason);
-    return ` skipped, busy: ${parts.join("; ")}`;
+    case "recent":
+      return ` skipped, recent: ${outcome.recent.path} (${formatAge(outcome.recent.ageSeconds * 1000)} ago)`;
+    case "ready":
+    case "cleaned":
+      return "";
   }
-  if (repo.recent) return ` skipped, recent: ${repo.recent.path} (${formatAge(repo.recent.ageSeconds * 1000)} ago)`;
-  return "";
 }
 
 function machineState(item: MachineItem, apply: boolean): string {

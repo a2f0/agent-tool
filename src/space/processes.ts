@@ -38,17 +38,75 @@ export function parseEtime(value: string): number | undefined {
   return (((days * 24 + hours) * 60 + minutes) * 60) + seconds;
 }
 
-const MCP_SERVER = /(?:^|[\s/@_-])mcp[-_]?server(?:$|[\s@/.:_])|@modelcontextprotocol\//i;
-const HERMES_BIN = /(?:^|\/)\.hermes\//;
+const MCP_PACKAGE = /^(?:@[^/\s]+\/)?mcp[-_]?server(?:@[^\s]*)?$|^@modelcontextprotocol\/server-[^\s]+$/i;
+const MCP_BIN = /^mcp[-_]?server(?:\.[cm]?js|@[^\s]*)?$/i;
+const PACKAGE_RUNNERS = new Set(["npx", "bunx", "pnpx"]);
+const MANAGER_EXEC = new Set(["npm", "npm-cli", "bun", "pnpm", "yarn"]);
+const EXEC_VERBS = new Set(["exec", "x", "dlx"]);
+const MANAGER_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir"]);
+const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
+const HERMES_PYTHON = /^(?:\S*\/)?python[0-9.]*(?:\s+-[A-Za-z]+)*\s+(?:-m\s+hermes[\w.]*(?:\s|$)|-c\s+.*\bhermes_(?:cli|agent)\b|(?:\S*\/)?hermes(?:\.py)?(?:\s|$))/;
 
-/** Whether `proc` is a known coding-agent harness (including Hermes running through its own Python). */
+/** Whether `proc` is a known coding-agent harness (including Hermes running through Python). */
 export function isHarness(proc: Proc): boolean {
-  return HARNESSES.has(proc.name) || HARNESSES.has(programOf(proc.args)) || HERMES_BIN.test(proc.args);
+  return HARNESSES.has(proc.name) || HARNESSES.has(programOf(proc.args)) || HERMES_PYTHON.test(proc.args.trim());
 }
 
-/** Whether `proc` is a long-lived MCP server launcher or binary. */
+/**
+ * Whether `proc` is a long-lived MCP server launcher or binary.
+ * Matches only the launched executable, runner package (`npx`/`npm exec`), or
+ * interpreter entry script basename — never arbitrary path segments or flags.
+ */
 export function isMcpServer(proc: Proc): boolean {
-  return MCP_SERVER.test(proc.name) || MCP_SERVER.test(proc.args);
+  if (MCP_BIN.test(proc.name)) return true;
+  const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
+  if (MCP_BIN.test(first)) return true;
+
+  let pkgStart = -1;
+  if (PACKAGE_RUNNERS.has(first)) {
+    pkgStart = 1;
+  } else if (MANAGER_EXEC.has(first)) {
+    for (let i = 1; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (MANAGER_VALUE_FLAGS.has(token)) {
+        i++;
+        continue;
+      }
+      if (token.startsWith("-")) continue;
+      if (EXEC_VERBS.has(token)) pkgStart = i + 1;
+      break;
+    }
+  }
+  if (pkgStart > 0) {
+    for (let i = pkgStart; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token === "--") continue;
+      if (token === "-p" || token === "--package") {
+        const pkg = tokens[++i];
+        if (pkg && MCP_PACKAGE.test(pkg)) return true;
+        continue;
+      }
+      if (token.startsWith("--package=")) {
+        if (MCP_PACKAGE.test(token.slice("--package=".length))) return true;
+        continue;
+      }
+      if (token.startsWith("-")) continue;
+      return MCP_PACKAGE.test(token);
+    }
+    return false;
+  }
+
+  if (INTERPRETER.test(first) && !tokens.includes("--watch") && !tokens.includes("-w")) {
+    for (let i = 1; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token === "--") continue;
+      if (token.startsWith("-")) continue;
+      return MCP_BIN.test(path.basename(token));
+    }
+  }
+  return false;
 }
 
 const PIPELINE_FILTERS = new Set(["head", "tail", "less", "more", "cat", "tee", "grep", "rg", "sed", "awk", "jq", "sort", "uniq", "wc", "cut", "tr", "column"]);
@@ -291,7 +349,7 @@ function quietProcessPids(procs: Proc[], minAgeMs: number): Set<number> {
       if (visited.has(child.pid)) continue;
       visited.add(child.pid);
       if (isMcpServer(child)) continue;
-      if (idleShell(child)) {
+      if (idleShell(child) || (isHarness(child) && child.ageSeconds !== undefined && child.ageSeconds * 1000 >= minAgeMs)) {
         for (const grand of children.get(child.pid) ?? []) queue.push(grand);
         continue;
       }

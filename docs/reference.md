@@ -317,7 +317,7 @@ With no names it covers the repository holding the working directory, or,
 from a matrix workspace (`matrix.json` beside `checkouts/`), the workspace
 and every checkout in `checkouts/`. A name is a workspace checkout's name (or
 `owner/name`), else a path, a directory or a file, naming the repository that
-holds it. `--siblings` expands that set to matching clones in the parent
+holds it. `--siblings` expands that set to matching clones in each seed repository's parent
 directory (matched offline by `origin` remote against the seed repositories,
 `matrix.json`'s `repos` when run from a workspace with no names, and any
 rename aliases recorded in `matrix-artifacts/*/repository.json`), matching

@@ -133,42 +133,45 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
   if (!options?.siblings) return { workspace, targets: seed };
 
   const anchor = workspace ?? seed[0]!.root;
-  const parent = path.dirname(anchor);
+  const primaryParent = path.dirname(anchor);
+  const parents = [...new Set([primaryParent, ...seed.map(target => path.dirname(target.root))])];
   const allowed = new Set<string>();
   for (const target of seed) {
     const key = originKey(target.root);
     if (key) allowed.add(key);
   }
   if (workspace && names.length === 0) for (const key of manifestRepos(workspace)) allowed.add(key);
-  addArtifactAliases(allowed, parent);
+  for (const parent of parents) addArtifactAliases(allowed, parent);
 
   const matched = new Set<string>(seed.map(target => target.root));
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(parent, { withFileTypes: true });
-  } catch {
-    entries = [];
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const directory = path.join(parent, entry.name);
-    if (isMatrixWorkspace(directory)) {
-      const realWorkspace = readableRoot(directory);
-      if (realWorkspace) {
-        const key = originKey(realWorkspace);
-        if (key && allowed.has(key)) matched.add(realWorkspace);
-        for (const checkout of workspaceCheckouts(realWorkspace)) {
-          const checkoutKey = originKey(checkout.root);
-          if (checkoutKey && allowed.has(checkoutKey)) matched.add(checkout.root);
-        }
-      }
+  for (const parent of parents) {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(parent, { withFileTypes: true });
+    } catch {
       continue;
     }
-    if (!existsSync(path.join(directory, ".git"))) continue;
-    const real = readableRoot(directory);
-    if (!real) continue;
-    const key = originKey(real);
-    if (key && allowed.has(key)) matched.add(real);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const directory = path.join(parent, entry.name);
+      if (isMatrixWorkspace(directory)) {
+        const realWorkspace = readableRoot(directory);
+        if (realWorkspace) {
+          const key = originKey(realWorkspace);
+          if (key && allowed.has(key)) matched.add(realWorkspace);
+          for (const checkout of workspaceCheckouts(realWorkspace)) {
+            const checkoutKey = originKey(checkout.root);
+            if (checkoutKey && allowed.has(checkoutKey)) matched.add(checkout.root);
+          }
+        }
+        continue;
+      }
+      if (!existsSync(path.join(directory, ".git"))) continue;
+      const real = readableRoot(directory);
+      if (!real) continue;
+      const key = originKey(real);
+      if (key && allowed.has(key)) matched.add(real);
+    }
   }
 
   for (const root of [...matched]) {
@@ -176,7 +179,7 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
   }
 
   const targets = [...matched]
-    .map(root => ({ name: displayName(root, parent), root }))
+    .map(root => ({ name: displayName(root, primaryParent), root }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return { workspace, parent, targets };
+  return { workspace, parent: primaryParent, targets };
 }

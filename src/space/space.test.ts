@@ -8,9 +8,9 @@ import { isolatedGitEnvironment as gitEnvironment } from "../system/checkouts";
 import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/checkouts.testUtils";
 import { formatAge, gitDirs, gitLockReason, parseDuration, recentActivity, recordedBusyProcesses } from "./activity";
 import { findCandidates, parseIgnored, parsePorcelain, protectedName, selected, unsafeReason } from "./candidates";
-import { parseOptions, space } from "./command";
+import { parseOptions, repoTransition, space } from "./command";
 import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, isInstallingProcess, machineItems } from "./machine";
-import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseEtime, parseProcesses, processes } from "./processes";
+import { busyRoots, classifyPsStat, isExitingStat, isHarness, isLiveProcess, isMcpServer, type Proc, parseEtime, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
 useCheckoutFixtures();
@@ -891,6 +891,17 @@ describe("space cleanup", () => {
 
     const namedFromMatrix = resolveTargets(matrix, ["app"], { siblings: true });
     expect(namedFromMatrix.targets.map(target => target.name)).toEqual(["app", "app-wt/slice", "app2", "matrix/checkouts/app", "matrix2/checkouts/app"]);
+
+    // Seeds in separate parent directories scan each seed's parent.
+    const otherParent = realpathSync(tempDir("space-siblings-other"));
+    const web = realpathSync(fixture(path.join(otherParent, "web")));
+    gitIn(web, "remote", "add", "origin", "git@github.com:a2f0/web.git");
+    const web2 = realpathSync(fixture(path.join(otherParent, "web2")));
+    gitIn(web2, "remote", "add", "origin", "git@github.com:a2f0/web.git");
+    const multiParent = resolveTargets(parent, [app, web], { siblings: true });
+    expect(multiParent.targets.map(target => target.root)).toContain(app2);
+    expect(multiParent.targets.map(target => target.root)).toContain(web);
+    expect(multiParent.targets.map(target => target.root)).toContain(web2);
   }, 30_000);
 
   test("skips repositories with active git locks or live recorded agent-tool processes", () => {
@@ -921,10 +932,38 @@ describe("space cleanup", () => {
       [77777, { pid: 77777, ppid: 1, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:01 2026", command: "bun run dev" }],
     ]);
     expect(recordedBusyProcesses(root, dirs.commonDir, () => table)).toEqual([{ pid: 77777, name: "bun", cwd: root }]);
+    // The current process and its ancestors recorded in the ledger never mark their own repository busy.
+    const selfTable = new Map<number, ProcessRow>([
+      [77777, { pid: 77777, ppid: 1, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:01 2026", command: "bun run space" }],
+      [77778, { pid: 77778, ppid: 77777, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:02 2026", command: "bun src/index.ts space" }],
+    ]);
+    expect(recordedBusyProcesses(root, dirs.commonDir, () => selfTable, 77778)).toEqual([]);
+
     output = "";
     expect(main([root, "--apply", "--json"], root, () => [], text => { output += text; }, Date.now, () => table)).toBe(0);
     expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busy: [{ pid: 77777, name: "bun", cwd: root }] });
     expect(existsSync(path.join(root, ".turbo"))).toBe(true);
+
+    // --include-busy tolerates an unreadable process table even when a ledger record exists.
+    const throwingTable = (): Map<number, ProcessRow> => {
+      throw new Error("ps failed");
+    };
+    expect(main([root, "--include-busy", "--json"], root, () => { throw new Error("lsof failed"); }, () => {}, Date.now, throwingTable)).toBe(0);
+
+    // A process-table error mid-apply reports `not cleaned:` on that repository without losing earlier removals.
+    const other = realpathSync(fixture());
+    let tableCalls = 0;
+    const failOnApply = (): Map<number, ProcessRow> => {
+      if (++tableCalls > 1) throw new Error("ps failed mid-apply");
+      return new Map();
+    };
+    output = "";
+    expect(main([other, root, "--apply", "--json"], other, () => [], text => { output += text; }, Date.now, failOnApply)).toBe(1);
+    const partial = JSON.parse(output);
+    expect(partial.repos[0].removed).toContain(".turbo");
+    expect(partial.repos[1]).toMatchObject({ error: "not cleaned: ps failed mid-apply" });
+    expect(existsSync(path.join(root, ".turbo"))).toBe(true);
+
     // Once the recorded process exits, the same repository cleans cleanly.
     expect(main([root, "--apply"], root, () => [], () => {}, Date.now, () => new Map())).toBe(0);
     expect(existsSync(path.join(root, ".turbo"))).toBe(false);
@@ -1015,6 +1054,37 @@ describe("space cleanup", () => {
     expect(existsSync(path.join(root, "dist"))).toBe(false);
     expect(existsSync(path.join(root, ".turbo"))).toBe(false);
     expect(existsSync(path.join(root, "node_modules"))).toBe(true);
+
+    // If `git status` fails mid-apply during the --min-age recheck, fail closed rather than treating the repo as clean.
+    const corrupt = realpathSync(fixture());
+    const corruptDirs = gitDirs(corrupt)!;
+    const oldCorrupt = new Date(now - 10 * 3600_000);
+    for (const rel of ["HEAD", "index", "logs/HEAD", "refs/heads", "refs/heads/main", "refs/heads/master"]) {
+      const full = path.join(corruptDirs.gitDir, rel);
+      if (existsSync(full)) utimesSync(full, oldCorrupt, oldCorrupt);
+    }
+    for (const rel of ["coverage", "coverage/lcov.info", "test-results", "test-results/vendor", "test-results/vendor/clone", "test-results/vendor/clone/.git", "test-results/vendor/clone/notes.md", ".turbo", ".turbo/cache", ".turbo/cache/a", "packages/app/.turbo", "packages/app/.turbo/.env.example", "node_modules/.cache", "node_modules/.cache/babel", "node_modules/.cache/babel/a", ".wrangler/tmp", ".wrangler/tmp/bundle.js"]) {
+      const full = path.join(corrupt, rel);
+      if (existsSync(full)) utimesSync(full, oldCorrupt, oldCorrupt);
+    }
+    let corruptCalls = 0;
+    output = "";
+    expect(
+      main(
+        [corrupt, "--min-age", "8h", "--apply", "--json"],
+        corrupt,
+        () => {
+          if (++corruptCalls === 2) writeFileSync(path.join(corruptDirs.gitDir, "index"), "not an index");
+          return [];
+        },
+        text => {
+          output += text;
+        },
+        () => now,
+      ),
+    ).toBe(1);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ error: "not cleaned: git status failed" });
+    expect(existsSync(path.join(corrupt, ".turbo"))).toBe(true);
   }, 30_000);
 
   test("treats long-idle agent harnesses as quiet only with --min-age and without --deps", () => {
@@ -1032,21 +1102,71 @@ describe("space cleanup", () => {
       { pid: 300, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/working" },
       { pid: 301, ppid: 300, name: "bun", args: "bun test", ageSeconds: 10, cwd: "/w/working" },
       // Standalone MCP server (not owned by a harness): must stay busy.
-      { pid: 400, ppid: 1, name: "node", args: "node mcp-server.js", ageSeconds: nineHours, cwd: "/w/mcp-repo" },
-      // Hermes daemon running via ~/.hermes/tools/python3 with an MCP server child.
-      { pid: 500, ppid: 1, name: "python3", args: "/Users/me/.hermes/tools/python3 -m hermes", ageSeconds: nineHours, cwd: "/w/hermes-idle" },
+      { pid: 400, ppid: 1, name: "node", args: "node /x/node_modules/.bin/mcp-server", ageSeconds: nineHours, cwd: "/w/mcp-repo" },
+      // Hermes daemon running via ~/.hermes/tools/python3 with its hermes_cli entrypoint and MCP child.
+      { pid: 500, ppid: 1, name: "python3", args: "/Users/me/.hermes/tools/python3 -I -c import hermes_cli; hermes_cli.main()", ageSeconds: nineHours, cwd: "/w/hermes-idle" },
       { pid: 501, ppid: 500, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
+      // A non-Hermes server launched with Hermes's Python binary must stay busy.
+      { pid: 510, ppid: 1, name: "python3", args: "/Users/me/.hermes/tools/python3 -m http.server --directory dist", ageSeconds: nineHours, cwd: "/w/hermes-http" },
+      // Wrapper harness (`node .../bin/codex` spawning native `codex`, both >= 8h) counts as quiet.
+      { pid: 600, ppid: 1, name: "node", args: "node /opt/bin/codex", ageSeconds: nineHours, cwd: "/w/codex-wrap" },
+      { pid: 601, ppid: 600, name: "codex", args: "/opt/bin/codex-native", ageSeconds: nineHours, cwd: "/w/codex-wrap" },
+      // Long-running harness that just spawned a fresh child harness subagent (< 8h) must stay busy.
+      { pid: 610, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/subagent" },
+      { pid: 611, ppid: 610, name: "codex", args: "codex exec", ageSeconds: 30, cwd: "/w/subagent" },
+      // Workers whose arguments merely mention `mcp-server` are NOT MCP servers and must keep their harness busy.
+      { pid: 700, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-dev" },
+      { pid: 701, ppid: 700, name: "bun", args: "bun --watch packages/mcp-server/src/index.ts", ageSeconds: nineHours, cwd: "/w/mcp-dev" },
+      { pid: 710, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-cargo" },
+      { pid: 711, ppid: 710, name: "cargo", args: "cargo test -p mcp-server", ageSeconds: 10, cwd: "/w/mcp-cargo" },
+      { pid: 720, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-path" },
+      { pid: 721, ppid: 720, name: "vite", args: "/Users/me/mcp-server/node_modules/.bin/vite", ageSeconds: nineHours, cwd: "/w/mcp-path" },
     ];
-    const roots = ["/w/idle", "/w/matrix", "/w/fresh", "/w/working", "/w/mcp-repo", "/w/hermes-idle"];
+    const roots = [
+      "/w/idle",
+      "/w/matrix",
+      "/w/fresh",
+      "/w/working",
+      "/w/mcp-repo",
+      "/w/hermes-idle",
+      "/w/hermes-http",
+      "/w/codex-wrap",
+      "/w/subagent",
+      "/w/mcp-dev",
+      "/w/mcp-cargo",
+      "/w/mcp-path",
+    ];
     // Without quietHarnessMinAgeMs (default or --deps): every repo with a harness or MCP server stays busy.
     const strict = busyRoots(procs, roots, 999);
     expect([...strict.keys()].sort()).toEqual(roots.sort());
-    // With quietHarnessMinAgeMs = 8h: idle harnesses and harness-owned MCP servers are ignored, active/fresh/standalone stay busy.
+    // With quietHarnessMinAgeMs = 8h: only truly quiet harnesses and harness-owned MCP servers are ignored.
     const relaxed = busyRoots(procs, roots, 999, { quietHarnessMinAgeMs: eightHoursMs });
     expect(Object.fromEntries([...relaxed].map(([root, list]) => [root, list.map(proc => proc.pid)]))).toEqual({
       "/w/fresh": [200],
       "/w/working": [300, 301],
       "/w/mcp-repo": [400],
+      "/w/hermes-http": [510],
+      "/w/subagent": [610, 611],
+      "/w/mcp-dev": [700, 701],
+      "/w/mcp-cargo": [710, 711],
+      "/w/mcp-path": [720, 721],
+    });
+
+    // Direct classifier checks for positive and negative MCP and Hermes patterns.
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "npx", args: "npx -y @modelcontextprotocol/server-filesystem /tmp" })).toBe(true);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "bun", args: "bun --watch packages/mcp-server/src/index.ts" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "cargo", args: "cargo test -p mcp-server" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "node", args: "node /Users/me/mcp-server/dist/index.js" })).toBe(false);
+    expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m hermes" })).toBe(true);
+    expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m http.server --directory dist" })).toBe(false);
+
+    // Pure repository outcome transitions keep terminal scan errors sticky.
+    const err = repoTransition({ status: "ready" }, { type: "scan-error", error: "git status failed" });
+    expect(err).toEqual({ status: "error", error: "git status failed" });
+    expect(repoTransition(err, { type: "ready" })).toEqual(err);
+    expect(repoTransition({ status: "busy", busyReason: "git index.lock" }, { type: "recent", recent: { path: "dist", ageSeconds: 5 } })).toEqual({
+      status: "recent",
+      recent: { path: "dist", ageSeconds: 5 },
     });
   });
 

@@ -2,7 +2,7 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { membersOf, readRecords } from "../processes/ledger";
-import { type ProcessRow, processTable } from "../processes/table";
+import { ancestors, type ProcessRow, processTable } from "../processes/table";
 import { isolatedGit } from "../system/checkouts";
 import { type Candidate, parsePorcelain, selected, type Tier } from "./candidates";
 
@@ -94,20 +94,26 @@ function insideRoot(candidate: string, root: string): boolean {
  * whose working directory is inside `root`. `loadTable` runs only when the
  * repository actually has matching records.
  */
-export function recordedBusyProcesses(root: string, commonDir: string, loadTable: () => Map<number, ProcessRow> = processTable): BusyProcess[] {
+export function recordedBusyProcesses(
+  root: string,
+  commonDir: string,
+  loadTable: () => Map<number, ProcessRow> = processTable,
+  self = process.pid,
+): BusyProcess[] {
   const dir = path.join(commonDir, "agent-tool", "processes");
   if (!existsSync(dir)) return [];
   const { records } = readRecords(dir);
   const matching = records.filter(record => insideRoot(record.cwd, root));
   if (matching.length === 0) return [];
   const table = loadTable();
+  const own = ancestors(table, self);
   const seen = new Set<number>();
   const busy: BusyProcess[] = [];
   for (const record of matching) {
     const { state, members } = membersOf(record, table, records);
     if (state !== "running" && state !== "orphaned") continue;
     for (const member of members) {
-      if (seen.has(member.pid)) continue;
+      if (own.has(member.pid) || member.ppid === self || seen.has(member.pid)) continue;
       seen.add(member.pid);
       const executable = path.basename(member.command.split(/\s+/, 1)[0] ?? "").replace(/^-/, "") || "process";
       busy.push({ pid: member.pid, name: executable, cwd: record.cwd });
@@ -121,10 +127,10 @@ export interface RecentHit {
   readonly ageSeconds: number;
 }
 
-/** Current dirty/untracked non-ignored paths in `root`, without scanning ignored trees. */
-export function dirtyWorkingPaths(root: string): string[] {
+/** Current dirty/untracked non-ignored paths in `root`, or undefined when `git status` fails. */
+export function dirtyWorkingPaths(root: string): string[] | undefined {
   const status = isolatedGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]);
-  if (status.status !== 0) return [];
+  if (status.status !== 0) return undefined;
   return parsePorcelain(status.stdout).dirty;
 }
 
