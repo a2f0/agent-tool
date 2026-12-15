@@ -72,18 +72,26 @@ export function isHarness(proc: Proc): boolean {
   return false;
 }
 
-/**
- * Whether `proc` is a long-lived MCP server launcher or binary.
- * Inspects `args` when available (falling back to `name` only when `args` is
- * empty) and matches only the launched executable, runner package (`npx`/`npm exec`),
- * or interpreter entry script — failing closed on unknown interpreter flags.
- */
-export function isMcpServer(proc: Proc): boolean {
-  const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return MCP_BIN.test(proc.name);
-  const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
-  if (MCP_BIN.test(first)) return true;
+export interface RunnerPackage {
+  readonly spec: string;
+  readonly scope?: string;
+  readonly stem: string;
+}
 
+function parsePackageSpec(spec: string): RunnerPackage {
+  const hasScope = spec.startsWith("@") && spec.includes("/");
+  const scope = hasScope ? spec.slice(1, spec.indexOf("/")).toLowerCase() : undefined;
+  const unscoped = hasScope ? spec.slice(spec.indexOf("/") + 1) : spec;
+  const at = unscoped.indexOf("@");
+  const stem = (at > 0 ? unscoped.slice(0, at) : unscoped).toLowerCase();
+  return { spec, ...(scope ? { scope } : {}), stem };
+}
+
+/** Package spec launched by a one-off package runner (`npx`, `bunx`, `pnpx`, `npm exec`, `bun x`, `pnpm dlx`), or undefined. */
+export function runnerPackage(args: string): RunnerPackage | undefined {
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return undefined;
+  const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
   let pkgStart = -1;
   if (PACKAGE_RUNNERS.has(first)) {
     pkgStart = 1;
@@ -99,24 +107,36 @@ export function isMcpServer(proc: Proc): boolean {
       break;
     }
   }
-  if (pkgStart > 0) {
-    for (let i = pkgStart; i < tokens.length; i++) {
-      const token = tokens[i]!;
-      if (token === "--") continue;
-      if (token === "-p" || token === "--package") {
-        const pkg = tokens[++i];
-        if (pkg && MCP_PACKAGE.test(pkg)) return true;
-        continue;
-      }
-      if (token.startsWith("--package=")) {
-        if (MCP_PACKAGE.test(token.slice("--package=".length))) return true;
-        continue;
-      }
-      if (token.startsWith("-")) continue;
-      return MCP_PACKAGE.test(token);
+  if (pkgStart < 0) return undefined;
+  for (let i = pkgStart; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token === "--") continue;
+    if (token === "-p" || token === "--package") {
+      const pkg = tokens[++i];
+      if (pkg) return parsePackageSpec(pkg);
+      continue;
     }
-    return false;
+    if (token.startsWith("--package=")) return parsePackageSpec(token.slice("--package=".length));
+    if (token.startsWith("-")) continue;
+    return parsePackageSpec(token);
   }
+  return undefined;
+}
+
+/**
+ * Whether `proc` is a long-lived MCP server launcher or binary.
+ * Inspects `args` when available (falling back to `name` only when `args` is
+ * empty) and matches only the launched executable, runner package (`npx`/`npm exec`),
+ * or interpreter entry script — failing closed on unknown interpreter flags.
+ */
+export function isMcpServer(proc: Proc): boolean {
+  const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return MCP_BIN.test(proc.name);
+  const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
+  if (MCP_BIN.test(first)) return true;
+
+  const pkg = runnerPackage(proc.args);
+  if (pkg) return MCP_PACKAGE.test(pkg.spec);
 
   if (INTERPRETER.test(first)) {
     for (let i = 1; i < tokens.length; i++) {
@@ -335,32 +355,56 @@ export function selfAndAncestors(procs: Proc[], self = process.pid): Set<number>
   return ancestors;
 }
 
+/** Whether `script` is an interpreter entry point belonging to the MCP runner package `pkg`. */
+function scriptMatchesMcpPackage(script: string, pkg: RunnerPackage): boolean {
+  const lower = script.toLowerCase();
+  const base = path.basename(lower);
+  const segments = lower.split(/[/\\]/);
+  if (segments.some(segment => segment === pkg.stem || segment.startsWith(`${pkg.stem}.`))) return true;
+  if (/(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(lower)) {
+    if (base.includes(pkg.stem) || (pkg.scope !== undefined && base.includes(pkg.scope) && base.includes("mcp"))) return true;
+  }
+  return false;
+}
+
 /**
  * Processes that can be relaxed when `--min-age` is set and `--deps` is not:
  * - `harnesses`: harnesses running at least `minAgeMs` with no active non-MCP
  *   worker descendants (skipped completely).
- * - `mcpCwdOnly`: MCP server launchers (and their direct leaf interpreter
- *   runtime child) owned by a quiet harness; only their inherited `cwd` is
- *   ignored, while path arguments (such as `node /w/tools/dist/mcp-server.js`)
- *   and any non-MCP descendants still mark their repositories busy.
+ * - `mcpCwdOnly`: MCP server launchers (and, only for package-runner launchers
+ *   such as `npm exec` / `npx`, their direct leaf interpreter child whose
+ *   script resolves to the launched package) owned by a quiet harness; only
+ *   their inherited `cwd` is ignored, while path arguments and any non-MCP
+ *   descendants still mark their repositories busy.
  */
-function quietProcesses(procs: Proc[], minAgeMs: number): { harnesses: Set<number>; mcpCwdOnly: Set<number> } {
+function quietProcesses(procs: Proc[], minAgeMs: number, self: number, ancestors: ReadonlySet<number>): { harnesses: Set<number>; mcpCwdOnly: Set<number> } {
   const children = new Map<number, Proc[]>();
   for (const proc of procs) {
     const list = children.get(proc.ppid);
     if (list) list.push(proc);
     else children.set(proc.ppid, [proc]);
   }
-  /** Direct runtime child of a package-runner MCP launcher (e.g. `npm exec ...` -> `node .../sentry-mcp`) with no children of its own. */
-  const isQuietMcpLeafChild = (proc: Proc): boolean => {
-    const first = path.basename((proc.args.trim().split(/\s+/, 1)[0] ?? proc.name)).replace(/^-/, "");
-    return INTERPRETER.test(first) && (children.get(proc.pid)?.length ?? 0) === 0;
+  const isQuietMcpLeafChild = (proc: Proc, pkg: RunnerPackage): boolean => {
+    if ((children.get(proc.pid)?.length ?? 0) !== 0) return false;
+    const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) return false;
+    const first = path.basename(tokens[0]!).replace(/^-/, "");
+    if (!INTERPRETER.test(first)) return false;
+    for (let i = 1; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
+      if (token.startsWith("-")) return false;
+      return scriptMatchesMcpPackage(token, pkg);
+    }
+    return false;
   };
   const mcpRuntimeChildren = (mcp: Proc): Proc[] | undefined => {
     const direct = children.get(mcp.pid) ?? [];
     if (direct.length === 0) return [];
-    // If an MCP server spawns non-leaf/non-interpreter processes (e.g. a dev/preview server), it is active.
-    if (direct.every(isQuietMcpLeafChild)) return direct;
+    // Only a package-runner MCP launcher (`npm exec`, `npx`, ...) is expected to have a leaf runtime child.
+    const pkg = runnerPackage(mcp.args);
+    if (!pkg || !MCP_PACKAGE.test(pkg.spec)) return undefined;
+    if (direct.every(child => isQuietMcpLeafChild(child, pkg))) return direct;
     return undefined;
   };
   const inspectHarness = (rootPid: number): { active: boolean; mcpPids: number[] } => {
@@ -371,6 +415,8 @@ function quietProcesses(procs: Proc[], minAgeMs: number): { harnesses: Set<numbe
       const child = queue.shift()!;
       if (visited.has(child.pid)) continue;
       visited.add(child.pid);
+      // This cleanup command's own process chain under a scheduling harness (e.g. Hermes cron) is not another worker.
+      if (ancestors.has(child.pid) || child.pid === self || child.ppid === self) continue;
       if (isMcpServer(child)) {
         const runtime = mcpRuntimeChildren(child);
         if (!runtime) return { active: true, mcpPids: [] };
@@ -414,7 +460,7 @@ function quietProcesses(procs: Proc[], minAgeMs: number): { harnesses: Set<numbe
 export function busyRoots(procs: Proc[], roots: string[], self = process.pid, options?: BusyOptions): Map<string, Proc[]> {
   const ancestors = selfAndAncestors(procs, self);
   const group = procs.find(proc => proc.pid === self)?.pgid;
-  const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcesses(procs, options.quietHarnessMinAgeMs) : undefined;
+  const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcesses(procs, options.quietHarnessMinAgeMs, self, ancestors) : undefined;
   const busy = new Map<string, Proc[]>();
   const byDepth = roots.toSorted((a, b) => b.length - a.length);
   for (const proc of procs) {

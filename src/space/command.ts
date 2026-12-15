@@ -61,7 +61,7 @@ export function repoTransition(state: RepoOutcome, event: RepoEvent): RepoOutcom
     case "ready":
       return { status: "ready" };
     case "cleaned":
-      return { status: "cleaned", removed: event.removed, failed: event.failed };
+      return state.status === "ready" ? { status: "cleaned", removed: event.removed, failed: event.failed } : state;
   }
 }
 

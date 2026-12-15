@@ -1219,6 +1219,10 @@ describe("space cleanup", () => {
       { pid: 811, ppid: 810, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/mcp-spawn-host" },
       { pid: 812, ppid: 811, name: "node", args: "node /cache/mcp-server/index.js", ageSeconds: nineHours, cwd: "/w/mcp-spawn-host" },
       { pid: 813, ppid: 812, name: "vite", args: "vite preview", ageSeconds: 60, cwd: "/w/preview-app" },
+      // A direct interpreter MCP binary spawning a childless interpreter worker (e.g. `python3 -m http.server`) keeps both busy.
+      { pid: 820, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-worker-host" },
+      { pid: 821, ppid: 820, name: "node", args: "node /x/node_modules/.bin/mcp-server", ageSeconds: nineHours, cwd: "/w/mcp-worker-host" },
+      { pid: 822, ppid: 821, name: "python3", args: "python3 -m http.server --directory dist", ageSeconds: nineHours, cwd: "/w/mcp-http-app" },
     ];
     const roots = [
       "/w/idle",
@@ -1237,6 +1241,8 @@ describe("space cleanup", () => {
       "/w/tools",
       "/w/mcp-spawn-host",
       "/w/preview-app",
+      "/w/mcp-worker-host",
+      "/w/mcp-http-app",
     ];
     // Without quietHarnessMinAgeMs (default or --deps): every repo with a harness or MCP server stays busy.
     const strict = busyRoots(procs, roots, 999);
@@ -1255,7 +1261,19 @@ describe("space cleanup", () => {
       "/w/tools": [801],
       "/w/mcp-spawn-host": [810, 811, 812],
       "/w/preview-app": [813],
+      "/w/mcp-worker-host": [820, 821],
+      "/w/mcp-http-app": [822],
     });
+
+    // When a long-running harness (e.g. Hermes cron) runs `space` itself, its own shell/command chain does not count as an active worker.
+    const cronProcs: Proc[] = [
+      { pid: 500, ppid: 1, name: "python3", args: "/Users/me/.hermes/tools/python3 -I -c import hermes_cli; hermes_cli.main()", ageSeconds: nineHours, cwd: "/w/matrix" },
+      { pid: 501, ppid: 500, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
+      { pid: 502, ppid: 501, name: "node", args: "node /x/node_modules/.bin/sentry-mcp", ageSeconds: nineHours, cwd: "/w/matrix" },
+      { pid: 503, ppid: 500, name: "sh", args: "sh -c agent-tool space --min-age 8h", ageSeconds: 1, cwd: "/w/matrix" },
+      { pid: 504, ppid: 503, name: "bun", args: "bun src/index.ts space --min-age 8h", ageSeconds: 1, cwd: "/w/matrix" },
+    ];
+    expect(busyRoots(cronProcs, ["/w/matrix"], 504, { quietHarnessMinAgeMs: eightHoursMs }).size).toBe(0);
 
     // Direct classifier checks for positive and negative MCP and Hermes patterns.
     expect(isMcpServer({ pid: 1, ppid: 0, name: "npx", args: "npx -y @modelcontextprotocol/server-filesystem /tmp" })).toBe(true);
@@ -1273,16 +1291,17 @@ describe("space cleanup", () => {
     expect(isHarness({ pid: 1, ppid: 0, name: "bun", args: "bun src/goose.ts" })).toBe(false);
     expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "python3 hermes.py" })).toBe(false);
 
-    // Pure repository outcome transitions keep terminal scan errors and cleaned states sticky.
+    // Pure repository outcome transitions keep terminal scan errors and cleaned states sticky, and accept `cleaned` only from `ready`.
     const err = repoTransition({ status: "ready" }, { type: "scan-error", error: "git status failed" });
     expect(err).toEqual({ status: "error", error: "git status failed" });
     expect(repoTransition(err, { type: "ready" })).toEqual(err);
     const cleaned = repoTransition({ status: "ready" }, { type: "cleaned", removed: [".turbo"], failed: [] });
     expect(repoTransition(cleaned, { type: "busy", busyReason: "git index.lock" })).toEqual(cleaned);
-    expect(repoTransition({ status: "busy", busyReason: "git index.lock" }, { type: "recent", recent: { path: "dist", ageSeconds: 5 } })).toEqual({
-      status: "recent",
-      recent: { path: "dist", ageSeconds: 5 },
-    });
+    const busyState = { status: "busy" as const, busyReason: "git index.lock" };
+    expect(repoTransition(busyState, { type: "cleaned", removed: [], failed: [] })).toEqual(busyState);
+    const recentState = repoTransition(busyState, { type: "recent", recent: { path: "dist", ageSeconds: 5 } });
+    expect(recentState).toEqual({ status: "recent", recent: { path: "dist", ageSeconds: 5 } });
+    expect(repoTransition(recentState, { type: "cleaned", removed: [], failed: [] })).toEqual(recentState);
   });
 
   test("ignores already-spawned one-off runners such as MCP servers in the package-cache install guard", () => {
@@ -1292,10 +1311,12 @@ describe("space cleanup", () => {
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 11, ppid: 10, name: "node", args: "node /cache/mcp-server/index.js", cwd: "/w" }])).toBe(false);
     // Without a spawned child yet, a one-off runner still blocks cache cleanup.
     expect(isInstallingProcess(mcpParent, [mcpParent])).toBe(true);
-    // A one-off runner whose child is a lifecycle shell, exec-replaced `node install.js`, fetch helper (`git`), or another install still blocks.
+    // A one-off runner whose child is a lifecycle shell, exec-replaced `node install.js`, native build bin, fetch helper (`git`), or another install still blocks.
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 12, ppid: 10, name: "sh", args: "sh -c node-gyp rebuild", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 14, ppid: 10, name: "node", args: "node install.js", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 17, ppid: 10, name: "node", args: "node /x/node_modules/mcp-server/postinstall.js", cwd: "/w" }])).toBe(true);
+    expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 18, ppid: 10, name: "node", args: "node /x/node_modules/.bin/node-gyp-build", cwd: "/w" }])).toBe(true);
+    expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 19, ppid: 10, name: "node", args: "node /x/node_modules/.bin/prebuild-install", cwd: "/w" }])).toBe(true);
     const gitNpx: Proc = { pid: 15, ppid: 1, name: "npx", args: "npx github:owner/repo", cwd: "/w" };
     expect(isInstallingProcess(gitNpx, [gitNpx, { pid: 16, ppid: 15, name: "git", args: "git clone https://github.com/owner/repo", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild, { pid: 13, ppid: 11, name: "bun", args: "bun install", cwd: "/w" }])).toBe(true);
