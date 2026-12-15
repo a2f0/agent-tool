@@ -1,20 +1,30 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { saveRecord } from "../processes/ledger";
+import type { ProcessRow } from "../processes/table";
 import { isolatedGitEnvironment as gitEnvironment } from "../system/checkouts";
 import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/checkouts.testUtils";
-import { findCandidates, parseIgnored, protectedName, selected, unsafeReason } from "./candidates";
+import { formatAge, gitDirs, gitLockReason, parseDuration, recentActivity, recordedBusyProcesses } from "./activity";
+import { findCandidates, parseIgnored, parsePorcelain, protectedName, selected, unsafeReason } from "./candidates";
 import { parseOptions, space } from "./command";
-import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, machineItems } from "./machine";
-import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseProcesses, processes } from "./processes";
+import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, isInstallingProcess, machineItems } from "./machine";
+import { busyRoots, classifyPsStat, isExitingStat, isLiveProcess, type Proc, parseEtime, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
 useCheckoutFixtures();
 
 /** A cleanup run whose report is discarded, or collected by `print`. */
-function main(argv: string[], cwd = process.cwd(), discover: () => Proc[] = processes, print: (text: string) => void = () => {}): number {
-  return space(argv, cwd, discover, print);
+function main(
+  argv: string[],
+  cwd = process.cwd(),
+  discover: () => Proc[] = processes,
+  print: (text: string) => void = () => {},
+  now: () => number = Date.now,
+  loadProcessTable?: () => Map<number, ProcessRow>,
+): number {
+  return space(argv, cwd, discover, print, now, loadProcessTable);
 }
 
 /** A repository with every kind of ignored path the cleanup must tell apart. */
@@ -784,17 +794,274 @@ describe("space cleanup", () => {
 
   test("parses every option into its field", () => {
     const none = parseOptions([]);
-    expect(Object.keys(none)).toEqual(["names", "tiers", "apply", "json", "machine", "includeBusy"]);
-    expect(none).toEqual({ names: [], tiers: new Set(["caches"]), apply: false, json: false, machine: false, includeBusy: false });
-    expect(parseOptions(["a", "--apply", "--json", "--machine", "--include-busy", "--builds", "b"])).toEqual({
+    expect(Object.keys(none)).toEqual(["names", "tiers", "apply", "json", "machine", "includeBusy", "siblings"]);
+    expect(none).toEqual({ names: [], tiers: new Set(["caches"]), apply: false, json: false, machine: false, includeBusy: false, siblings: false });
+    expect(parseOptions(["a", "--apply", "--json", "--machine", "--include-busy", "--siblings", "--min-age", "8h", "--builds", "b"])).toEqual({
       names: ["a", "b"],
       tiers: new Set(["caches", "builds"]),
       apply: true,
       json: true,
       machine: true,
       includeBusy: true,
+      siblings: true,
+      minAgeMs: 8 * 60 * 60 * 1000,
     });
+    expect(parseOptions(["--min-age=30m"]).minAgeMs).toBe(30 * 60 * 1000);
+    expect(() => parseOptions(["--min-age"])).toThrow("missing value for --min-age");
+    expect(() => parseOptions(["--min-age="])).toThrow("missing value for --min-age");
+    expect(() => parseOptions(["--min-age", "0h"])).toThrow("invalid duration 0h");
+    expect(() => parseOptions(["--min-age", "abc"])).toThrow("invalid duration abc");
     expect(() => parseOptions(["-x"])).toThrow("unknown option -x\n\nUsage: agent-tool space");
+  });
+
+  test("parses durations, ages, porcelain status, and ps etime", () => {
+    expect(parseDuration("45s")).toBe(45_000);
+    expect(parseDuration("15m")).toBe(900_000);
+    expect(parseDuration("8h")).toBe(28_800_000);
+    expect(parseDuration("2d")).toBe(172_800_000);
+    expect(formatAge(12_000)).toBe("12s");
+    expect(formatAge(5 * 60_000)).toBe("5m");
+    expect(formatAge((2 * 60 + 15) * 60_000)).toBe("2h 15m");
+    expect(formatAge(8 * 3600_000)).toBe("8h");
+    expect(formatAge(27 * 3600_000)).toBe("1d 3h");
+    expect(parsePorcelain("?? new.txt\0!! dist/\0R  b.ts\0a.ts\0 M src/a.ts\0")).toEqual({
+      ignored: ["dist"],
+      dirty: ["new.txt", "b.ts", "src/a.ts"],
+    });
+    expect(parseEtime("00:05")).toBe(5);
+    expect(parseEtime("28:18")).toBe(1698);
+    expect(parseEtime("08:41:31")).toBe(31291);
+    expect(parseEtime("01-18:06:53")).toBe(151613);
+    expect(parseEtime("not-a-time")).toBeUndefined();
+    const table = [" 10   1  10 501 S    08:41:31 agy", " 11   1  11 501 S    My App"].join("\n");
+    const procs = parseProcesses(table, " 10 agy\n 11 My App", "p10\nn/a\np11\nn/b\n", 501, () => true);
+    expect(procs).toEqual([
+      { pid: 10, ppid: 1, pgid: 10, name: "agy", args: "agy", ageSeconds: 31291, cwd: "/a" },
+      { pid: 11, ppid: 1, pgid: 11, name: "My App", args: "My App", cwd: "/b" },
+    ]);
+  });
+
+  test("discovers sibling clones, sibling matrix workspaces, rename aliases, and linked worktrees with --siblings", () => {
+    const parent = realpathSync(tempDir("space-siblings"));
+    const makeRepo = (rel: string, remote?: string) => {
+      const dir = path.join(parent, rel);
+      fixture(dir);
+      if (remote) gitIn(dir, "remote", "add", "origin", remote);
+      return realpathSync(dir);
+    };
+    const matrix = makeRepo("matrix", "git@github.com:a2f0/matrix.git");
+    write(matrix, {
+      ".gitignore": "checkouts/\n",
+      "matrix.json": JSON.stringify({ repos: ["a2f0/app", "a2f0/balebase"] }),
+    });
+    const matrixApp = makeRepo("matrix/checkouts/app", "git@github.com:a2f0/app.git");
+    const matrix2 = makeRepo("matrix2", "git@github.com:a2f0/matrix.git");
+    write(matrix2, { ".gitignore": "checkouts/\n", "matrix.json": JSON.stringify({ repos: ["a2f0/app"] }) });
+    const matrix2App = makeRepo("matrix2/checkouts/app", "git@github.com:a2f0/app.git");
+    const app = makeRepo("app", "git@github.com:a2f0/app.git");
+    const app2 = makeRepo("app2", "https://github.com/A2F0/app");
+    const balebase = makeRepo("balebase", "git@github.com:a2f0/stealth.git");
+    makeRepo("unrelated", "git@github.com:a2f0/other.git");
+    mkdirSync(path.join(parent, "broken", ".git"), { recursive: true });
+    write(parent, {
+      "matrix-artifacts/balebase/repository.json": JSON.stringify({ repo: "a2f0/balebase", aliases: ["a2f0/stealth"] }),
+    });
+    const wtDir = path.join(parent, "app-wt", "slice");
+    mkdirSync(path.dirname(wtDir), { recursive: true });
+    gitIn(app, "worktree", "add", "-q", "-b", "feat/slice", wtDir);
+    const worktree = realpathSync(wtDir);
+
+    const fromMatrix = resolveTargets(matrix, [], { siblings: true });
+    expect(fromMatrix.targets.map(target => target.name)).toEqual([
+      "app",
+      "app-wt/slice",
+      "app2",
+      "balebase",
+      "matrix",
+      "matrix/checkouts/app",
+      "matrix2",
+      "matrix2/checkouts/app",
+    ]);
+    expect(fromMatrix.targets.map(target => target.root)).toContain(balebase);
+    expect(fromMatrix.targets.map(target => target.root)).toContain(worktree);
+
+    const fromSingle = resolveTargets(app, [], { siblings: true });
+    expect(fromSingle.targets.map(target => target.name)).toEqual(["app", "app-wt/slice", "app2", "matrix/checkouts/app", "matrix2/checkouts/app"]);
+    expect(fromSingle.targets.map(target => target.root).sort()).toEqual([app, app2, matrixApp, matrix2App, worktree].sort());
+
+    const namedFromMatrix = resolveTargets(matrix, ["app"], { siblings: true });
+    expect(namedFromMatrix.targets.map(target => target.name)).toEqual(["app", "app-wt/slice", "app2", "matrix/checkouts/app", "matrix2/checkouts/app"]);
+  }, 30_000);
+
+  test("skips repositories with active git locks or live recorded agent-tool processes", () => {
+    const root = realpathSync(fixture());
+    const dirs = gitDirs(root)!;
+    writeFileSync(path.join(dirs.gitDir, "index.lock"), "");
+    expect(gitLockReason(dirs.gitDir)).toBe("git index.lock");
+    let output = "";
+    expect(main([root, "--apply", "--json"], root, () => [], text => { output += text; })).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busyReason: "git index.lock" });
+    expect(existsSync(path.join(root, ".turbo"))).toBe(true);
+    rmSync(path.join(dirs.gitDir, "index.lock"));
+
+    const procDir = path.join(dirs.commonDir, "agent-tool", "processes");
+    saveRecord(procDir, {
+      schemaVersion: 1,
+      id: "abcd1234",
+      label: "dev",
+      pid: 77777,
+      started: "Fri Oct 30 21:43:01 2026",
+      command: ["bun", "run", "dev"],
+      cwd: root,
+      log: "/tmp/dev.log",
+      startedAt: "2026-10-30T21:43:01.000Z",
+      keep: false,
+    });
+    const table = new Map<number, ProcessRow>([
+      [77777, { pid: 77777, ppid: 1, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:01 2026", command: "bun run dev" }],
+    ]);
+    expect(recordedBusyProcesses(root, dirs.commonDir, () => table)).toEqual([{ pid: 77777, name: "bun", cwd: root }]);
+    output = "";
+    expect(main([root, "--apply", "--json"], root, () => [], text => { output += text; }, Date.now, () => table)).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busy: [{ pid: 77777, name: "bun", cwd: root }] });
+    expect(existsSync(path.join(root, ".turbo"))).toBe(true);
+    // Once the recorded process exits, the same repository cleans cleanly.
+    expect(main([root, "--apply"], root, () => [], () => {}, Date.now, () => new Map())).toBe(0);
+    expect(existsSync(path.join(root, ".turbo"))).toBe(false);
+  }, 30_000);
+
+  test("enforces --min-age across git state, dirty files, and candidates while ignoring passive FETCH_HEAD", () => {
+    const root = realpathSync(fixture());
+    const dirs = gitDirs(root)!;
+    const now = Date.now();
+    const oldTime = new Date(now - 10 * 3600_000);
+    const eightHours = 8 * 3600_000;
+    const ageAll = (dir: string) => {
+      const walk = (target: string) => {
+        if (!existsSync(target)) return;
+        utimesSync(target, oldTime, oldTime);
+      };
+      walk(dir);
+      for (const rel of ["HEAD", "index", "ORIG_HEAD", "packed-refs", "logs/HEAD", "refs/heads", "refs/heads/main", "refs/heads/master"]) {
+        walk(path.join(dirs.gitDir, rel));
+      }
+      for (const rel of [
+        "coverage",
+        "coverage/lcov.info",
+        "test-results",
+        "test-results/vendor",
+        "test-results/vendor/clone",
+        "test-results/vendor/clone/.git",
+        "test-results/vendor/clone/notes.md",
+        "src/index.ts",
+        ".turbo",
+        ".turbo/cache",
+        ".turbo/cache/a",
+        "packages/app/.turbo",
+        "packages/app/.turbo/.env.example",
+        "node_modules/.cache",
+        "node_modules/.cache/babel",
+        "node_modules/.cache/babel/a",
+        ".wrangler/tmp",
+        ".wrangler/tmp/bundle.js",
+        "dist",
+        "dist/index.js",
+      ]) {
+        walk(path.join(root, rel));
+      }
+    };
+    ageAll(root);
+    // Passive FETCH_HEAD touch does not make an otherwise quiet repository look recently edited.
+    writeFileSync(path.join(dirs.gitDir, "FETCH_HEAD"), "abc\n");
+    const candidates = findCandidates(root);
+    expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches"]), [], now, eightHours)).toBeUndefined();
+
+    // Touching a build candidate marks the repo recent when --builds is selected, but not for caches alone.
+    const recentTime = new Date(now - 5 * 60_000);
+    utimesSync(path.join(root, "dist/index.js"), recentTime, recentTime);
+    expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches"]), [], now, eightHours)).toBeUndefined();
+    expect(recentActivity(root, dirs.gitDir, candidates, new Set(["caches", "builds"]), [], now, eightHours)).toMatchObject({ path: "dist/index.js" });
+
+    // A dry run / apply with --min-age 8h skips a recently modified repo and reports `recent`.
+    let output = "";
+    expect(main([root, "--builds", "--min-age", "8h", "--apply", "--json"], root, () => [], text => { output += text; }, () => now)).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "recent", recent: { path: "dist/index.js" } });
+    expect(existsSync(path.join(root, "dist"))).toBe(true);
+
+    // Aging dist back lets cleanup proceed unless a tracked file is edited between scan and apply.
+    utimesSync(path.join(root, "dist/index.js"), oldTime, oldTime);
+    let calls = 0;
+    const discover = (): Proc[] => {
+      if (++calls === 2) writeFileSync(path.join(root, "src/index.ts"), "edited mid-apply");
+      return [];
+    };
+    output = "";
+    expect(main([root, "--builds", "--min-age", "8h", "--apply", "--json"], root, discover, text => { output += text; }, () => now)).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "recent", recent: { path: "src/index.ts" } });
+    expect(existsSync(path.join(root, "dist"))).toBe(true);
+
+    // Once quiet again, --apply removes builds and caches — unless a quiet harness is present AND --deps is requested.
+    gitIn(root, "checkout", "--", "src/index.ts");
+    ageAll(root);
+    const idleAgy: Proc[] = [{ pid: 900100, ppid: 1, name: "agy", args: "agy", ageSeconds: 10 * 3600, cwd: root }];
+    output = "";
+    expect(main([root, "--builds", "--deps", "--min-age", "8h", "--apply", "--json"], root, () => idleAgy, text => { output += text; }, () => now)).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busy: [{ pid: 900100, name: "agy", cwd: root }] });
+    expect(existsSync(path.join(root, "dist"))).toBe(true);
+    expect(existsSync(path.join(root, "node_modules"))).toBe(true);
+
+    // Without --deps, the same quiet harness + quiet repo allows cleaning builds and caches while keeping node_modules.
+    expect(main([root, "--builds", "--min-age", "8h", "--apply"], root, () => idleAgy, () => {}, () => now)).toBe(0);
+    expect(existsSync(path.join(root, "dist"))).toBe(false);
+    expect(existsSync(path.join(root, ".turbo"))).toBe(false);
+    expect(existsSync(path.join(root, "node_modules"))).toBe(true);
+  }, 30_000);
+
+  test("treats long-idle agent harnesses as quiet only with --min-age and without --deps", () => {
+    const nineHours = 9 * 3600;
+    const twoHours = 2 * 3600;
+    const eightHoursMs = 8 * 3600_000;
+    const procs: Proc[] = [
+      // Long-idle agy with only a Sentry MCP server subtree.
+      { pid: 100, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/idle" },
+      { pid: 101, ppid: 100, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
+      { pid: 102, ppid: 101, name: "node", args: "node /cache/mcp-server/index.js", ageSeconds: nineHours, cwd: "/w/matrix" },
+      // Newly started agy (< 8h): must stay busy.
+      { pid: 200, ppid: 1, name: "agy", args: "agy", ageSeconds: twoHours, cwd: "/w/fresh" },
+      // Long-running agy with an active worker child: must stay busy.
+      { pid: 300, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/working" },
+      { pid: 301, ppid: 300, name: "bun", args: "bun test", ageSeconds: 10, cwd: "/w/working" },
+      // Standalone MCP server (not owned by a harness): must stay busy.
+      { pid: 400, ppid: 1, name: "node", args: "node mcp-server.js", ageSeconds: nineHours, cwd: "/w/mcp-repo" },
+      // Hermes daemon running via ~/.hermes/tools/python3 with an MCP server child.
+      { pid: 500, ppid: 1, name: "python3", args: "/Users/me/.hermes/tools/python3 -m hermes", ageSeconds: nineHours, cwd: "/w/hermes-idle" },
+      { pid: 501, ppid: 500, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/matrix" },
+    ];
+    const roots = ["/w/idle", "/w/matrix", "/w/fresh", "/w/working", "/w/mcp-repo", "/w/hermes-idle"];
+    // Without quietHarnessMinAgeMs (default or --deps): every repo with a harness or MCP server stays busy.
+    const strict = busyRoots(procs, roots, 999);
+    expect([...strict.keys()].sort()).toEqual(roots.sort());
+    // With quietHarnessMinAgeMs = 8h: idle harnesses and harness-owned MCP servers are ignored, active/fresh/standalone stay busy.
+    const relaxed = busyRoots(procs, roots, 999, { quietHarnessMinAgeMs: eightHoursMs });
+    expect(Object.fromEntries([...relaxed].map(([root, list]) => [root, list.map(proc => proc.pid)]))).toEqual({
+      "/w/fresh": [200],
+      "/w/working": [300, 301],
+      "/w/mcp-repo": [400],
+    });
+  });
+
+  test("ignores already-spawned one-off runners such as MCP servers in the package-cache install guard", () => {
+    const mcpParent: Proc = { pid: 10, ppid: 1, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", cwd: "/w" };
+    const mcpChild: Proc = { pid: 11, ppid: 10, name: "node", args: "node /x/mcp-server/index.js", cwd: "/w" };
+    expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild])).toBe(false);
+    // Without a spawned child yet, a one-off runner still blocks cache cleanup.
+    expect(isInstallingProcess(mcpParent, [mcpParent])).toBe(true);
+    // A one-off runner whose child is a lifecycle shell or another install still blocks.
+    expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 12, ppid: 10, name: "sh", args: "sh -c node-gyp rebuild", cwd: "/w" }])).toBe(true);
+    expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild, { pid: 13, ppid: 11, name: "bun", args: "bun install", cwd: "/w" }])).toBe(true);
+    // A real `bun install` always blocks even if it has spawned a node child.
+    const realInstall: Proc = { pid: 20, ppid: 1, name: "bun", args: "bun install --frozen-lockfile", cwd: "/w" };
+    expect(isInstallingProcess(realInstall, [realInstall, { pid: 21, ppid: 20, name: "node", args: "node postinstall.js", cwd: "/w" }])).toBe(true);
   });
 
   test("names each unsafe path's first failing check, in order", () => {

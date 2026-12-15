@@ -72,12 +72,30 @@ function classify(rel: string, root: string): Tier | undefined {
   return undefined;
 }
 
+/** Ignored and dirty/untracked paths from `git status --porcelain=v1 -z --ignored`, without trailing slashes. */
+export function parsePorcelain(porcelain: string): { ignored: string[]; dirty: string[] } {
+  const ignored: string[] = [];
+  const dirty: string[] = [];
+  const entries = porcelain.split("\0");
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!;
+    if (entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const rel = entry.slice(3).replace(/\/$/, "");
+    if (status === "!!") {
+      ignored.push(rel);
+      continue;
+    }
+    dirty.push(rel);
+    // Porcelain v1 -z puts the rename/copy source path in the next NUL-delimited entry.
+    if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") index++;
+  }
+  return { ignored, dirty };
+}
+
 /** Ignored paths from `git status --porcelain=v1 -z --ignored`, without trailing slashes. */
 export function parseIgnored(porcelain: string): string[] {
-  return porcelain
-    .split("\0")
-    .filter(entry => entry.startsWith("!! "))
-    .map(entry => entry.slice(3).replace(/\/$/, ""));
+  return parsePorcelain(porcelain).ignored;
 }
 
 export interface Candidate {
@@ -202,12 +220,13 @@ export function unsafeReason(root: string, rel: string): string | undefined {
   return undefined;
 }
 
-/** Ignored, untracked, regenerable paths in one repository. */
-export function findCandidates(root: string): Candidate[] {
+/** Ignored, untracked, regenerable paths and dirty/untracked paths in one repository. */
+export function scanWorkingTree(root: string): { candidates: Candidate[]; dirty: string[] } {
   const status = git(root, ["status", "--porcelain=v1", "-z", "--ignored=traditional", "--untracked-files=normal"]);
   if (!status.ok) throw new Error("git status failed");
+  const { ignored, dirty } = parsePorcelain(status.stdout);
   const found: Candidate[] = [];
-  for (const rel of parseIgnored(status.stdout)) {
+  for (const rel of ignored) {
     const tier = classify(rel, root);
     if (tier) found.push({ path: rel, tier, bytes: 0 });
     const nested = NESTED[path.posix.basename(rel)];
@@ -216,7 +235,12 @@ export function findCandidates(root: string): Candidate[] {
       if (existsSync(path.join(root, childRel))) found.push({ path: childRel, tier: childTier, bytes: 0 });
     }
   }
-  return found.filter(candidate => unsafeReason(root, candidate.path) === undefined);
+  return { candidates: found.filter(candidate => unsafeReason(root, candidate.path) === undefined), dirty };
+}
+
+/** Ignored, untracked, regenerable paths in one repository. */
+export function findCandidates(root: string): Candidate[] {
+  return scanWorkingTree(root).candidates;
 }
 
 /** Kilobyte-accurate sizes from du, which counts each hard link once per call. */

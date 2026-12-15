@@ -53,6 +53,15 @@ export function isolatedGit(cwd: string, args: string[]): { status: number | nul
   return { status: result.status, stdout: result.stdout ?? "", ...(result.error ? { error: result.error } : {}) };
 }
 
+/** owner/name from a GitHub remote URL in the forms Git accepts; any other host is not GitHub. */
+export function githubRepo(url: string): string | undefined {
+  const match =
+    /^(?:git@github\.com:|(?:ssh:\/\/)?git@github\.com\/|(?:https?|git|ssh):\/\/(?:[^@/\s]+@)?github\.com(?::\d+)?\/)([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(
+      url.trim(),
+    );
+  return match ? `${match[1]}/${match[2]}` : undefined;
+}
+
 /**
  * The top level of the repository holding `cwd`, a directory or a file in one;
  * undefined outside one. Throws when a nested checkout between them has a

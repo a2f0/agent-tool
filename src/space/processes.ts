@@ -1,6 +1,7 @@
 /** Which repositories other processes are working in. */
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { HARNESSES, programOf } from "../processes/session";
 
 export interface Proc {
   readonly pid: number;
@@ -9,9 +10,45 @@ export interface Proc {
   readonly pgid?: number;
   readonly name: string;
   readonly args: string;
+  /** Elapsed wall-clock runtime in seconds from `ps etime=`, when available. */
+  readonly ageSeconds?: number;
   cwd?: string;
   /** lsof named the working directory but could not read it, as Linux does for non-dumpable processes. */
   readonly unreadable?: true;
+}
+
+export interface BusyOptions {
+  /**
+   * When set (only when `--min-age` is given and `--deps` is not selected),
+   * a known agent harness running at least this long with no active non-MCP
+   * worker children counts as idle, and harness-owned MCP server subtrees do
+   * not block cleanup on their own.
+   */
+  readonly quietHarnessMinAgeMs?: number;
+}
+
+/** Parses POSIX `ps etime=` (`[[dd-]hh:]mm:ss`) into elapsed seconds, or undefined when malformed. */
+export function parseEtime(value: string): number | undefined {
+  const match = /^(?:(\d+)-)?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return undefined;
+  const days = match[1] ? Number(match[1]) : 0;
+  const hours = match[2] ? Number(match[2]) : 0;
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  return (((days * 24 + hours) * 60 + minutes) * 60) + seconds;
+}
+
+const MCP_SERVER = /(?:^|[\s/@_-])mcp[-_]?server(?:$|[\s@/.:_])|@modelcontextprotocol\//i;
+const HERMES_BIN = /(?:^|\/)\.hermes\//;
+
+/** Whether `proc` is a known coding-agent harness (including Hermes running through its own Python). */
+export function isHarness(proc: Proc): boolean {
+  return HARNESSES.has(proc.name) || HARNESSES.has(programOf(proc.args)) || HERMES_BIN.test(proc.args);
+}
+
+/** Whether `proc` is a long-lived MCP server launcher or binary. */
+export function isMcpServer(proc: Proc): boolean {
+  return MCP_SERVER.test(proc.name) || MCP_SERVER.test(proc.args);
 }
 
 const PIPELINE_FILTERS = new Set(["head", "tail", "less", "more", "cat", "tee", "grep", "rg", "sed", "awk", "jq", "sort", "uniq", "wc", "cut", "tr", "column"]);
@@ -85,7 +122,7 @@ export function processes(): Proc[] {
     }
     return result.stdout;
   };
-  const table = list("ps", ["-axo", "pid=,ppid=,pgid=,uid=,stat=,comm="]);
+  const table = list("ps", ["-axo", "pid=,ppid=,pgid=,uid=,stat=,etime=,comm="]);
   // -ww: never truncate command lines, which busy detection reads for path arguments and installs.
   const args = list("ps", ["-ww", "-axo", "pid=,args="]);
   const cwds = list("lsof", ["-nP", "-d", "cwd", "-Fpn"]);
@@ -125,7 +162,16 @@ export function parseProcesses(table: string, argsOutput: string, lsofOutput: st
   }
   return rows
     .filter(row => !row.exiting)
-    .map(({ pid, ppid, pgid, name }) => ({ pid, ppid, pgid, name, args: args.get(pid) ?? "", cwd: cwds.get(pid), ...(unreadable.has(pid) ? { unreadable: true as const } : {}) }));
+    .map(({ pid, ppid, pgid, name, ageSeconds }) => ({
+      pid,
+      ppid,
+      pgid,
+      name,
+      args: args.get(pid) ?? "",
+      ...(ageSeconds !== undefined ? { ageSeconds } : {}),
+      cwd: cwds.get(pid),
+      ...(unreadable.has(pid) ? { unreadable: true as const } : {}),
+    }));
 }
 
 interface Row {
@@ -134,23 +180,28 @@ interface Row {
   pgid: number;
   uid: number;
   exiting: boolean;
+  ageSeconds?: number;
   name: string;
 }
 
-/** Rows of `ps -axo pid=,ppid=,pgid=,uid=,stat=,comm=`. */
+/** Rows of `ps -axo pid=,ppid=,pgid=,uid=,stat=,etime=,comm=` (also accepts 6-column tables without `etime`). */
 function parseTable(table: string): Row[] {
   const rows: Row[] = [];
   for (const line of table.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    if (match)
-      rows.push({
-        pid: Number(match[1]),
-        ppid: Number(match[2]),
-        pgid: Number(match[3]),
-        uid: Number(match[4]),
-        exiting: isExitingStat(match[5]!),
-        name: path.basename(match[6]!.trim()),
-      });
+    if (!match) continue;
+    const rest = match[6]!.trim();
+    const withAge = /^(\S+)\s+(.+)$/.exec(rest);
+    const ageSeconds = withAge ? parseEtime(withAge[1]!) : undefined;
+    rows.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      pgid: Number(match[3]),
+      uid: Number(match[4]),
+      exiting: isExitingStat(match[5]!),
+      ...(ageSeconds !== undefined ? { ageSeconds } : {}),
+      name: path.basename((ageSeconds !== undefined ? withAge![2]! : rest).trim()),
+    });
   }
   return rows;
 }
@@ -203,23 +254,83 @@ export function selfAndAncestors(procs: Proc[], self = process.pid): Set<number>
 }
 
 /**
+ * Processes that can be treated as quiet when `--min-age` is set and `--deps`
+ * is not requested: harnesses running at least `minAgeMs` with no active
+ * non-MCP worker children, plus harness-owned MCP server subtrees.
+ */
+function quietProcessPids(procs: Proc[], minAgeMs: number): Set<number> {
+  const byPid = new Map(procs.map(proc => [proc.pid, proc]));
+  const children = new Map<number, Proc[]>();
+  for (const proc of procs) {
+    const list = children.get(proc.ppid);
+    if (list) list.push(proc);
+    else children.set(proc.ppid, [proc]);
+  }
+  const hasHarnessAncestor = (proc: Proc): boolean => {
+    const seen = new Set<number>([proc.pid]);
+    for (let current = byPid.get(proc.ppid); current && !seen.has(current.pid); current = byPid.get(current.ppid)) {
+      seen.add(current.pid);
+      if (isHarness(current)) return true;
+    }
+    return false;
+  };
+  const inMcpSubtree = (proc: Proc): boolean => {
+    const seen = new Set<number>();
+    for (let current: Proc | undefined = proc; current && !seen.has(current.pid); current = byPid.get(current.ppid)) {
+      seen.add(current.pid);
+      if (isMcpServer(current)) return true;
+      if (isHarness(current)) return false;
+    }
+    return false;
+  };
+  const hasActiveWorker = (rootPid: number): boolean => {
+    const visited = new Set<number>([rootPid]);
+    const queue = [...(children.get(rootPid) ?? [])];
+    while (queue.length > 0) {
+      const child = queue.shift()!;
+      if (visited.has(child.pid)) continue;
+      visited.add(child.pid);
+      if (isMcpServer(child)) continue;
+      if (idleShell(child)) {
+        for (const grand of children.get(child.pid) ?? []) queue.push(grand);
+        continue;
+      }
+      return true;
+    }
+    return false;
+  };
+  const quiet = new Set<number>();
+  for (const proc of procs) {
+    if (isHarness(proc) && proc.ageSeconds !== undefined && proc.ageSeconds * 1000 >= minAgeMs && !hasActiveWorker(proc.pid)) {
+      quiet.add(proc.pid);
+    } else if (inMcpSubtree(proc) && hasHarnessAncestor(proc)) {
+      quiet.add(proc.pid);
+    }
+  }
+  return quiet;
+}
+
+/**
  * Processes working in each root, other than this process, its ancestors (the
- * agent or shell that ran it), its children, idle shells, and text filters
- * in its process group (`| head`, `| jq`: the rest of the caller's pipeline).
+ * agent or shell that ran it), its children, idle shells, text filters in its
+ * process group (`| head`, `| jq`: the rest of the caller's pipeline), and
+ * (when `options.quietHarnessMinAgeMs` is set) quiet harnesses and
+ * harness-owned MCP servers.
  * A process counts for the root holding its cwd and for every root a path in
  * its arguments points into.
  * A build or server in the same group still counts: non-interactive shells
  * put background jobs there too. A process in a
  * nested root counts only for the deepest root containing it.
  */
-export function busyRoots(procs: Proc[], roots: string[], self = process.pid): Map<string, Proc[]> {
+export function busyRoots(procs: Proc[], roots: string[], self = process.pid, options?: BusyOptions): Map<string, Proc[]> {
   const ancestors = selfAndAncestors(procs, self);
   const group = procs.find(proc => proc.pid === self)?.pgid;
+  const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcessPids(procs, options.quietHarnessMinAgeMs) : undefined;
   const busy = new Map<string, Proc[]>();
   const byDepth = roots.toSorted((a, b) => b.length - a.length);
   for (const proc of procs) {
     const pipeline = group !== undefined && proc.pgid === group && PIPELINE_FILTERS.has(proc.name);
-    if ((!proc.cwd && !proc.unreadable) || ancestors.has(proc.pid) || proc.ppid === self || pipeline || idleShell(proc)) continue;
+    if ((!proc.cwd && !proc.unreadable) || ancestors.has(proc.pid) || proc.ppid === self || pipeline || idleShell(proc) || quiet?.has(proc.pid)) continue;
     for (const root of touchedRoots(proc.cwd, proc.args, byDepth)) busy.set(root, [...(busy.get(root) ?? []), proc]);
   }
   return busy;

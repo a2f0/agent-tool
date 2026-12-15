@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { type Dirent, existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isShell } from "../processes/session";
 import { holdsProtected, isRepository, measure, protectedName } from "./candidates";
 import { type Proc, selfAndAncestors } from "./processes";
 
@@ -54,6 +55,32 @@ const CACHE_WRITERS = "install|i|ci|add|update|up|upgrade|remove|rm|uninstall|re
 export const INSTALLING = new RegExp(
   String.raw`(^|[\s/])((bun|npm|npm-cli|pnpm|yarn|brew)(\.(?:c|m)?js|\.rb)?${OPTIONS}(\s+run\s+agent-tool\s+bun${OPTIONS})?\s+(${CACHE_WRITERS})|(bunx|npx|pnpx)(\.(?:c|m)?js)?)(\s|$)`,
 );
+const ONE_OFF_RUNNER = new RegExp(
+  String.raw`(^|[\s/])((bun|npm|npm-cli|pnpm|yarn)(\.(?:c|m)?js)?${OPTIONS}\s+(x|dlx|exec)|(bunx|npx|pnpx)(\.(?:c|m)?js)?)(\s|$)`,
+);
+
+/**
+ * Whether `proc` is actively writing to or reading a package cache.
+ * A one-off runner (`npm exec`, `npx`, `bunx`, `pnpm dlx`) that has already
+ * spawned a non-shell child binary (such as a long-lived MCP server) and has
+ * no installing descendants has finished using the cache.
+ */
+export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
+  if (!INSTALLING.test(proc.args)) return false;
+  if (!ONE_OFF_RUNNER.test(proc.args)) return true;
+  const children = all.filter(other => other.ppid === proc.pid);
+  if (children.length === 0) return true;
+  const visited = new Set<number>([proc.pid]);
+  const queue = [...children];
+  while (queue.length > 0) {
+    const child = queue.shift()!;
+    if (visited.has(child.pid)) continue;
+    visited.add(child.pid);
+    if (INSTALLING.test(child.args)) return true;
+    for (const grand of all) if (grand.ppid === child.pid) queue.push(grand);
+  }
+  return !children.some(child => !isShell(child.name));
+}
 
 /**
  * DerivedData entries safe to delete: each project's build products and
@@ -91,7 +118,7 @@ function others(procs: Proc[], self = process.pid): Proc[] {
 
 /** Package caches wait for any running install. */
 const installing: Guard = list => {
-  const proc = list.find(candidate => INSTALLING.test(candidate.args));
+  const proc = list.find(candidate => isInstallingProcess(candidate, list));
   return proc ? `an install is running (pid ${proc.pid})` : undefined;
 };
 
