@@ -9,7 +9,7 @@ import { ancestors, type ProcessRow } from "./table";
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "pdksh", "oksh", "lksh", "yash", "posh", "osh", "ysh", "csh", "tcsh", "fish", "nu", "elvish", "xonsh"]);
 // Agent harnesses by program name.
-const HARNESSES = new Set(["agy", "claude", "codex", "opencode", "hermes", "omp", "gemini", "cursor-agent", "amp", "goose", "aider", "crush", "qwen"]);
+export const HARNESSES = new Set(["agy", "claude", "codex", "opencode", "hermes", "omp", "gemini", "cursor-agent", "amp", "goose", "aider", "crush", "qwen"]);
 // Sandboxes a harness may start a shell through, which stay running as the shell's parent.
 const SANDBOXES = new Set(["bwrap", "sandbox-exec", "codex-linux-sandbox"]);
 const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
@@ -21,7 +21,7 @@ const NO_HARNESS = "No known agent harness (Claude Code, Codex, OpenCode or anot
  * Whether a program name is a shell: a known one, perhaps with a version (`bash5.2`, `zsh-5.9`,
  * `ksh93`) or as its restricted form (`rbash`).
  */
-function isShell(name: string): boolean {
+export function isShell(name: string): boolean {
   // Shell names are short; the bound keeps the version pattern cheap on any word.
   if (name.length > 32) return false;
   const base = name.replace(/[-.]?\d[\d.]*$/, "");

@@ -166,7 +166,7 @@ For repository workflow commands added alongside these interfaces, see
 | `screenshots link [repo...] [--all] [--apply] [--supersede] [--json]` | Preview by default; point each clone's `.screenshots` at the shared store; exit 1 when one is blocked |
 | `screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]` | Preview by default; link the store's unlinked clones, then run the repository's `screenshots` script under the store's lock and record `capture.json`; exit 1 when it does not finish `complete` |
 | `graph check` | Fail on import cycles and layer violations among the TypeScript sources the `graph` section names; print a JSON report |
-| `space [checkout-or-path...] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]` | Preview by default; remove regenerable, git-ignored output from the repository, or a matrix workspace and its checkouts, and with `--machine` developer caches ([disk space](#disk-space)) |
+| `space [checkout-or-path...] [--siblings] [--min-age <dur>] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]` | Preview by default; remove regenerable, git-ignored output from the repository, a matrix workspace, or matching sibling clones and worktrees, and with `--machine` developer caches ([disk space](#disk-space)) |
 | `perf serve\|measure\|shot\|diff\|graph ...` | Serve a build as a CDN would, time cold loads and screenshot them through the repository's own Playwright, count differing pixels, or list a module graph ([page performance](#page-performance)) |
 | `seo probe [--page\|--headers\|--links\|--sitemap] <host> [path...]` | Report a website's live search and preview metadata as served before JavaScript runs, for the `seo-optimization` skill; changes nothing, but requests whatever URLs its arguments and the fetched pages name ([SEO probe](#seo-probe)) |
 | `deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]` | Rank tracked source files by simplification leads (duplicated blocks, parametric clones, oversized files, long functions, suppression clusters, thin-wrapper cascades, single-caller micro-files) and optional directory hotspots (`--by-dir`) in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
@@ -287,6 +287,7 @@ The bundled shipping, review, and dependency skills use this distinction.
 
 ```sh
 agent-tool space                          # dry run: this repository's caches
+agent-tool space --siblings --builds --min-age 8h --apply
 agent-tool space --builds --deps --machine --json
 agent-tool space --apply                  # remove the caches it listed
 agent-tool space app web --deps --apply   # named matrix checkouts, or paths
@@ -316,7 +317,13 @@ With no names it covers the repository holding the working directory, or,
 from a matrix workspace (`matrix.json` beside `checkouts/`), the workspace
 and every checkout in `checkouts/`. A name is a workspace checkout's name (or
 `owner/name`), else a path, a directory or a file, naming the repository that
-holds it. It refuses to run where a nested checkout's `.git` is unreadable
+holds it. `--siblings` expands that set to matching clones in each seed repository's parent
+directory (matched offline by `origin` remote against the seed repositories,
+`matrix.json`'s `repos` when run from a workspace with no names, and any
+rename aliases recorded in `matrix-artifacts/*/repository.json`), matching
+checkouts inside sibling matrix workspaces, and every linked Git worktree
+reported by `git worktree list`, naming each target relative to the parent
+directory. It refuses to run where a nested checkout's `.git` is unreadable
 (mid-clone), since Git would answer for the enclosing repository.
 
 A path is removed only when Git reports it ignored and nothing under it is
@@ -326,11 +333,28 @@ or a credentials or database name (`.git`, `.env*` but not `*.example`,
 `*.sample`, or `*.template`, `.secrets`, `*.sqlite`, `*.sqlite3`, `*.db`), and
 nothing under it is one, except the `build.db` that Xcode writes in
 `XCBuildData/` and SwiftPM in `.build/`. It never runs `git clean`. A repository another
-process is working in (by working directory or a path argument, other than
+process is working in (by working directory, executable path, or a path argument, other than
 this process, its ancestors, its children, idle shells, and text filters in
-its pipeline) is skipped, judged again from a fresh process list just before
-it is cleaned; `--include-busy` cleans it anyway. Package caches wait for any
-running install, DerivedData waits for Xcode, and Cargo registry caches wait for
+its pipeline), one with a live or orphaned `agent-tool proc` record in its
+repository ledger, or one with an active Git lock or in-progress merge, rebase,
+cherry-pick, revert, or bisect is skipped, judged again from a fresh process
+list just before it is cleaned; `--include-busy` skips those busy checks.
+`--min-age <duration>` (such as `30m`, `8h`, or `1d`) also skips any repository
+whose Git state (`HEAD`, `index`, `ORIG_HEAD`, `logs/HEAD`,
+`refs/heads/*`; excluding `FETCH_HEAD` and `packed-refs` so passive fetches do not look like edits),
+dirty working-tree paths, or selected build/cache outputs were modified within
+`<duration>` (rechecked right before cleaning). When `--min-age` is set and
+`--deps` is not requested, a known agent harness running at least `<duration>`
+with no active non-MCP worker children counts as idle, and only the inherited
+working directory of its quiet MCP server launcher (and leaf runtime child) is
+ignored — roots named in its arguments and any non-MCP descendants still count
+as busy — so scheduled overnight cleanups can purge stale build trees under
+long-idle agent windows while leaving active sessions untouched. Package caches wait for any
+running install (a one-off runner such as `npm exec`, `npx`, `bunx`, or
+`pnpm dlx` that has already spawned its launched target binary — not a shell,
+fetch/build helper, or lifecycle script — and has no installing descendants no
+longer blocks them), DerivedData
+waits for Xcode, and Cargo registry caches wait for
 `cargo`, `cargo-*`, `rustc`, `rustup`, `wasm-pack`, `clippy-driver`,
 `rust-analyzer`, `sccache`, or `bacon`, `--include-busy` or not, each
 judged again just before it runs. When lsof lists no working directory for a
@@ -341,11 +365,11 @@ repositories its absolute path arguments name. Its Git never takes optional
 locks, and the tracked-file check reads path names literally.
 
 The text report ends with the volume's free space before and after; `--json`
-prints `{ applied, workspace, tiers, free: { before, after }, totals: { caches,
+prints `{ applied, workspace, tiers, minAgeMs?, free: { before, after }, totals: { caches,
 builds, deps }, repos, machine }`, where `after` comes only with `--apply`,
-`machine` only with `--machine`, and each repository is
-`{ name, root, busy, error, candidates: [{ path, tier, bytes }], removed,
-failed, skipped }` (`skipped` is `"busy"`) and each machine item
+`minAgeMs` only with `--min-age`, `machine` only with `--machine`, and each repository is
+`{ name, root, busy, busyReason, recent, error, candidates: [{ path, tier, bytes }], removed,
+failed, skipped }` (`skipped` is `"busy"` or `"recent"`) and each machine item
 `{ id, description, reportOnly, bytes, skipped, result }`. It exits 1 when a repository could
 not be scanned or a removal or machine item failed, and 2 with the message on stderr when it
 cannot run: an unknown option, a name that is no checkout or repository, or a

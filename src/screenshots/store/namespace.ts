@@ -2,18 +2,12 @@
 import { spawnSync } from "node:child_process";
 import { linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { githubRepo } from "../../system/checkouts";
 import { gitValue } from "./git";
 import { readRecord } from "./record";
 import { LINK, lexists, type Target, writeAtomic } from "./store";
 
-/** owner/name from a GitHub remote URL in the forms Git accepts; any other host is not GitHub. */
-export function githubRepo(url: string): string | undefined {
-  const match =
-    /^(?:git@github\.com:|(?:ssh:\/\/)?git@github\.com\/|(?:https?|git|ssh):\/\/(?:[^@/\s]+@)?github\.com(?::\d+)?\/)([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+?)(?:\.git)?\/?$/.exec(
-      url.trim(),
-    );
-  return match ? `${match[1]}/${match[2]}` : undefined;
-}
+export { githubRepo };
 
 /**
  * owner/name as GitHub reports it now, following renames and fixing case. Asks

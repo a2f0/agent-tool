@@ -3,8 +3,9 @@ import { spawnSync } from "node:child_process";
 import { type Dirent, existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isShell } from "../processes/session";
 import { holdsProtected, isRepository, measure, protectedName } from "./candidates";
-import { type Proc, selfAndAncestors } from "./processes";
+import { type Proc, type RunnerPackage, runnerPackage, selfAndAncestors } from "./processes";
 
 export interface MachineItem {
   readonly id: string;
@@ -54,6 +55,59 @@ const CACHE_WRITERS = "install|i|ci|add|update|up|upgrade|remove|rm|uninstall|re
 export const INSTALLING = new RegExp(
   String.raw`(^|[\s/])((bun|npm|npm-cli|pnpm|yarn|brew)(\.(?:c|m)?js|\.rb)?${OPTIONS}(\s+run\s+agent-tool\s+bun${OPTIONS})?\s+(${CACHE_WRITERS})|(bunx|npx|pnpx)(\.(?:c|m)?js)?)(\s|$)`,
 );
+const ONE_OFF_RUNNER = new RegExp(
+  String.raw`(^|[\s/])((bun|npm|npm-cli|pnpm|yarn)(\.(?:c|m)?js)?${OPTIONS}\s+(x|dlx|exec)|(bunx|npx|pnpx)(\.(?:c|m)?js)?)(\s|$)`,
+);
+
+const INSTALL_HELPERS = new Set(["git", "ssh", "curl", "wget", "tar", "gzip", "unzip", "xz", "bzip2", "zstd", "node-gyp", "make", "cmake", "cc", "clang", "gcc", "xcrun", "xcodebuild"]);
+const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
+const LIFECYCLE_OR_BUILD_SCRIPT = /^(?:(?:pre|post)?install|prepare|node-gyp(?:-build)?|node-pre-gyp|prebuild(?:-install)?|cmake-js|patch-package|napi|bindings)(?:\.[cm]?js)?$/i;
+
+function isInstallHelper(name: string): boolean {
+  return isShell(name) || INSTALL_HELPERS.has(name) || name.startsWith("git-") || /^python[0-9.]*$/.test(name);
+}
+
+/**
+ * Whether `child` of a one-off runner is its already-launched target binary
+ * rather than a shell, fetch/build helper (`git`, `cargo`, `go`, `ninja`), or
+ * exec-replaced lifecycle/native-build script.
+ */
+function isLaunchedTargetChild(child: Proc, target: RunnerPackage | undefined): boolean {
+  if (isInstallHelper(child.name)) return false;
+  const tokens = child.args.trim().split(/\s+/).filter(Boolean);
+  const candidatePath = INTERPRETER.test(child.name) ? tokens.slice(1).find(token => !token.startsWith("-")) : tokens[0] ?? child.name;
+  if (!candidatePath) return false;
+  const base = path.basename(candidatePath);
+  if (LIFECYCLE_OR_BUILD_SCRIPT.test(base)) return false;
+  if (/(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(candidatePath)) return true;
+  if (!target) return false;
+  const segments = candidatePath.toLowerCase().split(/[/\\]/);
+  return segments.some(segment => segment === target.stem || segment.startsWith(`${target.stem}.`));
+}
+
+/**
+ * Whether `proc` is actively writing to or reading a package cache.
+ * A one-off runner (`npm exec`, `npx`, `bunx`, `pnpm dlx`) that has already
+ * spawned its launched target binary (not a shell, fetch/build helper, or
+ * lifecycle script) and has no installing descendants has finished using the cache.
+ */
+export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
+  if (!INSTALLING.test(proc.args)) return false;
+  if (!ONE_OFF_RUNNER.test(proc.args)) return true;
+  const children = all.filter(other => other.ppid === proc.pid);
+  if (children.length === 0) return true;
+  const visited = new Set<number>([proc.pid]);
+  const queue = [...children];
+  while (queue.length > 0) {
+    const child = queue.shift()!;
+    if (visited.has(child.pid)) continue;
+    visited.add(child.pid);
+    if (INSTALLING.test(child.args)) return true;
+    for (const grand of all) if (grand.ppid === child.pid) queue.push(grand);
+  }
+  const target = runnerPackage(proc.args);
+  return !children.some(child => isLaunchedTargetChild(child, target));
+}
 
 /**
  * DerivedData entries safe to delete: each project's build products and
@@ -91,7 +145,7 @@ function others(procs: Proc[], self = process.pid): Proc[] {
 
 /** Package caches wait for any running install. */
 const installing: Guard = list => {
-  const proc = list.find(candidate => INSTALLING.test(candidate.args));
+  const proc = list.find(candidate => isInstallingProcess(candidate, list));
   return proc ? `an install is running (pid ${proc.pid})` : undefined;
 };
 
