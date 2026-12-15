@@ -129,7 +129,7 @@ export function isMcpServer(proc: Proc): boolean {
   return false;
 }
 
-const PIPELINE_FILTERS = new Set(["head", "tail", "less", "more", "cat", "tee", "grep", "rg", "sed", "awk", "jq", "sort", "uniq", "wc", "cut", "tr", "column"]);
+export const PIPELINE_FILTERS = new Set(["head", "tail", "less", "more", "cat", "tee", "grep", "rg", "sed", "awk", "jq", "sort", "uniq", "wc", "cut", "tr", "column"]);
 /** An interactive shell waiting at a prompt; `bash build.sh` and `sh -c ...` are working. */
 const IDLE_SHELL = /^-?(?:\S*\/)?(?:zsh|bash|sh|fish|dash|tmux)(?:\s+-[il]+)*$/;
 function idleShell(proc: Proc): boolean {
@@ -309,15 +309,19 @@ function parseCwds(lsofOutput: string): { cwds: Map<number, string>; unreadable:
   return { cwds, unreadable };
 }
 
+const SCOPED_PACKAGE = /^@[^/\s]+\/[^/\s]+$/;
+
 /**
  * Absolute paths that a command line's path-like arguments (`a/b`, `--flag=./x`, `-C ../dir`) resolve to;
- * without a working directory, only the absolute ones.
+ * without a working directory, only the absolute ones. When `skipScopedPackages` is true (for a quiet
+ * MCP launcher whose inherited cwd is ignored), `@scope/pkg` tokens are not treated as relative paths.
  */
-function argumentPaths(args: string, cwd: string | undefined): string[] {
+function argumentPaths(args: string, cwd: string | undefined, skipScopedPackages = false): string[] {
   const paths: string[] = [];
   for (const token of args.split(/\s+/).slice(1)) {
     const value = token.startsWith("-") && token.includes("=") ? token.slice(token.indexOf("=") + 1) : token;
     if (value === "" || value.startsWith("-")) continue;
+    if (skipScopedPackages && SCOPED_PACKAGE.test(value)) continue;
     if (cwd === undefined ? path.isAbsolute(value) : value.includes("/") || value === "." || value === "..") paths.push(path.resolve(cwd ?? "/", value));
   }
   return paths;
@@ -332,68 +336,75 @@ export function selfAndAncestors(procs: Proc[], self = process.pid): Set<number>
 }
 
 /**
- * Processes that can be treated as quiet when `--min-age` is set and `--deps`
- * is not requested: harnesses running at least `minAgeMs` with no active
- * non-MCP worker children, plus harness-owned MCP server subtrees.
+ * Processes that can be relaxed when `--min-age` is set and `--deps` is not:
+ * - `harnesses`: harnesses running at least `minAgeMs` with no active non-MCP
+ *   worker descendants (skipped completely).
+ * - `mcpCwdOnly`: MCP server launchers (and their direct leaf interpreter
+ *   runtime child) owned by a quiet harness; only their inherited `cwd` is
+ *   ignored, while path arguments (such as `node /w/tools/dist/mcp-server.js`)
+ *   and any non-MCP descendants still mark their repositories busy.
  */
-function quietProcessPids(procs: Proc[], minAgeMs: number): Set<number> {
-  const byPid = new Map(procs.map(proc => [proc.pid, proc]));
+function quietProcesses(procs: Proc[], minAgeMs: number): { harnesses: Set<number>; mcpCwdOnly: Set<number> } {
   const children = new Map<number, Proc[]>();
   for (const proc of procs) {
     const list = children.get(proc.ppid);
     if (list) list.push(proc);
     else children.set(proc.ppid, [proc]);
   }
-  const hasHarnessAncestor = (proc: Proc): boolean => {
-    const seen = new Set<number>([proc.pid]);
-    for (let current = byPid.get(proc.ppid); current && !seen.has(current.pid); current = byPid.get(current.ppid)) {
-      seen.add(current.pid);
-      if (isHarness(current)) return true;
-    }
-    return false;
+  /** Direct runtime child of a package-runner MCP launcher (e.g. `npm exec ...` -> `node .../sentry-mcp`) with no children of its own. */
+  const isQuietMcpLeafChild = (proc: Proc): boolean => {
+    const first = path.basename((proc.args.trim().split(/\s+/, 1)[0] ?? proc.name)).replace(/^-/, "");
+    return INTERPRETER.test(first) && (children.get(proc.pid)?.length ?? 0) === 0;
   };
-  const inMcpSubtree = (proc: Proc): boolean => {
-    const seen = new Set<number>();
-    for (let current: Proc | undefined = proc; current && !seen.has(current.pid); current = byPid.get(current.ppid)) {
-      seen.add(current.pid);
-      if (isMcpServer(current)) return true;
-      if (isHarness(current)) return false;
-    }
-    return false;
+  const mcpRuntimeChildren = (mcp: Proc): Proc[] | undefined => {
+    const direct = children.get(mcp.pid) ?? [];
+    if (direct.length === 0) return [];
+    // If an MCP server spawns non-leaf/non-interpreter processes (e.g. a dev/preview server), it is active.
+    if (direct.every(isQuietMcpLeafChild)) return direct;
+    return undefined;
   };
-  const hasActiveWorker = (rootPid: number): boolean => {
+  const inspectHarness = (rootPid: number): { active: boolean; mcpPids: number[] } => {
     const visited = new Set<number>([rootPid]);
     const queue = [...(children.get(rootPid) ?? [])];
+    const mcpPids: number[] = [];
     while (queue.length > 0) {
       const child = queue.shift()!;
       if (visited.has(child.pid)) continue;
       visited.add(child.pid);
-      if (isMcpServer(child)) continue;
+      if (isMcpServer(child)) {
+        const runtime = mcpRuntimeChildren(child);
+        if (!runtime) return { active: true, mcpPids: [] };
+        mcpPids.push(child.pid, ...runtime.map(leaf => leaf.pid));
+        continue;
+      }
       if (idleShell(child) || (isHarness(child) && child.ageSeconds !== undefined && child.ageSeconds * 1000 >= minAgeMs)) {
         for (const grand of children.get(child.pid) ?? []) queue.push(grand);
         continue;
       }
-      return true;
+      return { active: true, mcpPids: [] };
     }
-    return false;
+    return { active: false, mcpPids };
   };
-  const quiet = new Set<number>();
+  const harnesses = new Set<number>();
+  const mcpCwdOnly = new Set<number>();
   for (const proc of procs) {
-    if (isHarness(proc) && proc.ageSeconds !== undefined && proc.ageSeconds * 1000 >= minAgeMs && !hasActiveWorker(proc.pid)) {
-      quiet.add(proc.pid);
-    } else if (inMcpSubtree(proc) && hasHarnessAncestor(proc)) {
-      quiet.add(proc.pid);
+    if (!isHarness(proc) || proc.ageSeconds === undefined || proc.ageSeconds * 1000 < minAgeMs) continue;
+    const result = inspectHarness(proc.pid);
+    if (!result.active) {
+      harnesses.add(proc.pid);
+      for (const pid of result.mcpPids) mcpCwdOnly.add(pid);
     }
   }
-  return quiet;
+  return { harnesses, mcpCwdOnly };
 }
 
 /**
  * Processes working in each root, other than this process, its ancestors (the
  * agent or shell that ran it), its children, idle shells, text filters in its
  * process group (`| head`, `| jq`: the rest of the caller's pipeline), and
- * (when `options.quietHarnessMinAgeMs` is set) quiet harnesses and
- * harness-owned MCP servers.
+ * (when `options.quietHarnessMinAgeMs` is set) quiet harnesses (with only the
+ * inherited `cwd` of their quiet MCP servers ignored, never roots named in
+ * arguments).
  * A process counts for the root holding its cwd and for every root a path in
  * its arguments points into.
  * A build or server in the same group still counts: non-interactive shells
@@ -403,25 +414,26 @@ function quietProcessPids(procs: Proc[], minAgeMs: number): Set<number> {
 export function busyRoots(procs: Proc[], roots: string[], self = process.pid, options?: BusyOptions): Map<string, Proc[]> {
   const ancestors = selfAndAncestors(procs, self);
   const group = procs.find(proc => proc.pid === self)?.pgid;
-  const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcessPids(procs, options.quietHarnessMinAgeMs) : undefined;
+  const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcesses(procs, options.quietHarnessMinAgeMs) : undefined;
   const busy = new Map<string, Proc[]>();
   const byDepth = roots.toSorted((a, b) => b.length - a.length);
   for (const proc of procs) {
     const pipeline = group !== undefined && proc.pgid === group && PIPELINE_FILTERS.has(proc.name);
-    if ((!proc.cwd && !proc.unreadable) || ancestors.has(proc.pid) || proc.ppid === self || pipeline || idleShell(proc) || quiet?.has(proc.pid)) continue;
-    for (const root of touchedRoots(proc.cwd, proc.args, byDepth)) busy.set(root, [...(busy.get(root) ?? []), proc]);
+    if ((!proc.cwd && !proc.unreadable) || ancestors.has(proc.pid) || proc.ppid === self || pipeline || idleShell(proc) || quiet?.harnesses.has(proc.pid)) continue;
+    const ignoreCwd = quiet?.mcpCwdOnly.has(proc.pid) ?? false;
+    for (const root of touchedRoots(proc.cwd, proc.args, byDepth, ignoreCwd)) busy.set(root, [...(busy.get(root) ?? []), proc]);
   }
   return busy;
 }
 
-/** The deepest root holding a process's cwd, when it is known, and the deepest holding each path in its arguments. */
-function touchedRoots(cwd: string | undefined, args: string, byDepth: string[]): Set<string> {
+/** The deepest root holding a process's cwd (unless `ignoreCwd`), and the deepest holding each path in its arguments. */
+function touchedRoots(cwd: string | undefined, args: string, byDepth: string[], ignoreCwd = false): Set<string> {
   const deepest = (location: string) => byDepth.find(candidate => location === candidate || location.startsWith(`${candidate}/`));
   const touched = new Set<string>();
-  const home = cwd === undefined ? undefined : deepest(cwd);
+  const home = ignoreCwd || cwd === undefined ? undefined : deepest(cwd);
   if (home) touched.add(home);
   // A process can work in a root it is not in: `cargo build --manifest-path checkouts/app/Cargo.toml`.
-  for (const location of argumentPaths(args, cwd)) {
+  for (const location of argumentPaths(args, cwd, ignoreCwd)) {
     const root = deepest(location);
     if (root) touched.add(root);
   }

@@ -436,15 +436,15 @@ function serializeRepo(repo: RepoState) {
   const { name, root, busy, candidates, outcome } = repo;
   switch (outcome.status) {
     case "ready":
-      return { name, root, ...(busy ? { busy } : {}), candidates };
+      return { name, root, candidates, ...(busy ? { busy } : {}) };
     case "busy":
-      return { name, root, ...(outcome.busy ? { busy: outcome.busy } : {}), ...(outcome.busyReason ? { busyReason: outcome.busyReason } : {}), candidates, skipped: "busy" as const };
+      return { name, root, candidates, ...(outcome.busy ? { busy: outcome.busy } : {}), ...(outcome.busyReason ? { busyReason: outcome.busyReason } : {}), skipped: "busy" as const };
     case "recent":
-      return { name, root, ...(busy ? { busy } : {}), recent: outcome.recent, candidates, skipped: "recent" as const };
+      return { name, root, candidates, ...(busy ? { busy } : {}), recent: outcome.recent, skipped: "recent" as const };
     case "error":
-      return { name, root, error: outcome.error, candidates };
+      return { name, root, candidates, error: outcome.error };
     case "cleaned":
-      return { name, root, ...(busy ? { busy } : {}), candidates, removed: outcome.removed, failed: outcome.failed };
+      return { name, root, candidates, ...(busy ? { busy } : {}), removed: outcome.removed, failed: outcome.failed };
   }
 }
 

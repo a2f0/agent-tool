@@ -5,6 +5,7 @@ import { membersOf, readRecords } from "../processes/ledger";
 import { ancestors, type ProcessRow, processTable } from "../processes/table";
 import { isolatedGit } from "../system/checkouts";
 import { type Candidate, parsePorcelain, selected, type Tier } from "./candidates";
+import { PIPELINE_FILTERS } from "./processes";
 
 const DURATION_UNITS: Record<string, number> = {
   s: 1000,
@@ -107,15 +108,17 @@ export function recordedBusyProcesses(
   if (matching.length === 0) return [];
   const table = loadTable();
   const own = ancestors(table, self);
+  const group = table.get(self)?.pgid;
   const seen = new Set<number>();
   const busy: BusyProcess[] = [];
   for (const record of matching) {
     const { state, members } = membersOf(record, table, records);
     if (state !== "running" && state !== "orphaned") continue;
     for (const member of members) {
-      if (own.has(member.pid) || member.ppid === self || seen.has(member.pid)) continue;
-      seen.add(member.pid);
       const executable = path.basename(member.command.split(/\s+/, 1)[0] ?? "").replace(/^-/, "") || "process";
+      const pipeline = group !== undefined && member.pgid === group && PIPELINE_FILTERS.has(executable);
+      if (own.has(member.pid) || member.ppid === self || pipeline || seen.has(member.pid)) continue;
+      seen.add(member.pid);
       busy.push({ pid: member.pid, name: executable, cwd: record.cwd });
     }
   }

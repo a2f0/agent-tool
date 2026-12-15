@@ -345,13 +345,15 @@ whose Git state (`HEAD`, `index`, `ORIG_HEAD`, `logs/HEAD`,
 dirty working-tree paths, or selected build/cache outputs were modified within
 `<duration>` (rechecked right before cleaning). When `--min-age` is set and
 `--deps` is not requested, a known agent harness running at least `<duration>`
-with no active non-MCP worker children counts as idle, and harness-owned MCP
-server subtrees do not block cleanup on their own, so scheduled overnight
-cleanups can purge stale build trees under long-idle agent windows while
-leaving active sessions untouched. Package caches wait for any
+with no active non-MCP worker children counts as idle, and only the inherited
+working directory of its quiet MCP server launcher (and leaf runtime child) is
+ignored — roots named in its arguments and any non-MCP descendants still count
+as busy — so scheduled overnight cleanups can purge stale build trees under
+long-idle agent windows while leaving active sessions untouched. Package caches wait for any
 running install (a one-off runner such as `npm exec`, `npx`, `bunx`, or
-`pnpm dlx` that has already spawned a non-shell child binary such as an MCP
-server and has no installing descendants no longer blocks them), DerivedData
+`pnpm dlx` that has already spawned its launched target binary — not a shell,
+fetch/build helper, or lifecycle script — and has no installing descendants no
+longer blocks them), DerivedData
 waits for Xcode, and Cargo registry caches wait for
 `cargo`, `cargo-*`, `rustc`, `rustup`, `wasm-pack`, `clippy-driver`,
 `rust-analyzer`, `sccache`, or `bacon`, `--include-busy` or not, each

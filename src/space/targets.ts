@@ -161,7 +161,13 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
         if (realWorkspace) {
           const key = originKey(realWorkspace);
           if (key && allowed.has(key)) matched.add(realWorkspace);
-          for (const checkout of workspaceCheckouts(realWorkspace)) {
+          let checkouts: Target[];
+          try {
+            checkouts = workspaceCheckouts(realWorkspace);
+          } catch {
+            checkouts = [];
+          }
+          for (const checkout of checkouts) {
             const checkoutKey = originKey(checkout.root);
             if (checkoutKey && allowed.has(checkoutKey)) matched.add(checkout.root);
           }

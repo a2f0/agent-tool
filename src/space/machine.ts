@@ -60,16 +60,78 @@ const ONE_OFF_RUNNER = new RegExp(
 );
 
 const INSTALL_HELPERS = new Set(["git", "ssh", "curl", "wget", "tar", "gzip", "unzip", "xz", "bzip2", "zstd", "node-gyp", "make", "cmake", "cc", "clang", "gcc", "xcrun", "xcodebuild"]);
+const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
+const LIFECYCLE_SCRIPT = /^(?:pre|post)?install(?:\.[cm]?js)?$|^prepare(?:\.[cm]?js)?$/i;
+const RUNNER_VERBS = new Set(["exec", "x", "dlx"]);
+const RUNNER_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir", "-F", "--filter"]);
 
 function isInstallHelper(name: string): boolean {
   return isShell(name) || INSTALL_HELPERS.has(name) || name.startsWith("git-") || /^python[0-9.]*$/.test(name);
 }
 
+/** Unscoped package or command stem a one-off runner (`npx`, `npm exec`, `bunx`, `pnpm dlx`) was asked to execute. */
+function runnerTargetStem(args: string): string | undefined {
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return undefined;
+  const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
+  let start = /^(?:bunx|npx|pnpx)$/.test(first) ? 1 : -1;
+  if (start < 0) {
+    for (let i = 1; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (RUNNER_VALUE_FLAGS.has(token)) {
+        i++;
+        continue;
+      }
+      if (token.startsWith("-")) continue;
+      if (RUNNER_VERBS.has(token)) start = i + 1;
+      break;
+    }
+  }
+  if (start < 0) return undefined;
+  for (let i = start; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token === "--") continue;
+    if (token === "-p" || token === "--package") {
+      const pkg = tokens[++i];
+      if (pkg) return stripPackageSpec(pkg);
+      continue;
+    }
+    if (token.startsWith("--package=")) return stripPackageSpec(token.slice("--package=".length));
+    if (token.startsWith("-")) continue;
+    return stripPackageSpec(token);
+  }
+  return undefined;
+}
+
+function stripPackageSpec(spec: string): string {
+  const unscoped = spec.startsWith("@") && spec.includes("/") ? spec.slice(spec.indexOf("/") + 1) : spec;
+  const at = unscoped.indexOf("@");
+  return (at > 0 ? unscoped.slice(0, at) : unscoped).toLowerCase();
+}
+
+/**
+ * Whether `child` of a one-off runner is its already-launched target binary
+ * rather than a shell, fetch helper, or exec-replaced lifecycle script (`node install.js`).
+ */
+function isLaunchedTargetChild(child: Proc, targetStem: string | undefined): boolean {
+  if (isInstallHelper(child.name)) return false;
+  if (!INTERPRETER.test(child.name)) return true;
+  const tokens = child.args.trim().split(/\s+/).filter(Boolean);
+  const script = tokens.slice(1).find(token => !token.startsWith("-"));
+  if (!script) return false;
+  const base = path.basename(script);
+  if (LIFECYCLE_SCRIPT.test(base)) return false;
+  if (/(?:^|\/)node_modules\/\.bin\/[^/]+$/.test(script)) return true;
+  if (!targetStem) return false;
+  const segments = script.toLowerCase().split(/[/\\]/);
+  return segments.some(segment => segment === targetStem || segment.startsWith(`${targetStem}.`));
+}
+
 /**
  * Whether `proc` is actively writing to or reading a package cache.
  * A one-off runner (`npm exec`, `npx`, `bunx`, `pnpm dlx`) that has already
- * spawned a launched target binary (not a shell, git/fetch helper, or build
- * helper) and has no installing descendants has finished using the cache.
+ * spawned its launched target binary (not a shell, fetch/build helper, or
+ * lifecycle script) and has no installing descendants has finished using the cache.
  */
 export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
   if (!INSTALLING.test(proc.args)) return false;
@@ -85,7 +147,8 @@ export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
     if (INSTALLING.test(child.args)) return true;
     for (const grand of all) if (grand.ppid === child.pid) queue.push(grand);
   }
-  return !children.some(child => !isInstallHelper(child.name));
+  const stem = runnerTargetStem(proc.args);
+  return !children.some(child => isLaunchedTargetChild(child, stem));
 }
 
 /**
