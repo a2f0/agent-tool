@@ -865,6 +865,7 @@ describe("space cleanup", () => {
     mkdirSync(path.join(parent, "broken", ".git"), { recursive: true });
     write(parent, {
       "matrix-artifacts/balebase/repository.json": JSON.stringify({ repo: "a2f0/balebase", aliases: ["a2f0/stealth"] }),
+      "matrix-artifacts/broken/repository.json": "null",
     });
     const wtDir = path.join(parent, "app-wt", "slice");
     mkdirSync(path.dirname(wtDir), { recursive: true });
@@ -944,11 +945,24 @@ describe("space cleanup", () => {
     expect(JSON.parse(output).repos[0]).toMatchObject({ skipped: "busy", busy: [{ pid: 77777, name: "bun", cwd: root }] });
     expect(existsSync(path.join(root, ".turbo"))).toBe(true);
 
-    // --include-busy tolerates an unreadable process table even when a ledger record exists.
+    // --include-busy tolerates an unreadable process table even when a ledger record exists, and still reports live processes in JSON without skipping.
     const throwingTable = (): Map<number, ProcessRow> => {
       throw new Error("ps failed");
     };
     expect(main([root, "--include-busy", "--json"], root, () => { throw new Error("lsof failed"); }, () => {}, Date.now, throwingTable)).toBe(0);
+    output = "";
+    expect(
+      main(
+        [root, "--include-busy", "--json"],
+        root,
+        () => [{ pid: 900111, ppid: 1, name: "node", args: "vite", cwd: root }],
+        text => { output += text; },
+        Date.now,
+        throwingTable,
+      ),
+    ).toBe(0);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ busy: [{ pid: 900111, name: "node", cwd: root }] });
+    expect(JSON.parse(output).repos[0].skipped).toBeUndefined();
 
     // A process-table error mid-apply reports `not cleaned:` on that repository without losing earlier removals.
     const other = realpathSync(fixture());
@@ -1055,6 +1069,38 @@ describe("space cleanup", () => {
     expect(existsSync(path.join(root, ".turbo"))).toBe(false);
     expect(existsSync(path.join(root, "node_modules"))).toBe(true);
 
+    // Deleting an entire nested tracked directory removes its immediate parent too; recency walks up to the surviving ancestor (`src`).
+    const deletedTree = realpathSync(fixture());
+    write(deletedTree, { "src/feature/a.ts": "x" });
+    gitIn(deletedTree, "add", "src/feature/a.ts");
+    gitIn(deletedTree, "commit", "-qm", "add feature");
+    const deletedDirs = gitDirs(deletedTree)!;
+    for (const rel of ["HEAD", "index", "logs/HEAD", "refs/heads", "refs/heads/main", "refs/heads/master"]) {
+      const full = path.join(deletedDirs.gitDir, rel);
+      if (existsSync(full)) utimesSync(full, oldTime, oldTime);
+    }
+    for (const rel of ["src", "src/feature", "src/feature/a.ts"]) utimesSync(path.join(deletedTree, rel), oldTime, oldTime);
+    rmSync(path.join(deletedTree, "src/feature"), { recursive: true, force: true });
+    expect(recentActivity(deletedTree, deletedDirs.gitDir, [], new Set(["caches"]), ["src/feature/a.ts"], now, eightHours)).toMatchObject({ path: "src" });
+
+    // If `gitDirs` fails mid-apply, fail closed rather than skipping git-lock and recency checks.
+    const vanishedGit = realpathSync(fixture());
+    let vanishedCalls = 0;
+    output = "";
+    expect(
+      main(
+        [vanishedGit, "--apply", "--json"],
+        vanishedGit,
+        () => {
+          if (++vanishedCalls === 2) rmSync(path.join(vanishedGit, ".git"), { recursive: true, force: true });
+          return [];
+        },
+        text => { output += text; },
+      ),
+    ).toBe(1);
+    expect(JSON.parse(output).repos[0]).toMatchObject({ error: "not cleaned: could not locate git directory" });
+    expect(existsSync(path.join(vanishedGit, ".turbo"))).toBe(true);
+
     // If `git status` fails mid-apply during the --min-age recheck, fail closed rather than treating the repo as clean.
     const corrupt = realpathSync(fixture());
     const corruptDirs = gitDirs(corrupt)!;
@@ -1155,15 +1201,21 @@ describe("space cleanup", () => {
     // Direct classifier checks for positive and negative MCP and Hermes patterns.
     expect(isMcpServer({ pid: 1, ppid: 0, name: "npx", args: "npx -y @modelcontextprotocol/server-filesystem /tmp" })).toBe(true);
     expect(isMcpServer({ pid: 1, ppid: 0, name: "bun", args: "bun --watch packages/mcp-server/src/index.ts" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "bun", args: "bun --filter mcp-server dev" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "bun", args: "bun --filter @acme/mcp-server build" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "bun", args: "bun --cwd packages/mcp-server test" })).toBe(false);
+    expect(isMcpServer({ pid: 1, ppid: 0, name: "mcp-server", args: "npm test packages/mcp-server" })).toBe(false);
     expect(isMcpServer({ pid: 1, ppid: 0, name: "cargo", args: "cargo test -p mcp-server" })).toBe(false);
     expect(isMcpServer({ pid: 1, ppid: 0, name: "node", args: "node /Users/me/mcp-server/dist/index.js" })).toBe(false);
     expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m hermes" })).toBe(true);
     expect(isHarness({ pid: 1, ppid: 0, name: "python3", args: "/Users/me/.hermes/tools/python3 -m http.server --directory dist" })).toBe(false);
 
-    // Pure repository outcome transitions keep terminal scan errors sticky.
+    // Pure repository outcome transitions keep terminal scan errors and cleaned states sticky.
     const err = repoTransition({ status: "ready" }, { type: "scan-error", error: "git status failed" });
     expect(err).toEqual({ status: "error", error: "git status failed" });
     expect(repoTransition(err, { type: "ready" })).toEqual(err);
+    const cleaned = repoTransition({ status: "ready" }, { type: "cleaned", removed: [".turbo"], failed: [] });
+    expect(repoTransition(cleaned, { type: "busy", busyReason: "git index.lock" })).toEqual(cleaned);
     expect(repoTransition({ status: "busy", busyReason: "git index.lock" }, { type: "recent", recent: { path: "dist", ageSeconds: 5 } })).toEqual({
       status: "recent",
       recent: { path: "dist", ageSeconds: 5 },
@@ -1176,8 +1228,10 @@ describe("space cleanup", () => {
     expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild])).toBe(false);
     // Without a spawned child yet, a one-off runner still blocks cache cleanup.
     expect(isInstallingProcess(mcpParent, [mcpParent])).toBe(true);
-    // A one-off runner whose child is a lifecycle shell or another install still blocks.
+    // A one-off runner whose child is a lifecycle shell, fetch helper (git), or another install still blocks.
     expect(isInstallingProcess(mcpParent, [mcpParent, { pid: 12, ppid: 10, name: "sh", args: "sh -c node-gyp rebuild", cwd: "/w" }])).toBe(true);
+    const gitNpx: Proc = { pid: 15, ppid: 1, name: "npx", args: "npx github:owner/repo", cwd: "/w" };
+    expect(isInstallingProcess(gitNpx, [gitNpx, { pid: 16, ppid: 15, name: "git", args: "git clone https://github.com/owner/repo", cwd: "/w" }])).toBe(true);
     expect(isInstallingProcess(mcpParent, [mcpParent, mcpChild, { pid: 13, ppid: 11, name: "bun", args: "bun install", cwd: "/w" }])).toBe(true);
     // A real `bun install` always blocks even if it has spawned a node child.
     const realInstall: Proc = { pid: 20, ppid: 1, name: "bun", args: "bun install --frozen-lockfile", cwd: "/w" };

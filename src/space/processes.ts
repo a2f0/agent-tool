@@ -43,8 +43,10 @@ const MCP_BIN = /^mcp[-_]?server(?:\.[cm]?js|@[^\s]*)?$/i;
 const PACKAGE_RUNNERS = new Set(["npx", "bunx", "pnpx"]);
 const MANAGER_EXEC = new Set(["npm", "npm-cli", "bun", "pnpm", "yarn"]);
 const EXEC_VERBS = new Set(["exec", "x", "dlx"]);
-const MANAGER_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir"]);
+const MANAGER_VALUE_FLAGS = new Set(["-C", "--cwd", "--prefix", "--dir", "-F", "--filter"]);
 const INTERPRETER = /^(?:node|nodejs|bun|deno|python[0-9.]*|ruby|perl)$/;
+/** Zero-argument interpreter flags that may safely precede a script path (fail closed on unknown flags). */
+const INTERPRETER_BOOL_FLAGS = new Set(["--", "--bun", "--no-warnings", "--no-deprecation", "--enable-source-maps", "-I", "-u", "-B", "-S", "-E", "-s"]);
 const HERMES_PYTHON = /^(?:\S*\/)?python[0-9.]*(?:\s+-[A-Za-z]+)*\s+(?:-m\s+hermes[\w.]*(?:\s|$)|-c\s+.*\bhermes_(?:cli|agent)\b|(?:\S*\/)?hermes(?:\.py)?(?:\s|$))/;
 
 /** Whether `proc` is a known coding-agent harness (including Hermes running through Python). */
@@ -54,13 +56,13 @@ export function isHarness(proc: Proc): boolean {
 
 /**
  * Whether `proc` is a long-lived MCP server launcher or binary.
- * Matches only the launched executable, runner package (`npx`/`npm exec`), or
- * interpreter entry script basename — never arbitrary path segments or flags.
+ * Inspects `args` when available (falling back to `name` only when `args` is
+ * empty) and matches only the launched executable, runner package (`npx`/`npm exec`),
+ * or interpreter entry script — failing closed on unknown interpreter flags.
  */
 export function isMcpServer(proc: Proc): boolean {
-  if (MCP_BIN.test(proc.name)) return true;
   const tokens = proc.args.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return false;
+  if (tokens.length === 0) return MCP_BIN.test(proc.name);
   const first = path.basename(tokens[0]!).replace(/^-/, "").replace(/\.(?:c|m)?js$/, "");
   if (MCP_BIN.test(first)) return true;
 
@@ -98,11 +100,11 @@ export function isMcpServer(proc: Proc): boolean {
     return false;
   }
 
-  if (INTERPRETER.test(first) && !tokens.includes("--watch") && !tokens.includes("-w")) {
+  if (INTERPRETER.test(first)) {
     for (let i = 1; i < tokens.length; i++) {
       const token = tokens[i]!;
-      if (token === "--") continue;
-      if (token.startsWith("-")) continue;
+      if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
+      if (token.startsWith("-")) return false;
       return MCP_BIN.test(path.basename(token));
     }
   }

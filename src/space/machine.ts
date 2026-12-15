@@ -59,11 +59,17 @@ const ONE_OFF_RUNNER = new RegExp(
   String.raw`(^|[\s/])((bun|npm|npm-cli|pnpm|yarn)(\.(?:c|m)?js)?${OPTIONS}\s+(x|dlx|exec)|(bunx|npx|pnpx)(\.(?:c|m)?js)?)(\s|$)`,
 );
 
+const INSTALL_HELPERS = new Set(["git", "ssh", "curl", "wget", "tar", "gzip", "unzip", "xz", "bzip2", "zstd", "node-gyp", "make", "cmake", "cc", "clang", "gcc", "xcrun", "xcodebuild"]);
+
+function isInstallHelper(name: string): boolean {
+  return isShell(name) || INSTALL_HELPERS.has(name) || name.startsWith("git-") || /^python[0-9.]*$/.test(name);
+}
+
 /**
  * Whether `proc` is actively writing to or reading a package cache.
  * A one-off runner (`npm exec`, `npx`, `bunx`, `pnpm dlx`) that has already
- * spawned a non-shell child binary (such as a long-lived MCP server) and has
- * no installing descendants has finished using the cache.
+ * spawned a launched target binary (not a shell, git/fetch helper, or build
+ * helper) and has no installing descendants has finished using the cache.
  */
 export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
   if (!INSTALLING.test(proc.args)) return false;
@@ -79,7 +85,7 @@ export function isInstallingProcess(proc: Proc, all: Proc[]): boolean {
     if (INSTALLING.test(child.args)) return true;
     for (const grand of all) if (grand.ppid === child.pid) queue.push(grand);
   }
-  return !children.some(child => !isShell(child.name));
+  return !children.some(child => !isInstallHelper(child.name));
 }
 
 /**

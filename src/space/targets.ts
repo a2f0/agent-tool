@@ -64,16 +64,18 @@ function addArtifactAliases(allowed: Set<string>, parent: string): void {
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      let parsed: { repo?: unknown; aliases?: unknown };
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(readFileSync(path.join(store, entry.name, "repository.json"), "utf8")) as { repo?: unknown; aliases?: unknown };
+        parsed = JSON.parse(readFileSync(path.join(store, entry.name, "repository.json"), "utf8"));
       } catch {
         continue;
       }
+      if (!parsed || typeof parsed !== "object") continue;
+      const owner = parsed as { repo?: unknown; aliases?: unknown };
       const group: string[] = [];
-      if (typeof parsed.repo === "string" && parsed.repo) group.push(`github:${parsed.repo.toLowerCase()}`);
-      if (Array.isArray(parsed.aliases)) {
-        for (const alias of parsed.aliases) if (typeof alias === "string" && alias) group.push(`github:${alias.toLowerCase()}`);
+      if (typeof owner.repo === "string" && owner.repo) group.push(`github:${owner.repo.toLowerCase()}`);
+      if (Array.isArray(owner.aliases)) {
+        for (const alias of owner.aliases) if (typeof alias === "string" && alias) group.push(`github:${alias.toLowerCase()}`);
       }
       if (group.some(key => allowed.has(key))) for (const key of group) allowed.add(key);
     }
@@ -116,7 +118,7 @@ function displayName(root: string, parent: string): string {
  * repository (by `origin` remote and `matrix.json` / rename aliases), matching
  * checkouts inside sibling matrix workspaces, and linked worktrees.
  */
-export function resolveTargets(cwd: string, names: string[], options?: ResolveOptions): { workspace?: string; parent?: string; targets: Target[] } {
+export function resolveTargets(cwd: string, names: string[], options?: ResolveOptions): { workspace?: string; targets: Target[] } {
   const { here, workspace } = workspaceAt(cwd);
   let seed: Target[];
   if (names.length === 0) {
@@ -181,5 +183,5 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
   const targets = [...matched]
     .map(root => ({ name: displayName(root, primaryParent), root }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return { workspace, parent: primaryParent, targets };
+  return { workspace, targets };
 }

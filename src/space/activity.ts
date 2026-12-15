@@ -189,12 +189,21 @@ export function recentActivity(
     const full = path.join(root, rel);
     const hit = checkTreeRecent(full, rel, cutoffMs, nowMs, true);
     if (hit) return hit;
-    // A deleted tracked file has no entry to stat; check its parent directory for a recent deletion.
+    // A deleted file or directory tree has no entry to stat; walk up to the nearest existing ancestor inside `root`.
     if (!existsSync(full)) {
-      const parentRel = path.posix.dirname(rel);
-      const parentFull = parentRel === "." ? root : path.join(root, parentRel);
-      const parentHit = checkTreeRecent(parentFull, parentRel === "." ? "." : parentRel, cutoffMs, nowMs, false);
-      if (parentHit) return parentHit;
+      let ancestorRel = path.posix.dirname(rel);
+      while (true) {
+        const ancestorFull = ancestorRel === "." ? root : path.join(root, ancestorRel);
+        if (existsSync(ancestorFull)) {
+          const ancestorHit = checkTreeRecent(ancestorFull, ancestorRel, cutoffMs, nowMs, false);
+          if (ancestorHit) return ancestorHit;
+          break;
+        }
+        if (ancestorRel === ".") break;
+        const next = path.posix.dirname(ancestorRel);
+        if (next === ancestorRel) break;
+        ancestorRel = next;
+      }
     }
   }
   for (const candidate of selected(candidates, tiers)) {
