@@ -331,17 +331,44 @@ function parseCwds(lsofOutput: string): { cwds: Map<number, string>; unreadable:
 
 const SCOPED_PACKAGE = /^@[^/\s]+\/[^/\s]+$/;
 
+/** The entry script token for an interpreter invocation (`node mcp-server.js`), if any. */
+function interpreterEntry(tokens: string[]): string | undefined {
+  if (tokens.length < 2) return undefined;
+  const first = path.basename(tokens[0]!).replace(/^-/, "");
+  if (!INTERPRETER.test(first)) return undefined;
+  for (let i = 1; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (INTERPRETER_BOOL_FLAGS.has(token)) continue;
+    if (token.startsWith("-")) return undefined;
+    return token;
+  }
+  return undefined;
+}
+
 /**
  * Absolute paths that a command line's path-like arguments (`a/b`, `--flag=./x`, `-C ../dir`) resolve to;
- * without a working directory, only the absolute ones. When `skipScopedPackages` is true (for a quiet
- * MCP launcher whose inherited cwd is ignored), `@scope/pkg` tokens are not treated as relative paths.
+ * without a working directory, only the absolute ones. When `includeLaunchedPaths` is true (for a quiet
+ * MCP process whose inherited cwd is ignored), `@scope/pkg` tokens are skipped as relative paths while
+ * `argv[0]` (when path-like) and any bare interpreter entry script (`node mcp-server.js`) are resolved
+ * against `cwd` so a binary or script running out of build output still marks its repository busy.
  */
-function argumentPaths(args: string, cwd: string | undefined, skipScopedPackages = false): string[] {
+function argumentPaths(args: string, cwd: string | undefined, includeLaunchedPaths = false): string[] {
+  const tokens = args.trim().split(/\s+/).filter(Boolean);
   const paths: string[] = [];
-  for (const token of args.split(/\s+/).slice(1)) {
+  if (tokens.length > 0) {
+    const exe = tokens[0]!;
+    if (cwd === undefined ? path.isAbsolute(exe) : exe.includes("/")) paths.push(path.resolve(cwd ?? "/", exe));
+    if (includeLaunchedPaths) {
+      const entry = interpreterEntry(tokens);
+      if (entry && !SCOPED_PACKAGE.test(entry) && (cwd !== undefined || path.isAbsolute(entry))) {
+        paths.push(path.resolve(cwd ?? "/", entry));
+      }
+    }
+  }
+  for (const token of tokens.slice(1)) {
     const value = token.startsWith("-") && token.includes("=") ? token.slice(token.indexOf("=") + 1) : token;
     if (value === "" || value.startsWith("-")) continue;
-    if (skipScopedPackages && SCOPED_PACKAGE.test(value)) continue;
+    if (includeLaunchedPaths && SCOPED_PACKAGE.test(value)) continue;
     if (cwd === undefined ? path.isAbsolute(value) : value.includes("/") || value === "." || value === "..") paths.push(path.resolve(cwd ?? "/", value));
   }
   return paths;

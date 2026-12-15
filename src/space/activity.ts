@@ -63,6 +63,7 @@ const GIT_LOCKS: ReadonlyArray<readonly [string, string]> = [
   ["rebase-apply", "git rebase in progress"],
   ["CHERRY_PICK_HEAD", "git cherry-pick in progress"],
   ["REVERT_HEAD", "git revert in progress"],
+  ["sequencer", "git cherry-pick or revert in progress"],
   ["BISECT_LOG", "git bisect in progress"],
 ];
 
@@ -80,31 +81,33 @@ export interface BusyProcess {
   readonly cwd: string;
 }
 
-function insideRoot(candidate: string, root: string): boolean {
+function deepestRoot(candidate: string, roots: readonly string[]): string | undefined {
   let resolved = candidate;
   try {
     resolved = realpathSync(candidate);
   } catch {
     resolved = path.resolve(candidate);
   }
-  return resolved === root || resolved.startsWith(`${root}${path.sep}`);
+  const byDepth = roots.toSorted((a, b) => b.length - a.length);
+  return byDepth.find(root => resolved === root || resolved.startsWith(`${root}${path.sep}`));
 }
 
 /**
  * Live or orphaned processes recorded in `<commonDir>/agent-tool/processes/`
- * whose working directory is inside `root`. `loadTable` runs only when the
- * repository actually has matching records.
+ * whose working directory belongs to `root` (as the deepest matching target root).
+ * `loadTable` runs only when the repository actually has matching records.
  */
 export function recordedBusyProcesses(
   root: string,
   commonDir: string,
+  targetRoots: readonly string[] = [root],
   loadTable: () => Map<number, ProcessRow> = processTable,
   self = process.pid,
 ): BusyProcess[] {
   const dir = path.join(commonDir, "agent-tool", "processes");
   if (!existsSync(dir)) return [];
   const { records } = readRecords(dir);
-  const matching = records.filter(record => insideRoot(record.cwd, root));
+  const matching = records.filter(record => deepestRoot(record.cwd, targetRoots) === root);
   if (matching.length === 0) return [];
   const table = loadTable();
   const own = ancestors(table, self);

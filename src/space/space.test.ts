@@ -945,14 +945,41 @@ describe("space cleanup", () => {
     const table = new Map<number, ProcessRow>([
       [77777, { pid: 77777, ppid: 1, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:01 2026", command: "bun run dev" }],
     ]);
-    expect(recordedBusyProcesses(root, dirs.commonDir, () => table)).toEqual([{ pid: 77777, name: "bun", cwd: root }]);
+    expect(recordedBusyProcesses(root, dirs.commonDir, [root], () => table)).toEqual([{ pid: 77777, name: "bun", cwd: root }]);
+    // A recorded process in a nested worktree attributes only to the deepest matching target root, not the parent repository.
+    const nestedWt = path.join(root, ".claude", "worktrees", "x");
+    mkdirSync(nestedWt, { recursive: true });
+    const realNestedWt = realpathSync(nestedWt);
+    saveRecord(procDir, {
+      schemaVersion: 1,
+      id: "ef567890",
+      label: "wt-dev",
+      pid: 77780,
+      started: "Fri Oct 30 21:43:05 2026",
+      command: ["bun", "run", "dev"],
+      cwd: realNestedWt,
+      log: "/tmp/wt-dev.log",
+      startedAt: "2026-10-30T21:43:05.000Z",
+      keep: false,
+    });
+    const nestedTable = new Map<number, ProcessRow>([
+      [77780, { pid: 77780, ppid: 1, pgid: 77780, uid: 501, started: "Fri Oct 30 21:43:05 2026", command: "bun run dev" }],
+    ]);
+    expect(recordedBusyProcesses(root, dirs.commonDir, [root, realNestedWt], () => nestedTable)).toEqual([]);
+    expect(recordedBusyProcesses(realNestedWt, dirs.commonDir, [root, realNestedWt], () => nestedTable)).toEqual([{ pid: 77780, name: "bun", cwd: realNestedWt }]);
+    rmSync(path.join(procDir, "ef567890.json"), { force: true });
+    rmSync(path.join(root, ".claude"), { recursive: true, force: true });
+    // Multi-step cherry-pick/revert sequencer state marks a repository busy even between conflicts.
+    mkdirSync(path.join(dirs.gitDir, "sequencer"), { recursive: true });
+    expect(gitLockReason(dirs.gitDir)).toBe("git cherry-pick or revert in progress");
+    rmSync(path.join(dirs.gitDir, "sequencer"), { recursive: true, force: true });
     // The current process, its ancestors, and pipeline filters in its process group never mark their own repository busy.
     const selfTable = new Map<number, ProcessRow>([
       [77777, { pid: 77777, ppid: 1, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:01 2026", command: "sh -c agent-tool space --apply | tee log" }],
       [77778, { pid: 77778, ppid: 77777, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:02 2026", command: "bun src/index.ts space" }],
       [77779, { pid: 77779, ppid: 77777, pgid: 77777, uid: 501, started: "Fri Oct 30 21:43:02 2026", command: "tee log" }],
     ]);
-    expect(recordedBusyProcesses(root, dirs.commonDir, () => selfTable, 77778)).toEqual([]);
+    expect(recordedBusyProcesses(root, dirs.commonDir, [root], () => selfTable, 77778)).toEqual([]);
 
     output = "";
     expect(main([root, "--apply", "--json"], root, () => [], text => { output += text; }, Date.now, () => table)).toBe(0);
@@ -1214,6 +1241,9 @@ describe("space cleanup", () => {
       // An MCP entry script running out of a target repo's `dist/` still marks that repo busy by its argument path.
       { pid: 800, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-arg-host" },
       { pid: 801, ppid: 800, name: "node", args: "node /w/tools/dist/mcp-server.js", ageSeconds: nineHours, cwd: "/w/mcp-arg-host" },
+      // A direct binary or bare script MCP server running from a target repo's build output also keeps that repo busy.
+      { pid: 802, ppid: 800, name: "mcp-server", args: "/w/tools-bin/target/release/mcp-server", ageSeconds: nineHours, cwd: "/w/mcp-arg-host" },
+      { pid: 803, ppid: 800, name: "node", args: "node mcp-server.js", ageSeconds: nineHours, cwd: "/w/tools-bare/dist" },
       // An MCP server that spawned a non-MCP grandchild (such as a preview server) keeps both its harness and the target repo busy.
       { pid: 810, ppid: 1, name: "agy", args: "agy", ageSeconds: nineHours, cwd: "/w/mcp-spawn-host" },
       { pid: 811, ppid: 810, name: "mcp-server@0.42.0", args: "npm exec @sentry/mcp-server@0.42.0", ageSeconds: nineHours, cwd: "/w/mcp-spawn-host" },
@@ -1239,6 +1269,8 @@ describe("space cleanup", () => {
       "/w/mcp-path",
       "/w/mcp-arg-host",
       "/w/tools",
+      "/w/tools-bin",
+      "/w/tools-bare",
       "/w/mcp-spawn-host",
       "/w/preview-app",
       "/w/mcp-worker-host",
@@ -1259,6 +1291,8 @@ describe("space cleanup", () => {
       "/w/mcp-cargo": [710, 711],
       "/w/mcp-path": [720, 721],
       "/w/tools": [801],
+      "/w/tools-bin": [802],
+      "/w/tools-bare": [803],
       "/w/mcp-spawn-host": [810, 811, 812],
       "/w/preview-app": [813],
       "/w/mcp-worker-host": [820, 821],

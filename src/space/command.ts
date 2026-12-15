@@ -129,18 +129,8 @@ export function parseOptions(argv: string[]): Options {
   let minAgeMs: number | undefined;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    if (arg === "--min-age") {
-      const value = argv[++index];
-      if (!value) throw new Error(`missing value for --min-age\n\n${SPACE_USAGE}`);
-      try {
-        minAgeMs = parseDuration(value);
-      } catch (error) {
-        throw new Error(`${(error as Error).message}\n\n${SPACE_USAGE}`);
-      }
-      continue;
-    }
-    if (arg.startsWith("--min-age=")) {
-      const value = arg.slice("--min-age=".length);
+    if (arg === "--min-age" || arg.startsWith("--min-age=")) {
+      const value = arg === "--min-age" ? argv[++index] : arg.slice("--min-age=".length);
       if (!value) throw new Error(`missing value for --min-age\n\n${SPACE_USAGE}`);
       try {
         minAgeMs = parseDuration(value);
@@ -239,16 +229,12 @@ export function space(
   const before = free(anchor);
   const quietHarnessMinAgeMs = options.minAgeMs !== undefined && !options.tiers.has("deps") ? options.minAgeMs : undefined;
   const procs = listProcesses(discover, options.includeBusy);
-  const busy = busyRoots(
-    procs,
-    targets.map(target => target.root),
-    process.pid,
-    { quietHarnessMinAgeMs },
-  );
+  const targetRoots = targets.map(target => target.root);
+  const busy = busyRoots(procs, targetRoots, process.pid, { quietHarnessMinAgeMs });
 
   const scanTable = lazyTable(loadProcessTable);
   const scanNow = now();
-  const repos: RepoState[] = targets.map(target => scanRepo(target, busy, options, scanTable, scanNow));
+  const repos: RepoState[] = targets.map(target => scanRepo(target, targetRoots, busy, options, scanTable, scanNow));
   const machine = options.machine ? machineItems(procs) : [];
 
   // A repository that could not be scanned was not cleaned: report it as a failure.
@@ -289,6 +275,7 @@ function listProcesses(discover: () => Proc[], includeBusy: boolean): Proc[] {
 /** One repository's candidates, each sized, and the processes/locks/recency holding it back. */
 function scanRepo(
   target: Target,
+  targetRoots: readonly string[],
   busy: Map<string, Proc[]>,
   options: Options,
   loadTable: () => Map<number, ProcessRow>,
@@ -327,7 +314,7 @@ function scanRepo(
   }
 
   if (!options.includeBusy) {
-    const recorded = recordedBusyProcesses(target.root, dirs.commonDir, loadTable);
+    const recorded = recordedBusyProcesses(target.root, dirs.commonDir, targetRoots, loadTable);
     const mergedBusy = mergeBusy(liveBusy, recorded);
     const busyReason = gitLockReason(dirs.gitDir);
     const blocked = busyEvent(mergedBusy, busyReason);
@@ -378,7 +365,7 @@ function cleanRepos(
     if (!options.includeBusy) {
       let mergedBusy: BusyProcess[] | undefined;
       try {
-        const recorded = recordedBusyProcesses(repo.root, dirs.commonDir, lazyTable(loadProcessTable));
+        const recorded = recordedBusyProcesses(repo.root, dirs.commonDir, targetRoots, lazyTable(loadProcessTable));
         mergedBusy = mergeBusy(workersOf(busyRoots(procs, targetRoots, process.pid, { quietHarnessMinAgeMs }).get(repo.root)), recorded);
       } catch (error) {
         repo.outcome = repoTransition(repo.outcome, { type: "apply-error", error: `not cleaned: ${(error as Error).message}` });
