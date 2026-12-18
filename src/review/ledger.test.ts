@@ -495,6 +495,33 @@ describe("review ledger end-to-end recording", () => {
     )!;
     expect(trappedFinished.outcome).toEqual({ status: "failed", reason: "interrupted" });
     expect(trappedFinished.attempts).toHaveLength(1);
+
+    // Pre-spawn interrupt (signal already pending before spawning reviewer) records 0 attempts.
+    const preSpawnModule = path.join(import.meta.dir, "reviewerProcess.ts");
+    const claudeModule = path.join(import.meta.dir, "solicitClaudeCodeReview.ts");
+    const preSpawnOut = path.join(setup.root, "pre-spawn-result.json");
+    const preSpawnScript = [
+      `import { writeFileSync } from "node:fs";`,
+      `import { withReviewInterrupts } from ${JSON.stringify(preSpawnModule)};`,
+      `import { spawnClaudeReview } from ${JSON.stringify(claudeModule)};`,
+      `await withReviewInterrupts(async () => {`,
+      `  process.kill(process.pid, "SIGTERM");`,
+      `  const until = Date.now() + 50; while (Date.now() < until) {}`,
+      `  const attempts: unknown[] = [];`,
+      `  let outcome: unknown = null;`,
+      `  await spawnClaudeReview("prompt", "xhigh", ${JSON.stringify(setup.repo)}, { PATH: ${JSON.stringify(`${setup.bin}:/usr/bin:/bin`)} }, {`,
+      `    onAttempt: (a) => attempts.push(a),`,
+      `    onOutcome: (o) => { outcome = o; },`,
+      `  });`,
+      `  writeFileSync(${JSON.stringify(preSpawnOut)}, JSON.stringify({ attempts, outcome }));`,
+      `});`,
+    ].join("\n");
+    const preSpawn = spawnSync(process.execPath, ["-e", preSpawnScript], { encoding: "utf8", timeout: 15_000 });
+    expect(preSpawn.signal).toBe("SIGTERM");
+    expect(JSON.parse(readFileSync(preSpawnOut, "utf8"))).toEqual({
+      attempts: [],
+      outcome: { status: "failed", reason: "interrupted" },
+    });
   }, 45_000);
 
   test("unwritable ledger prints one stderr warning and leaves stdout and exit code identical", () => {

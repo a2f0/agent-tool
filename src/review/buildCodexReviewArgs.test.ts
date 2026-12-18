@@ -111,7 +111,7 @@ describe("extractCodexJsonEvents", () => {
 
     expect(extractCodexJsonEvents(jsonl)).toEqual({
       actualModel: "gpt-5.4-codex",
-      usage: { inputTokens: 2000, cacheReadTokens: 400, outputTokens: 200 },
+      usage: { inputTokens: 1600, cacheReadTokens: 400, outputTokens: 200 },
       error: "usage_limit_reached",
     });
 

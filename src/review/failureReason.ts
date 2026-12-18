@@ -150,34 +150,27 @@ function boundedTail(text: string): string {
   return encoded.subarray(offset).toString("utf8");
 }
 
-function lastMatchEnd(pattern: RegExp, sample: string): number {
-  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
-  const scanner = new RegExp(pattern.source, flags);
-  let latest = -1;
-  let match: RegExpExecArray | null;
-  while ((match = scanner.exec(sample)) !== null) {
-    latest = match.index + match[0].length;
-    if (match[0].length === 0) scanner.lastIndex += 1;
+function classifyLine(reviewer: ReviewerName, line: string): ReviewFailureReason | null {
+  for (const rule of FAILURE_RULES) {
+    const patterns = [...rule.shared, ...(rule.byReviewer?.[reviewer] ?? [])];
+    if (patterns.some((pattern) => pattern.test(line))) {
+      return rule.reason;
+    }
   }
-  return latest;
+  return null;
 }
 
 function classifyText(reviewer: ReviewerName, text: string): ReviewFailureReason | null {
   const sample = boundedTail(text);
   if (sample.length === 0) return null;
-  let bestReason: ReviewFailureReason | null = null;
-  let bestPosition = -1;
-  for (const rule of FAILURE_RULES) {
-    const patterns = [...rule.shared, ...(rule.byReviewer?.[reviewer] ?? [])];
-    for (const pattern of patterns) {
-      const position = lastMatchEnd(pattern, sample);
-      if (position > bestPosition) {
-        bestPosition = position;
-        bestReason = rule.reason;
-      }
-    }
+  const lines = sample.split("\n");
+  // Prefer the trailing matching line so earlier recovered warnings do not hide the final failure,
+  // while preserving FAILURE_RULES priority (e.g. quota before HTTP 429) within that line.
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const matched = classifyLine(reviewer, lines[i]!);
+    if (matched !== null) return matched;
   }
-  return bestReason;
+  return null;
 }
 
 function looksLikeReviewProse(text: string): boolean {

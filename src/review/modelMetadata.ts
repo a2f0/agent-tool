@@ -55,6 +55,12 @@ export function parseTokenUsage(raw: unknown): ReviewUsage | undefined {
   };
 }
 
+export function sumOptional(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a + b;
+}
+
 /** Sum optional `ReviewUsage` records across multiple turns or attempts. */
 export function sumTokenUsage(
   current: ReviewUsage | undefined,
@@ -62,12 +68,10 @@ export function sumTokenUsage(
 ): ReviewUsage | undefined {
   if (current === undefined) return next;
   if (next === undefined) return current;
-  const add = (a: number | undefined, b: number | undefined) =>
-    a === undefined ? b : b === undefined ? a : a + b;
-  const inputTokens = add(current.inputTokens, next.inputTokens);
-  const outputTokens = add(current.outputTokens, next.outputTokens);
-  const cacheReadTokens = add(current.cacheReadTokens, next.cacheReadTokens);
-  const cacheCreationTokens = add(current.cacheCreationTokens, next.cacheCreationTokens);
+  const inputTokens = sumOptional(current.inputTokens, next.inputTokens);
+  const outputTokens = sumOptional(current.outputTokens, next.outputTokens);
+  const cacheReadTokens = sumOptional(current.cacheReadTokens, next.cacheReadTokens);
+  const cacheCreationTokens = sumOptional(current.cacheCreationTokens, next.cacheCreationTokens);
   return {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),

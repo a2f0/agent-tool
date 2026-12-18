@@ -1,5 +1,5 @@
 import type { ReviewFailureReason } from "./failureReason";
-import { sumTokenUsage } from "./modelMetadata";
+import { sumOptional, sumTokenUsage } from "./modelMetadata";
 import type { ReviewVerdict } from "./reviewOutput";
 import type {
   ReviewAttemptRecord,
@@ -95,12 +95,6 @@ export function createReviewLifecycle(id: string): ReviewLifecycleState {
 
 function assertNever(value: never): never {
   throw new Error(`Unhandled review lifecycle event: ${JSON.stringify(value)}`);
-}
-
-function sumOptional(a: number | undefined, b: number | undefined): number | undefined {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return a + b;
 }
 
 function optionalUsageFields(

@@ -1070,8 +1070,9 @@ Each harness runs with its own read-only protections:
   without changing the verdict gate.
 - **Codex**: an ephemeral session, snapshot-scoped filesystem permissions, no
   inherited environment for model commands, hosted web search disabled,
-  `--json` event capture for token usage/model metadata, and final-message
-  capture (`--output-last-message`).
+  `--json` event capture for token usage/model metadata (with cached tokens
+  subtracted from `inputTokens` to match Claude's uncached-input semantics), and
+  final-message capture (`--output-last-message`).
 - **OpenCode**: a private `--standalone` server rather than the shared
   background service, which would never see the review's configuration; an
   empty directory as its working directory, `PWD`, and config directory, so

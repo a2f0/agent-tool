@@ -122,8 +122,19 @@ export function extractCodexJsonEvents(stdout: string): {
     if (!isRecord(parsed)) continue;
     const model = validModelId("codex", parsed.model);
     if (model !== null) actualModel = model;
-    const turnUsage = parseTokenUsage(parsed.usage);
-    if (turnUsage !== undefined) usage = sumTokenUsage(usage, turnUsage);
+    const rawUsage = parseTokenUsage(parsed.usage);
+    if (rawUsage !== undefined) {
+      // OpenAI/Codex reports `input_tokens` inclusive of `cached_input_tokens`; normalize to
+      // uncached input tokens so `inputTokens` matches Claude's ledger semantics.
+      const normalizedUsage: ReviewUsage =
+        rawUsage.inputTokens !== undefined && rawUsage.cacheReadTokens !== undefined
+          ? {
+              ...rawUsage,
+              inputTokens: Math.max(0, rawUsage.inputTokens - rawUsage.cacheReadTokens),
+            }
+          : rawUsage;
+      usage = sumTokenUsage(usage, normalizedUsage);
+    }
     if (parsed.type === "error" || parsed.type === "turn.failed") {
       const nested = isRecord(parsed.error) ? parsed.error : null;
       const message =
@@ -210,6 +221,9 @@ export async function spawnCodexReview(
           actualModel: events.actualModel,
           ...(events.usage !== undefined ? { usage: events.usage } : {}),
         };
+        if (exitCode !== 0 && events.error) {
+          process.stderr.write(`codex review error: ${events.error}\n`);
+        }
         return {
           exitCode,
           review: readLastMessage(lastMessageFile),

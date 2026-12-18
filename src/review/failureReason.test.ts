@@ -112,10 +112,14 @@ describe("classifyReviewerFailure", () => {
     expect(
       classifyReviewerFailure("claude", {}, { stdoutText: "\x1b[31mCredit balance too low\x1b[0m\n" }),
     ).toBe("quota");
-    // Earlier recovered line does not beat a trailing final failure in the tail.
+    // Earlier recovered line does not beat a trailing final failure in the tail,
+    // while rule priority (quota over HTTP 429) holds within the same line.
     expect(
       classifyReviewerFailure("claude", {}, { stderrText: "warn: token expired, retrying\nHTTP 503 Service Unavailable\n" }),
     ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("codex", {}, { stderrText: "insufficient_quota (HTTP 429)\n" }),
+    ).toBe("quota");
     // Long review prose on stdout is not misclassified as an error when an unrelated crash occurs.
     expect(
       classifyReviewerFailure(

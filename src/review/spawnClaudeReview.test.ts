@@ -139,12 +139,10 @@ describe("extractClaudeJsonResult", () => {
     });
 
     expect(extractClaudeJsonResult(payload)).toEqual({
-      parsedJson: true,
-      isError: false,
+      status: "success",
       subtype: "success",
       apiErrorStatus: null,
       review: "## Review\n\nLooks clean.\n\nVERDICT: CLEAN\n",
-      errorText: null,
       actualModel: "claude-opus-5-5",
       usage: {
         inputTokens: 2,
@@ -156,22 +154,30 @@ describe("extractClaudeJsonResult", () => {
     });
   });
 
-  test("picks the primary model from multi-key modelUsage by highest cost then output tokens", () => {
-    const payload = JSON.stringify({
-      type: "result",
-      subtype: "success",
-      is_error: false,
-      result: "VERDICT: CLEAN\n",
-      modelUsage: {
-        "claude-haiku-4-5": { inputTokens: 500, outputTokens: 20, costUSD: 0.001 },
-        "claude-opus-5-5": { inputTokens: 1000, outputTokens: 300, costUSD: 0.045, canonicalModel: "claude-opus-5-5" },
+  test("picks the primary model from multi-key modelUsage and supports JSON array output", () => {
+    const payload = JSON.stringify([
+      { type: "system", subtype: "init" },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "VERDICT: CLEAN\n",
+        modelUsage: {
+          "claude-haiku-4-5": { inputTokens: 500, outputTokens: 20, costUSD: 0.001 },
+          "claude-opus-5-5": { inputTokens: 1000, outputTokens: 300, costUSD: 0.045, canonicalModel: "claude-opus-5-5" },
+        },
       },
-    });
+    ]);
 
-    expect(extractClaudeJsonResult(payload).actualModel).toBe("claude-opus-5-5");
+    const parsed = extractClaudeJsonResult(payload);
+    expect(parsed.status).toBe("success");
+    if (parsed.status === "success") {
+      expect(parsed.actualModel).toBe("claude-opus-5-5");
+      expect(parsed.review).toBe("VERDICT: CLEAN\n");
+    }
   });
 
-  test("captures structured errors and rejects non-JSON output", () => {
+  test("captures structured errors (including errors[] fallback) and rejects non-JSON output", () => {
     const errorPayload = JSON.stringify({
       type: "result",
       subtype: "error_during_execution",
@@ -181,24 +187,30 @@ describe("extractClaudeJsonResult", () => {
       total_cost_usd: 0,
     });
     expect(extractClaudeJsonResult(errorPayload)).toEqual({
-      parsedJson: true,
-      isError: true,
+      status: "error",
       subtype: "error_during_execution",
       apiErrorStatus: 429,
-      review: "",
       errorText: "Credit balance is too low",
       actualModel: null,
       costUsd: 0,
     });
 
-    expect(extractClaudeJsonResult("plain text without json\n")).toEqual({
-      parsedJson: false,
-      isError: false,
-      subtype: null,
+    const errorsArrayPayload = JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["OAuth token has expired", "Please run claude login"],
+    });
+    expect(extractClaudeJsonResult(errorsArrayPayload)).toEqual({
+      status: "error",
+      subtype: "error_during_execution",
       apiErrorStatus: null,
-      review: "",
-      errorText: null,
+      errorText: "OAuth token has expired\nPlease run claude login",
       actualModel: null,
+    });
+
+    expect(extractClaudeJsonResult("plain text without json\n")).toEqual({
+      status: "unparsed",
     });
   });
 });
@@ -272,7 +284,7 @@ describe("spawnClaudeReview", () => {
     expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
   });
 
-  test("passes through a nonzero plain-text crash without second-guessing it", async () => {
+  test("passes through a nonzero plain-text crash and relays parsed review on nonzero exit", async () => {
     stubClaudeRaw("Credit balance too low\n", 2);
 
     const outcomes: ReviewOutcome[] = [];
@@ -282,6 +294,10 @@ describe("spawnClaudeReview", () => {
       }),
     ).toBe(2);
     expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
+
+    // If Claude printed a successful JSON review but then exited nonzero, preserve the exit code.
+    stubClaude("Finished before crashing\nVERDICT: CLEAN\n", 3);
+    expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(3);
   });
 
   test("reports failure when the CLI is missing entirely", async () => {
