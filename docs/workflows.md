@@ -1190,13 +1190,17 @@ optional file, `${AGENT_TOOL_TELEMETRY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/age
 ```
 
 Raw credentials in `telemetry.json`, non-HTTPS endpoints (outside loopback test
-endpoints), and credential env var names outside the `AGENT_TOOL_REVIEWS_*`
-prefix are rejected. Credentials resolve from environment variables first, then
-`credentials.envFile` (plain `KEY=VALUE` lines parsed without a shell). When
-`telemetry.json` is absent or `reviews.enabled` is `false`, `reviews sync` is a
-zero-exit no-op. Each upload serializes the validated event record (dropping
-unknown fields) using cancellable SigV4 `fetch` requests, unaffected by ambient
-`AWS_SESSION_TOKEN` or `S3_SESSION_TOKEN` variables.
+endpoints), credential env var names outside the `AGENT_TOOL_REVIEWS_*` prefix,
+and telemetry configs, credential env files, or ledger directories resolving
+inside the invoking or `--repo` Git checkout are rejected. Credentials resolve
+from environment variables first, then `credentials.envFile` (plain `KEY=VALUE`
+lines parsed without a shell). When `telemetry.json` is absent or
+`reviews.enabled` is `false`, `reviews sync` is a zero-exit no-op. Each upload
+serializes the validated event record (dropping unknown fields) with
+`If-None-Match: *` write-once semantics (HTTP 412 is recorded as already synced
+without overwriting remote objects) using cancellable SigV4 `fetch` requests
+(capped at 30 seconds per request), unaffected by ambient `AWS_SESSION_TOKEN` or
+`S3_SESSION_TOKEN` variables.
 
 Incremental sync tracks uploaded event paths in `<ledgerDir>/synced.json`
 (`0600`), keyed to the active `(bucket, endpoint, prefix)`, so steady-state

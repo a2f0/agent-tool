@@ -17,6 +17,7 @@ import { isRecord } from "./modelMetadata";
 import { type SkippedLedgerFile, walkReviewLedgerFiles } from "./readLedger";
 import { S3HttpError, s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
 import {
+  assertOutsideCheckouts,
   findGitCheckoutDir,
   loadTelemetryConfig,
   resolveSyncCredentials,
@@ -250,13 +251,25 @@ async function listRemoteEventKeys(
   deadlineMs: number,
 ): Promise<Set<string>> {
   const keys = new Set<string>();
+  const seenTokens = new Set<string>();
   let continuationToken: string | undefined;
   do {
     const page = await runWithDeadline(deadlineMs, (signal) =>
       s3ListObjectsV2(client, remotePrefixFor(prefix), continuationToken, signal),
     );
     for (const key of page.keys) keys.add(key);
-    continuationToken = page.isTruncated ? page.nextContinuationToken : undefined;
+    if (page.isTruncated) {
+      if (!page.nextContinuationToken) {
+        throw new Error("S3 ListObjectsV2 returned IsTruncated=true without NextContinuationToken.");
+      }
+      if (seenTokens.has(page.nextContinuationToken)) {
+        throw new Error("S3 ListObjectsV2 repeated a continuation token.");
+      }
+      seenTokens.add(page.nextContinuationToken);
+      continuationToken = page.nextContinuationToken;
+    } else {
+      continuationToken = undefined;
+    }
   } while (continuationToken);
   return keys;
 }
@@ -277,6 +290,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
 
   const config = loaded.reviews;
   const ledgerDir = options.ledgerDir ?? reviewLedgerDir(env);
+  assertOutsideCheckouts(ledgerDir, blockedCheckoutDirs, "review ledger directory");
   const full = options.full ?? false;
   const dryRun = options.dryRun ?? false;
   const deadlineMs =
@@ -304,30 +318,31 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     try {
       remoteKeys = await listRemoteEventKeys(client!, config.prefix, deadlineMs);
     } catch (error) {
-      if (error instanceof SyncTimeoutError || isAuthError(error)) {
-        const stopReason: SyncStopReason = isAuthError(error) ? "auth" : "timeout";
-        return {
-          status: "partial",
-          dryRun,
-          full,
-          configPath: loaded.path,
-          ledgerDir,
-          bucket: config.bucket,
-          prefix: config.prefix,
-          totalLocal: files.length,
-          alreadySynced: 0,
-          pending: files.length,
-          uploaded: 0,
-          failed: stopReason === "auth" ? 1 : 0,
-          stopReason,
-          skipped,
-          errors:
-            stopReason === "auth"
-              ? [`list: ${error instanceof Error ? error.message : String(error)}`]
-              : [],
-        };
-      }
-      throw error;
+      const stopReason: SyncStopReason = isAuthError(error)
+        ? "auth"
+        : error instanceof SyncTimeoutError
+          ? "timeout"
+          : "none";
+      const isTimeout = stopReason === "timeout";
+      return {
+        status: "partial",
+        dryRun,
+        full,
+        configPath: loaded.path,
+        ledgerDir,
+        bucket: config.bucket,
+        prefix: config.prefix,
+        totalLocal: files.length,
+        alreadySynced: 0,
+        pending: files.length,
+        uploaded: 0,
+        failed: isTimeout ? 0 : 1,
+        stopReason,
+        skipped,
+        errors: isTimeout
+          ? []
+          : [`list: ${error instanceof Error ? error.message : String(error)}`],
+      };
     }
     alreadySyncedKeys = new Set(
       files.filter((f) => remoteKeys.has(f.remoteKey)).map((f) => f.relPath),
@@ -459,11 +474,15 @@ export async function syncReviewsBestEffort(
       timeoutMs: loaded.reviews.postMergeTimeoutMs,
     });
     if (result.status === "partial") {
+      const timeoutLabel =
+        loaded.reviews.postMergeTimeoutMs > DEFAULT_REQUEST_TIMEOUT_MS
+          ? `${loaded.reviews.postMergeTimeoutMs}ms (${DEFAULT_REQUEST_TIMEOUT_MS}ms per-request limit)`
+          : `${loaded.reviews.postMergeTimeoutMs}ms`;
       const detail =
         result.stopReason === "auth"
           ? `authentication failed (${result.errors[0] ?? "401/403"})`
           : result.stopReason === "timeout"
-            ? `timed out after ${loaded.reviews.postMergeTimeoutMs}ms (${result.uploaded}/${result.pending} uploaded)`
+            ? `timed out after ${timeoutLabel} (${result.uploaded}/${result.pending} uploaded)`
             : `${result.failed} upload(s) failed`;
       try {
         writeSync(2, `agent-tool reviews sync warning: ${safeWarningLine(detail)}\n`);

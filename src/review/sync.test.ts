@@ -136,6 +136,8 @@ interface MockS3Options {
   readonly putDelayMs?: number;
   readonly failPutKeys?: ReadonlySet<string>;
   readonly authErrorStatus?: 401 | 403;
+  readonly listErrorStatus?: number;
+  readonly badListMode?: "missing-token" | "repeat-token";
   readonly redirectTo?: string;
 }
 
@@ -144,6 +146,7 @@ interface MockS3 {
   readonly objects: Map<string, string>;
   readonly seenAuthHeaders: string[];
   readonly seenSecurityTokens: Array<string | null>;
+  readonly seenIfNoneMatch: Array<string | null>;
   putCalls: string[];
   listCalls: number;
 }
@@ -153,6 +156,7 @@ function startMockS3(options: MockS3Options): MockS3 {
   const putCalls: string[] = [];
   const seenAuthHeaders: string[] = [];
   const seenSecurityTokens: Array<string | null> = [];
+  const seenIfNoneMatch: Array<string | null> = [];
   let listCalls = 0;
   const pageSize = options.pageSize ?? 1000;
 
@@ -185,6 +189,8 @@ function startMockS3(options: MockS3Options): MockS3 {
       if (req.method === "PUT") {
         if (options.putDelayMs) await Bun.sleep(options.putDelayMs);
         putCalls.push(key);
+        const ifNoneMatch = req.headers.get("if-none-match");
+        seenIfNoneMatch.push(ifNoneMatch);
         const body = await req.text();
         if (req.headers.get("x-amz-content-sha256") !== sha256Hex(body)) {
           return new Response("XAmzContentSHA256Mismatch", { status: 400 });
@@ -192,12 +198,30 @@ function startMockS3(options: MockS3Options): MockS3 {
         if (options.failPutKeys?.has(key)) {
           return new Response("InternalError", { status: 500 });
         }
+        if (ifNoneMatch === "*" && objects.has(key)) {
+          return new Response("PreconditionFailed", { status: 412 });
+        }
         objects.set(key, body);
         return new Response(null, { status: 200, headers: { ETag: '"mock-etag"' } });
       }
 
       if (req.method === "GET" && url.searchParams.get("list-type") === "2") {
         listCalls += 1;
+        if (options.listErrorStatus) {
+          return new Response("ListError", { status: options.listErrorStatus });
+        }
+        if (options.badListMode === "missing-token") {
+          return new Response(
+            `<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>`,
+            { status: 200, headers: { "Content-Type": "application/xml" } },
+          );
+        }
+        if (options.badListMode === "repeat-token") {
+          return new Response(
+            `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>stuck</NextContinuationToken></ListBucketResult>`,
+            { status: 200, headers: { "Content-Type": "application/xml" } },
+          );
+        }
         const prefix = url.searchParams.get("prefix") ?? "";
         const token = url.searchParams.get("continuation-token");
         const start = token ? Number(token) : 0;
@@ -233,6 +257,7 @@ function startMockS3(options: MockS3Options): MockS3 {
     objects,
     seenAuthHeaders,
     seenSecurityTokens,
+    seenIfNoneMatch,
     putCalls,
     get listCalls() {
       return listCalls;
@@ -496,7 +521,16 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   expect(first.alreadySynced).toBe(0);
   expect(mock.seenAuthHeaders).toHaveLength(3);
   expect(mock.seenSecurityTokens.every((t) => t === null)).toBe(true);
+  expect(mock.seenIfNoneMatch).toEqual(["*", "*", "*"]);
   expect(mock.objects.size).toBe(3);
+
+  // Removing synced.json and re-syncing sends If-None-Match: *, receives 412,
+  // preserves the original remote payload, and records the keys as synced.
+  const originalBody = mock.objects.get("reviews/v1/events/2026-12-18/run-1.started.json");
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const idempotent = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(idempotent.status).toBe("synced");
+  expect(mock.objects.get("reviews/v1/events/2026-12-18/run-1.started.json")).toBe(originalBody);
   expect([...mock.objects.keys()].sort()).toEqual([
     "reviews/v1/events/2026-12-18/carry-1.carried.json",
     "reviews/v1/events/2026-12-18/run-1.finished.json",
@@ -846,6 +880,76 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   expect(crossRepo.status).toBe(1);
   expect(crossRepo.stderr).toContain("inside the repository checkout");
   expect(attackMock.putCalls).toHaveLength(0);
+
+  // A ledger directory resolving inside a blocked checkout is also refused even with a valid external config.
+  const validOutsideCfg = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: attackMock.endpoint },
+  }, "valid-outside.json");
+  const forgedLedger = path.join(attackA, "forged-ledger");
+  writeEvent(forgedLedger, makeCarried({ id: "forged-1" }));
+  const ledgerInRepo = await runCli(["reviews", "sync", "--json"], attackA, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: forgedLedger,
+    AGENT_TOOL_TELEMETRY_CONFIG: validOutsideCfg,
+  });
+  expect(ledgerInRepo.status).toBe(1);
+  expect(ledgerInRepo.stderr).toContain("inside the repository checkout");
+  expect(attackMock.putCalls).toHaveLength(0);
+
+  // --full list 5xx, missing continuation token, and repeated token all return status "partial" instead of throwing/looping.
+  for (const [name, opts, needle] of [
+    ["list-500", { bucket: "reviews-bucket", listErrorStatus: 500 }, "HTTP 500"],
+    ["missing-tok", { bucket: "reviews-bucket", badListMode: "missing-token" as const }, "without NextContinuationToken"],
+    ["repeat-tok", { bucket: "reviews-bucket", badListMode: "repeat-token" as const }, "repeated a continuation token"],
+  ] as const) {
+    const badListMock = startMockS3(opts);
+    const badListCfg = writeTelemetryConfig(dir, {
+      schemaVersion: 1,
+      reviews: { enabled: true, bucket: "reviews-bucket", endpoint: badListMock.endpoint },
+    }, `${name}.json`);
+    const listRes = await syncReviews({ full: true, ledgerDir, configPath: badListCfg, env: TEST_CREDS_ENV });
+    expect(listRes.status).toBe("partial");
+    if (listRes.status === "partial") {
+      expect(listRes.errors[0]).toContain(needle);
+    }
+  }
+
+  // Plain-text CLI output covers disabled, --dry-run, synced, --full, and partial paths.
+  const textDisabled = await runCli(["reviews", "sync"], dir, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
+  });
+  expect(textDisabled.status).toBe(0);
+  expect(textDisabled.stdout).toContain("Review sync disabled");
+
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const textDry = await runCli(["reviews", "sync", "--dry-run"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
+  });
+  expect(textDry.status).toBe(0);
+  expect(textDry.stdout).toContain("Review sync (dry-run):");
+  expect(textDry.stdout).toContain("1 pending");
+
+  const textFull = await runCli(["reviews", "sync", "--full"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
+  });
+  expect(textFull.status).toBe(0);
+  expect(textFull.stdout).toContain("Review sync (full):");
+  expect(textFull.stdout).toContain("Result: 0 uploaded, 0 failed");
+
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const textPartial = await runCli(["reviews", "sync"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "fail.json",
+  });
+  expect(textPartial.status).toBe(1);
+  expect(textPartial.stdout).toContain("Upload errors (1):");
 
   // Overflowing --timeout values are rejected instead of wrapping 32-bit timers.
   const badTimeout = await runCli(["reviews", "sync", "--timeout", "9999999999"], dir, {

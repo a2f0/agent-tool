@@ -238,12 +238,19 @@ export function findGitCheckoutDir(startDir: string): string | undefined {
   }
 }
 
-function assertOutsideCheckouts(
-  realFilePath: string,
+/** Refuse `targetPath` when it resolves inside any blocked repository checkout. */
+export function assertOutsideCheckouts(
+  targetPath: string,
   checkoutDirs: readonly string[] | undefined,
   label: string,
 ): void {
   if (!checkoutDirs?.length) return;
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(targetPath);
+  } catch {
+    realTarget = path.resolve(targetPath);
+  }
   for (const checkoutDir of checkoutDirs) {
     let realCheckout: string;
     try {
@@ -251,13 +258,13 @@ function assertOutsideCheckouts(
     } catch {
       realCheckout = path.resolve(checkoutDir);
     }
-    const rel = path.relative(realCheckout, realFilePath);
+    const rel = path.relative(realCheckout, realTarget);
     if (
       rel === "" ||
       (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
     ) {
       throw new Error(
-        `Refusing ${label} inside the repository checkout ('${realFilePath}'); telemetry configuration must live outside the repository.`,
+        `Refusing ${label} inside the repository checkout ('${realTarget}'); telemetry configuration and ledger data must live outside the repository.`,
       );
     }
   }

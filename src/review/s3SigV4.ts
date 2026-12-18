@@ -70,6 +70,7 @@ export function buildSignedRequest(
   body: string,
   contentType?: string,
   now: Date = new Date(),
+  extraHeaders: ReadonlyArray<readonly [string, string]> = [],
 ): { readonly url: string; readonly headers: Record<string, string> } {
   const base = new URL(config.endpoint);
   const decodedBasePath = decodeURIComponent(base.pathname).replace(/\/+$/, "");
@@ -81,6 +82,7 @@ export function buildSignedRequest(
 
   const signedEntries: Array<[string, string]> = [
     ...(contentType ? ([["content-type", contentType]] as Array<[string, string]>) : []),
+    ...extraHeaders.map(([k, v]) => [k.toLowerCase(), v.trim()] as [string, string]),
     ["host", base.host],
     ["x-amz-content-sha256", payloadHash],
     ["x-amz-date", amzDate],
@@ -114,6 +116,7 @@ export function buildSignedRequest(
 
   const headers: Record<string, string> = {
     ...(contentType ? { "Content-Type": contentType } : {}),
+    ...Object.fromEntries(extraHeaders),
     "x-amz-content-sha256": payloadHash,
     "x-amz-date": amzDate,
     Authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
@@ -152,14 +155,27 @@ function parseListBucketXml(xml: string): S3ListPage {
   return { keys, isTruncated, nextContinuationToken };
 }
 
-/** Upload one JSON object to an S3-compatible bucket using explicit SigV4 signing and cancellable `fetch`. */
+/**
+ * Upload one immutable JSON object to an S3-compatible bucket using explicit
+ * SigV4 signing, `If-None-Match: *` write-once semantics, and cancellable `fetch`.
+ * Returns `"exists"` on HTTP 412 (object already written remotely).
+ */
 export async function s3PutObject(
   config: S3RequestConfig,
   key: string,
   body: string,
   signal?: AbortSignal,
-): Promise<void> {
-  const { url, headers } = buildSignedRequest(config, "PUT", key, [], body, "application/json");
+): Promise<"uploaded" | "exists"> {
+  const { url, headers } = buildSignedRequest(
+    config,
+    "PUT",
+    key,
+    [],
+    body,
+    "application/json",
+    undefined,
+    [["If-None-Match", "*"]],
+  );
   const response = await fetch(url, {
     method: "PUT",
     headers,
@@ -168,10 +184,15 @@ export async function s3PutObject(
     tls: { rejectUnauthorized: true },
     signal,
   } as RequestInit);
+  if (response.status === 412) {
+    await response.body?.cancel().catch(() => {});
+    return "exists";
+  }
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
     throw new S3HttpError(response.status, detail);
   }
+  return "uploaded";
 }
 
 /** List object keys via S3 ListObjectsV2 using explicit SigV4 signing and cancellable `fetch`. */
