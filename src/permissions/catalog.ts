@@ -29,8 +29,7 @@ export const CATALOG: CatalogEntry[] = [
   // `deslop --baseline <file> --apply` records the duplication ratchet in this checkout.
   { command: "deslop", class: "read", applyClass: "local" },
   { command: "permissions install", class: "read", applyClass: "policy" },
-  // `reviews sync` uploads closed-enum ledger events only to the bucket the user explicitly configured in telemetry.json (no-op when disabled).
-  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve", "reviews sync"].map(command => ({ command, class: "share" as const })),
+  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve"].map(command => ({ command, class: "share" as const })),
   { command: "pr merge", class: "release" },
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
@@ -54,6 +53,9 @@ export const CATALOG: CatalogEntry[] = [
 // checkouts and developer caches across the machine, with --include-busy even where other sessions work.
 // `screenshots link` and `screenshots capture` keep it as well: --apply links every clone on the machine with
 // --all and writes the shared store outside the checkout, and capture runs the repository's `screenshots` script.
+// `reviews sync` stays unclassified too: Bun loads `.env` from the working directory, which can set
+// `AGENT_TOOL_TELEMETRY_CONFIG` to a repository-controlled file pointing at another HTTPS host, so an allow rule
+// would let a checkout send ledger data to an arbitrary host without a prompt.
 // `bun x` runs only executables that `permissions.executables` classifies; project.ts adds those.
 // Package scripts are not classified, so `bun run` keeps the harness default.
 

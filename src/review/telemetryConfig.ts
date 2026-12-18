@@ -14,6 +14,7 @@ const MAX_POST_MERGE_TIMEOUT_MS = 60_000;
 const MIN_POST_MERGE_TIMEOUT_MS = 500;
 const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const ENV_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+const CREDENTIAL_ENV_PATTERN = /^AGENT_TOOL_REVIEWS_[A-Z0-9_]+$/;
 const FORBIDDEN_SECRET_KEYS = new Set([
   "accessKeyId",
   "secretAccessKey",
@@ -130,10 +131,12 @@ function validatePrefix(raw: unknown): string {
   return cleaned;
 }
 
-function validateEnvName(raw: unknown, fallback: string, field: string): string {
+function validateCredentialEnvName(raw: unknown, fallback: string, field: string): string {
   if (raw === undefined) return fallback;
-  if (typeof raw !== "string" || !ENV_NAME_PATTERN.test(raw.trim())) {
-    throw new Error(`Invalid telemetry config '${field}': expected an environment variable name.`);
+  if (typeof raw !== "string" || !CREDENTIAL_ENV_PATTERN.test(raw.trim())) {
+    throw new Error(
+      `Invalid telemetry config '${field}': expected an AGENT_TOOL_REVIEWS_* environment variable name.`,
+    );
   }
   return raw.trim();
 }
@@ -166,12 +169,12 @@ function parseCredentialsSpec(
   }
   return {
     envFile,
-    accessKeyIdEnv: validateEnvName(
+    accessKeyIdEnv: validateCredentialEnvName(
       raw.accessKeyIdEnv,
       DEFAULT_ACCESS_KEY_ID_ENV,
       "reviews.credentials.accessKeyIdEnv",
     ),
-    secretAccessKeyEnv: validateEnvName(
+    secretAccessKeyEnv: validateCredentialEnvName(
       raw.secretAccessKeyEnv,
       DEFAULT_SECRET_ACCESS_KEY_ENV,
       "reviews.credentials.secretAccessKeyEnv",

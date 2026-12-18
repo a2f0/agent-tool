@@ -1,11 +1,8 @@
-import { S3Client } from "bun";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
-  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -16,7 +13,8 @@ import path from "node:path";
 import { assertNoLinks, readRegularFile } from "../system/files";
 import { reviewLedgerDir } from "./ledger";
 import { isRecord } from "./modelMetadata";
-import { parseReviewEvent, type SkippedLedgerFile } from "./readLedger";
+import { type SkippedLedgerFile, walkReviewLedgerFiles } from "./readLedger";
+import { s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
 import {
   loadTelemetryConfig,
   resolveSyncCredentials,
@@ -25,8 +23,6 @@ import {
 } from "./telemetryConfig";
 
 export const SYNC_INDEX_SCHEMA_VERSION = 1 as const;
-const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const MAX_EVENT_BYTES = 1024 * 1024;
 const SYNC_INDEX_FILE = "synced.json";
 const UPLOAD_CONCURRENCY = 8;
 
@@ -58,7 +54,7 @@ export type SyncReviewsResult =
       readonly reason: string;
     }
   | {
-      readonly status: "synced" | "partial";
+      readonly status: "preview" | "synced" | "partial";
       readonly dryRun: boolean;
       readonly full: boolean;
       readonly configPath: string;
@@ -93,79 +89,21 @@ function remotePrefixFor(prefix: string): string {
   return prefix ? `${prefix}/v1/events/` : "v1/events/";
 }
 
-/** Collect every valid local v1 event file eligible for upload. */
+/**
+ * Collect every valid local v1 event file eligible for upload, serializing the
+ * validated `ReviewLedgerEvent` rather than raw file bytes so extra fields are dropped.
+ */
 export function scanLocalEventFiles(
   ledgerDir: string,
   prefix: string,
-): { files: LocalEventFile[]; skipped: SkippedLedgerFile[] } {
-  const files: LocalEventFile[] = [];
-  const skipped: SkippedLedgerFile[] = [];
-  const v1 = path.join(ledgerDir, "v1");
-  if (!existsSync(v1)) return { files, skipped };
-
-  let dateEntries: string[];
-  try {
-    assertNoLinks(ledgerDir, v1);
-    if (!lstatSync(v1).isDirectory()) {
-      return { files, skipped: [{ file: "v1", reason: "Not a directory." }] };
-    }
-    dateEntries = readdirSync(v1).sort();
-  } catch (error) {
-    return {
-      files,
-      skipped: [{ file: "v1", reason: error instanceof Error ? error.message : String(error) }],
-    };
-  }
-
-  for (const dateName of dateEntries) {
-    if (!DATE_DIR_PATTERN.test(dateName)) continue;
-    const dateRel = path.join("v1", dateName);
-    const dateFull = path.join(v1, dateName);
-    let names: string[];
-    try {
-      assertNoLinks(ledgerDir, dateFull);
-      if (!lstatSync(dateFull).isDirectory()) {
-        skipped.push({ file: dateRel, reason: "Expected a date directory." });
-        continue;
-      }
-      names = readdirSync(dateFull).sort();
-    } catch (error) {
-      skipped.push({ file: dateRel, reason: error instanceof Error ? error.message : String(error) });
-      continue;
-    }
-
-    for (const fileName of names) {
-      if (!fileName.endsWith(".json")) continue;
-      const rel = path.join(dateRel, fileName);
-      const full = path.join(dateFull, fileName);
-      try {
-        assertNoLinks(ledgerDir, full);
-        const stat = lstatSync(full);
-        if (!stat.isFile()) {
-          skipped.push({ file: rel, reason: "Not a regular file." });
-          continue;
-        }
-        if (stat.size > MAX_EVENT_BYTES) {
-          skipped.push({ file: rel, reason: `Exceeds ${MAX_EVENT_BYTES} byte limit.` });
-          continue;
-        }
-        const read = readRegularFile(full);
-        if (read.status !== "file") {
-          skipped.push({ file: rel, reason: "Unreadable or irregular file." });
-          continue;
-        }
-        parseReviewEvent(read.contents);
-        files.push({
-          relPath: rel,
-          remoteKey: remoteKeyFor(prefix, dateName, fileName),
-          contents: read.contents,
-        });
-      } catch (error) {
-        skipped.push({ file: rel, reason: error instanceof Error ? error.message : String(error) });
-      }
-    }
-  }
-  return { files, skipped };
+): { files: LocalEventFile[]; skipped: readonly SkippedLedgerFile[] } {
+  const walked = walkReviewLedgerFiles(ledgerDir);
+  const files = walked.entries.map((entry) => ({
+    relPath: entry.relPath,
+    remoteKey: remoteKeyFor(prefix, entry.dateName, entry.fileName),
+    contents: `${JSON.stringify(entry.event)}\n`,
+  }));
+  return { files, skipped: walked.skipped };
 }
 
 function emptyIndex(config: ReviewsSyncConfig): SyncedLedgerIndex {
@@ -235,43 +173,40 @@ function writeSyncIndex(ledgerDir: string, index: SyncedLedgerIndex): void {
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, remainingMs: number): Promise<T> {
-  if (!Number.isFinite(remainingMs)) return promise;
-  if (remainingMs <= 0) return Promise.reject(new SyncTimeoutError());
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new SyncTimeoutError()), remainingMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
+async function runWithDeadline<T>(
+  deadlineMs: number,
+  action: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const remaining = deadlineMs - Date.now();
+  if (Number.isFinite(deadlineMs) && remaining <= 0) {
+    throw new SyncTimeoutError();
+  }
+  const timer = Number.isFinite(deadlineMs)
+    ? setTimeout(() => controller.abort(new SyncTimeoutError()), remaining)
+    : undefined;
+  try {
+    return await action(controller.signal);
+  } catch (error) {
+    if (controller.signal.aborted) throw new SyncTimeoutError();
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function listRemoteEventKeys(
-  client: S3Client,
+  client: S3RequestConfig,
   prefix: string,
   deadlineMs: number,
 ): Promise<Set<string>> {
   const keys = new Set<string>();
   let continuationToken: string | undefined;
   do {
-    const remaining = deadlineMs - Date.now();
-    const page = await withTimeout(
-      client.list({
-        prefix: remotePrefixFor(prefix),
-        ...(continuationToken ? { continuationToken } : {}),
-      }),
-      remaining,
+    const page = await runWithDeadline(deadlineMs, (signal) =>
+      s3ListObjectsV2(client, remotePrefixFor(prefix), continuationToken, signal),
     );
-    for (const item of page.contents ?? []) {
-      if (item.key) keys.add(item.key);
-    }
+    for (const key of page.keys) keys.add(key);
     continuationToken = page.isTruncated ? page.nextContinuationToken : undefined;
   } while (continuationToken);
   return keys;
@@ -297,16 +232,16 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const index = readSyncIndex(ledgerDir, config);
   const needsClient = full || (!dryRun && files.some((f) => !(f.relPath in index.keys)));
 
-  let client: S3Client | null = null;
+  let client: S3RequestConfig | null = null;
   if (needsClient) {
     const creds = resolveSyncCredentials(config.credentials, env);
-    client = new S3Client({
+    client = {
       bucket: config.bucket,
       endpoint: config.endpoint,
       region: config.region,
       accessKeyId: creds.accessKeyId,
       secretAccessKey: creds.secretAccessKey,
-    });
+    };
   }
 
   let alreadySyncedKeys: Set<string>;
@@ -348,7 +283,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const pendingFiles = files.filter((f) => !alreadySyncedKeys.has(f.relPath));
   if (dryRun) {
     return {
-      status: "synced",
+      status: "preview",
       dryRun: true,
       full,
       configPath: loaded.path,
@@ -383,15 +318,9 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
       const idx = cursor++;
       const file = pendingFiles[idx];
       if (!file) return;
-      const remaining = deadlineMs - Date.now();
-      if (remaining <= 0) {
-        timedOut = true;
-        return;
-      }
       try {
-        await withTimeout(
-          client!.write(file.remoteKey, file.contents, { type: "application/json" }),
-          remaining,
+        await runWithDeadline(deadlineMs, (signal) =>
+          s3PutObject(client!, file.remoteKey, file.contents, signal),
         );
         nextKeys[file.relPath] = new Date().toISOString();
         uploaded += 1;

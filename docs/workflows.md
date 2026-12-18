@@ -1175,12 +1175,12 @@ optional file, `${AGENT_TOOL_TELEMETRY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/age
   "schemaVersion": 1,
   "reviews": {
     "enabled": true,
-    "bucket": "tearleads-reviews-prod",
+    "bucket": "example-reviews-bucket",
     "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
     "region": "auto",
     "prefix": "reviews",
     "credentials": {
-      "envFile": "~/github/matrix-secrets/tearleads/prod/reviews-uploader.env",
+      "envFile": "/path/to/reviews-uploader.env",
       "accessKeyIdEnv": "AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID",
       "secretAccessKeyEnv": "AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY"
     },
@@ -1189,20 +1189,23 @@ optional file, `${AGENT_TOOL_TELEMETRY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/age
 }
 ```
 
-Raw credentials in `telemetry.json` and non-HTTPS endpoints (outside loopback
-test endpoints) are rejected. Credentials resolve from environment variables
-first, then `credentials.envFile` (plain `KEY=VALUE` lines parsed without a
-shell). When `telemetry.json` is absent or `reviews.enabled` is `false`,
-`reviews sync` is a zero-exit no-op.
+Raw credentials in `telemetry.json`, non-HTTPS endpoints (outside loopback test
+endpoints), and credential env var names outside the `AGENT_TOOL_REVIEWS_*`
+prefix are rejected. Credentials resolve from environment variables first, then
+`credentials.envFile` (plain `KEY=VALUE` lines parsed without a shell). When
+`telemetry.json` is absent or `reviews.enabled` is `false`, `reviews sync` is a
+zero-exit no-op. Each upload serializes the validated event record (dropping
+unknown fields) using cancellable SigV4 `fetch` requests, unaffected by ambient
+`AWS_SESSION_TOKEN` or `S3_SESSION_TOKEN` variables.
 
 Incremental sync tracks uploaded event paths in `<ledgerDir>/synced.json`
 (`0600`), keyed to the active `(bucket, endpoint, prefix)`, so steady-state
 syncs upload only new events without listing remote keys. Pass `--full` to
 reconcile against the bucket's remote listing and rebuild `synced.json`,
-`--dry-run` to inspect pending uploads without writing, and `--timeout <ms>` to
-bound wall-clock time (exiting 1 with `status: "partial"` on upload failure or
-timeout while persisting keys uploaded before stopping). After `pr merge`
-confirms `MERGED`, agent-tool runs a best-effort sync bounded by
+`--dry-run` to preview pending uploads (`status: "preview"`) without writing,
+and `--timeout <ms>` (up to 3,600,000ms) to abort slow requests and exit 1 with
+`status: "partial"` while persisting keys uploaded before stopping. After `pr
+merge` confirms `MERGED`, agent-tool runs a best-effort sync bounded by
 `postMergeTimeoutMs` (default 5000ms), logging at most one stderr warning on
 failure without changing the merge exit status.
 

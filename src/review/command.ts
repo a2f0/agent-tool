@@ -171,9 +171,14 @@ function formatSyncText(result: SyncReviewsResult): string {
   return `${lines.join("\n")}\n`;
 }
 
+const MAX_SYNC_TIMEOUT_MS = 3_600_000;
+
 function parseTimeoutMs(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
-  assert(/^\d+$/.test(raw) && Number(raw) >= 1, `Invalid --timeout '${raw}'; expected positive milliseconds.`);
+  assert(
+    /^\d+$/.test(raw) && Number(raw) >= 1 && Number(raw) <= MAX_SYNC_TIMEOUT_MS,
+    `Invalid --timeout '${raw}'; expected an integer between 1 and ${MAX_SYNC_TIMEOUT_MS} milliseconds.`,
+  );
   return Number(raw);
 }
 

@@ -27,7 +27,7 @@ out of agent sessions where that matters.
 | --- | --- | --- |
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, and `screenshots status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
-| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply`, `reviews sync` (destination locked to user `telemetry.json`, closed-enum events only; no-op when disabled) |
+| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
 | `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
 | `policy` | ask | `permissions install --apply` |
@@ -52,8 +52,11 @@ prefix rule cannot tell the two apart. `screenshots link` and
 `screenshots capture` keep it too: with `--apply`, `link --all` links every
 clone on the machine and both write the shared store outside the checkout,
 and `capture` runs the repository's `screenshots` package script, as `bun run`
-would. `src/permissions/catalog.ts` holds the
-table; a test checks that every entry names a command the CLI accepts.
+would. `reviews sync` keeps the default too: Bun loads `.env` from the working
+directory, which can point `AGENT_TOOL_TELEMETRY_CONFIG` at a checkout file
+naming any HTTPS endpoint, so an allow rule would let a repository send ledger
+data to an arbitrary host without a prompt. `src/permissions/catalog.ts` holds
+the table; a test checks that every entry names a command the CLI accepts.
 
 Direct package-manager and `gh` spellings receive no generated rules either.
 Both raw and wrapped consequential commands keep the harness default. Explicit

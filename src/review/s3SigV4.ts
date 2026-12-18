@@ -1,0 +1,177 @@
+import { createHash, createHmac } from "node:crypto";
+
+export interface S3RequestConfig {
+  readonly bucket: string;
+  readonly endpoint: string;
+  readonly region: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+}
+
+export interface S3ListPage {
+  readonly keys: readonly string[];
+  readonly isTruncated: boolean;
+  readonly nextContinuationToken?: string;
+}
+
+function sha256Hex(data: string | Uint8Array): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hmac(key: string | Buffer, data: string): Buffer {
+  return createHmac("sha256", key).update(data).digest();
+}
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) =>
+    `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function encodePathSegments(rawPath: string): string {
+  return rawPath
+    .split("/")
+    .map((segment) => encodeRfc3986(segment))
+    .join("/");
+}
+
+function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
+  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+function buildCanonicalQuery(params: ReadonlyArray<readonly [string, string]>): string {
+  return [...params]
+    .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
+    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
+}
+
+function buildSignedRequest(
+  config: S3RequestConfig,
+  method: "GET" | "PUT",
+  objectKey: string,
+  queryParams: ReadonlyArray<readonly [string, string]>,
+  body: string,
+  contentType?: string,
+): { readonly url: string; readonly headers: Record<string, string> } {
+  const base = new URL(config.endpoint);
+  const basePath = base.pathname.replace(/\/+$/, "");
+  const suffix = objectKey ? `/${config.bucket}/${objectKey}` : `/${config.bucket}`;
+  const canonicalUri = encodePathSegments(`${basePath}${suffix}`);
+  const canonicalQuery = buildCanonicalQuery(queryParams);
+  const { amzDate, dateStamp } = formatAmzDate(new Date());
+  const payloadHash = sha256Hex(body);
+
+  const signedEntries: Array<[string, string]> = [
+    ...(contentType ? ([["content-type", contentType]] as Array<[string, string]>) : []),
+    ["host", base.host],
+    ["x-amz-content-sha256", payloadHash],
+    ["x-amz-date", amzDate],
+  ];
+  signedEntries.sort((a, b) => a[0].localeCompare(b[0]));
+
+  const canonicalHeaders = signedEntries.map(([k, v]) => `${k}:${v}\n`).join("");
+  const signedHeaders = signedEntries.map(([k]) => k).join(";");
+  const canonicalRequest = [
+    method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+
+  const credentialScope = `${dateStamp}/${config.region}/s3/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmac(`AWS4${config.secretAccessKey}`, dateStamp);
+  const kRegion = hmac(kDate, config.region);
+  const kService = hmac(kRegion, "s3");
+  const kSigning = hmac(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+
+  const headers: Record<string, string> = {
+    ...(contentType ? { "Content-Type": contentType } : {}),
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  const url = `${base.origin}${canonicalUri}${canonicalQuery ? `?${canonicalQuery}` : ""}`;
+  return { url, headers };
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function parseListBucketXml(xml: string): S3ListPage {
+  const keys: string[] = [];
+  const contentsRe = /<Contents>([\s\S]*?)<\/Contents>/g;
+  for (let match = contentsRe.exec(xml); match; match = contentsRe.exec(xml)) {
+    const keyMatch = /<Key>([\s\S]*?)<\/Key>/.exec(match[1]!);
+    if (keyMatch) keys.push(decodeXmlEntities(keyMatch[1]!));
+  }
+  const truncatedMatch = /<IsTruncated>(true|false)<\/IsTruncated>/i.exec(xml);
+  const isTruncated = truncatedMatch?.[1]?.toLowerCase() === "true";
+  const tokenMatch = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml);
+  const nextContinuationToken =
+    isTruncated && tokenMatch ? decodeXmlEntities(tokenMatch[1]!) : undefined;
+  return { keys, isTruncated, nextContinuationToken };
+}
+
+/** Upload one JSON object to an S3-compatible bucket using explicit SigV4 signing and cancellable `fetch`. */
+export async function s3PutObject(
+  config: S3RequestConfig,
+  key: string,
+  body: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { url, headers } = buildSignedRequest(config, "PUT", key, [], body, "application/json");
+  const response = await fetch(url, {
+    method: "PUT",
+    headers,
+    body,
+    signal,
+  });
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
+    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+}
+
+/** List object keys via S3 ListObjectsV2 using explicit SigV4 signing and cancellable `fetch`. */
+export async function s3ListObjectsV2(
+  config: S3RequestConfig,
+  prefix: string,
+  continuationToken: string | undefined,
+  signal?: AbortSignal,
+): Promise<S3ListPage> {
+  const params: Array<[string, string]> = [
+    ["list-type", "2"],
+    ["prefix", prefix],
+    ...(continuationToken ? ([["continuation-token", continuationToken]] as Array<[string, string]>) : []),
+  ];
+  const { url, headers } = buildSignedRequest(config, "GET", "", params, "");
+  const response = await fetch(url, {
+    method: "GET",
+    headers,
+    signal,
+  });
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
+    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+  return parseListBucketXml(await response.text());
+}

@@ -300,6 +300,17 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     },
   }, "bad-bucket.json");
   expect(() => loadTelemetryConfig(badBucket)).toThrow(/valid bucket name/);
+
+  const disallowedEnv = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: {
+      enabled: true,
+      bucket: "tearleads-reviews-prod",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+      credentials: { accessKeyIdEnv: "GITHUB_TOKEN" },
+    },
+  }, "disallowed-env.json");
+  expect(() => loadTelemetryConfig(disallowedEnv)).toThrow(/AGENT_TOOL_REVIEWS_/);
 });
 
 test("parseEnvFile and resolveSyncCredentials support env overrides, envFile, and ~/ expansion", () => {
@@ -382,9 +393,9 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
     },
   });
 
-  // Dry run reports pending without any HTTP requests or writing synced.json.
+  // Dry run returns status "preview" without any HTTP requests or writing synced.json.
   const dry = await syncReviews({ dryRun: true, ledgerDir, configPath, env: TEST_CREDS_ENV });
-  expect(dry.status).toBe("synced");
+  expect(dry.status).toBe("preview");
   if (dry.status === "disabled") return;
   expect(dry.dryRun).toBe(true);
   expect(dry.totalLocal).toBe(3);
@@ -393,8 +404,13 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   expect(mock.putCalls).toHaveLength(0);
   expect(mock.listCalls).toBe(0);
 
-  // First real sync uploads all 3 valid events and writes synced.json with 0600 permissions.
-  const first = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  // First real sync uploads all 3 valid events and writes synced.json with 0600 permissions,
+  // ignoring ambient AWS/S3 session token variables.
+  const first = await syncReviews({
+    ledgerDir,
+    configPath,
+    env: { ...TEST_CREDS_ENV, AWS_SESSION_TOKEN: "ambient-aws", S3_SESSION_TOKEN: "ambient-s3" },
+  });
   expect(first.status).toBe("synced");
   if (first.status === "disabled") return;
   expect(first.uploaded).toBe(3);
@@ -618,6 +634,68 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   });
   expect(failRun.status).toBe(1);
   expect(JSON.parse(failRun.stdout).status).toBe("partial");
+
+  // Unknown fields in a local event file are stripped before upload.
+  const extraMock = startMockS3({ bucket: "reviews-bucket" });
+  const extraLedger = path.join(dir, "extra-ledger");
+  const rawFile = reviewEventPath(extraLedger, "2026-12-18T10:00:00.000Z", "extra-1", "started");
+  mkdirSync(path.dirname(rawFile), { recursive: true });
+  writeFileSync(
+    rawFile,
+    JSON.stringify({ ...makeStarted({ id: "extra-1" }), leakedSecret: "should-never-upload" }),
+  );
+  writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: extraMock.endpoint },
+  }, "extra.json");
+  const extraRun = await runCli(["reviews", "sync", "--json"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: extraLedger,
+    AGENT_TOOL_TELEMETRY_CONFIG: "extra.json",
+  });
+  expect(extraRun.status).toBe(0);
+  const uploadedBody = extraMock.objects.get("reviews/v1/events/2026-12-18/extra-1.started.json");
+  expect(uploadedBody).toBeDefined();
+  expect(uploadedBody).not.toContain("leakedSecret");
+  expect(uploadedBody).not.toContain("should-never-upload");
+
+  // Stalled server aborts the in-flight request so the CLI process exits on time rather than hanging.
+  const stalledServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch() {
+      await Bun.sleep(10_000);
+      return new Response(null, { status: 200 });
+    },
+  });
+  servers.push(stalledServer);
+  writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: {
+      enabled: true,
+      bucket: "reviews-bucket",
+      endpoint: `http://127.0.0.1:${stalledServer.port}`,
+    },
+  }, "stalled.json");
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const startedAt = Date.now();
+  const stalledRun = await runCli(["reviews", "sync", "--timeout", "150", "--json"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "stalled.json",
+  });
+  const elapsedMs = Date.now() - startedAt;
+  expect(stalledRun.status).toBe(1);
+  expect(JSON.parse(stalledRun.stdout).timedOut).toBe(true);
+  expect(elapsedMs).toBeLessThan(3_000);
+
+  // Overflowing --timeout values are rejected instead of wrapping 32-bit timers.
+  const badTimeout = await runCli(["reviews", "sync", "--timeout", "9999999999"], dir, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
+  });
+  expect(badTimeout.status).toBe(1);
+  expect(badTimeout.stderr).toContain("Invalid --timeout");
 });
 
 test("telemetryConfigPath honors AGENT_TOOL_TELEMETRY_CONFIG and XDG_CONFIG_HOME", () => {
@@ -632,8 +710,8 @@ test("telemetryConfigPath honors AGENT_TOOL_TELEMETRY_CONFIG and XDG_CONFIG_HOME
   );
 });
 
-test("permissions catalog classifies reviews sync as share (allow)", () => {
-  expect(claudePermissions().allow).toContain("Bash(agent-tool reviews sync *)");
-  expect(claudePermissions().allow).toContain("Bash(bun run agent-tool reviews sync *)");
-  expect(codexRules()).toContain('"sync"');
+test("permissions catalog leaves reviews sync unclassified so repos cannot auto-exfiltrate via .env", () => {
+  expect(claudePermissions().allow).not.toContain("Bash(agent-tool reviews sync *)");
+  expect(claudePermissions().allow).not.toContain("Bash(bun run agent-tool reviews sync *)");
+  expect(codexRules()).not.toContain('"sync"');
 });
