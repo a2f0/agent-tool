@@ -83,9 +83,10 @@ export function filterReviews(
   filters: ReviewFilters,
 ): ReviewRecord[] {
   const sinceMs = filters.since ? Date.parse(filters.since) : undefined;
+  const repo = filters.repo?.toLowerCase();
   const head = filters.head?.toLowerCase();
   return reviews.filter((review) => {
-    if (filters.repo && review.repo !== filters.repo) return false;
+    if (repo && review.repo?.toLowerCase() !== repo) return false;
     if (filters.branch && review.branch !== filters.branch) return false;
     if (head && review.headCommit.toLowerCase() !== head) return false;
     if (sinceMs !== undefined && Date.parse(review.startedAt) < sinceMs) return false;
@@ -98,9 +99,10 @@ export function filterCarried(
   filters: ReviewFilters,
 ): ReviewCarriedEvent[] {
   const sinceMs = filters.since ? Date.parse(filters.since) : undefined;
+  const repo = filters.repo?.toLowerCase();
   const head = filters.head?.toLowerCase();
   return carried.filter((entry) => {
-    if (filters.repo && entry.repo !== filters.repo) return false;
+    if (repo && entry.repo?.toLowerCase() !== repo) return false;
     if (filters.branch && entry.branch !== filters.branch) return false;
     if (
       head &&
@@ -166,6 +168,7 @@ export function orderedReviewedHeads(reviews: readonly ReviewRecord[]): string[]
 function computeBranchRounds(
   reviews: readonly ReviewRecord[],
   carried: readonly ReviewCarriedEvent[],
+  includeBackfillDurations: boolean,
 ): BranchRoundStats[] {
   const byKey = new Map<
     string,
@@ -173,7 +176,7 @@ function computeBranchRounds(
   >();
   for (const review of reviews) {
     if (!review.branch) continue;
-    const key = `${review.repo ?? ""}\0${review.branch}`;
+    const key = `${review.repo?.toLowerCase() ?? ""}\0${review.branch}`;
     let bucket = byKey.get(key);
     if (!bucket) {
       bucket = { repo: review.repo, branch: review.branch, reviews: [], carried: 0 };
@@ -183,7 +186,7 @@ function computeBranchRounds(
   }
   for (const entry of carried) {
     if (!entry.branch) continue;
-    const key = `${entry.repo ?? ""}\0${entry.branch}`;
+    const key = `${entry.repo?.toLowerCase() ?? ""}\0${entry.branch}`;
     const bucket = byKey.get(key);
     if (bucket) bucket.carried += 1;
   }
@@ -203,7 +206,11 @@ function computeBranchRounds(
           )
       : [];
     const totalDurationMs = bucket.reviews.reduce(
-      (sum, r) => sum + (r.durationMs ?? 0),
+      (sum, r) =>
+        sum +
+        (r.durationMs !== null && (r.source === "live" || includeBackfillDurations)
+          ? r.durationMs
+          : 0),
       0,
     );
     results.push({
@@ -279,9 +286,11 @@ export function computeReviewStats(
     if (review.reason !== null) {
       totalFailures.set(review.reason, (totalFailures.get(review.reason) ?? 0) + 1);
     }
-    if (review.costUsd !== undefined) {
-      totalCost += review.costUsd;
-      hasCost = true;
+    if (review.status === "reviewed" || review.status === "failed") {
+      if (review.costUsd !== undefined) {
+        totalCost += review.costUsd;
+        hasCost = true;
+      }
     }
 
     const groupKey = `${review.reviewer}\0${review.actualModel ?? ""}\0${review.effort}`;
@@ -323,9 +332,11 @@ export function computeReviewStats(
     ) {
       group.durations.push(review.durationMs);
     }
-    if (review.costUsd !== undefined) {
-      group.costUsd += review.costUsd;
-      group.hasCost = true;
+    if (review.status === "reviewed" || review.status === "failed") {
+      if (review.costUsd !== undefined) {
+        group.costUsd += review.costUsd;
+        group.hasCost = true;
+      }
     }
   }
 
@@ -361,7 +372,7 @@ export function computeReviewStats(
         a.effort.localeCompare(b.effort),
     );
 
-  const byBranch = computeBranchRounds(reviews, carried);
+  const byBranch = computeBranchRounds(reviews, carried, includeBackfillDurations);
   const totalRounds = byBranch.reduce((sum, item) => sum + item.rounds, 0);
   const totalBranchRuns = byBranch.reduce((sum, item) => sum + item.runs, 0);
   const maxRoundsPerBranch =

@@ -21,13 +21,14 @@ const REVIEWS_HELP = `Usage: agent-tool reviews <list|stats> [options]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
 `;
 
-function formatDuration(ms: number | null): string {
+export function formatDuration(ms: number | null): string {
   if (ms === null) return "n/a";
   if (ms < 1000) return `${ms}ms`;
-  const seconds = ms / 1000;
-  if (seconds < 60) return `${seconds.toFixed(1)}s`;
-  const minutes = Math.floor(seconds / 60);
-  const rem = Math.round(seconds % 60);
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rem = totalSeconds % 60;
   return `${minutes}m${String(rem).padStart(2, "0")}s`;
 }
 
@@ -48,12 +49,17 @@ function formatUtcTimestamp(iso: string): string {
 function formatListText(
   dir: string,
   reviews: readonly ReviewRecord[],
+  totalRecorded: number,
   carriedCount: number,
   skipped: readonly SkippedLedgerFile[],
 ): string {
   const lines: string[] = [];
   if (reviews.length === 0) {
-    lines.push(`No reviews recorded in ${safeInline(dir)}.`);
+    lines.push(
+      totalRecorded > 0
+        ? `No matching reviews in ${safeInline(dir)}.`
+        : `No reviews recorded in ${safeInline(dir)}.`,
+    );
   } else {
     for (const r of reviews) {
       const outcome =
@@ -176,7 +182,16 @@ export function reviewsCommand(args: string[]): number {
     if (json) {
       output({ dir: snapshot.dir, reviews, carried, skipped: snapshot.skipped });
     } else {
-      writeSync(1, formatListText(snapshot.dir, reviews, carried.length, snapshot.skipped));
+      writeSync(
+        1,
+        formatListText(
+          snapshot.dir,
+          reviews,
+          snapshot.reviews.length,
+          carried.length,
+          snapshot.skipped,
+        ),
+      );
     }
     return 0;
   }

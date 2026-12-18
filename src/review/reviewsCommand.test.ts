@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { claudePermissions, codexRules } from "../permissions/catalog";
+import { formatDuration } from "./command";
 import {
   REVIEW_LEDGER_SCHEMA_VERSION,
   reviewEventPath,
@@ -440,7 +441,21 @@ test("computeReviewStats groups by (reviewer, actualModel, effort), excludes bac
     carriedCount: 1,
     finalHead: HEAD_B,
     finalVerdict: "CLEAN",
+    totalDurationMs: 700_000,
   });
+  const featB = stats.rounds.byBranch.find((b) => b.branch === "feat/b");
+  expect(featB?.totalDurationMs).toBe(0);
+  const featBWithBf = withBackfill.rounds.byBranch.find((b) => b.branch === "feat/b");
+  expect(featBWithBf?.totalDurationMs).toBe(900_000);
+});
+
+test("formatDuration handles minute rollover boundaries cleanly", () => {
+  expect(formatDuration(null)).toBe("n/a");
+  expect(formatDuration(999)).toBe("999ms");
+  expect(formatDuration(1000)).toBe("1.0s");
+  expect(formatDuration(59_949)).toBe("59.9s");
+  expect(formatDuration(59_960)).toBe("1m00s");
+  expect(formatDuration(119_700)).toBe("2m00s");
 });
 
 test("CLI reviews list and stats work outside a Git repository with filters, JSON, text, and ANSI stripping", () => {
@@ -492,13 +507,21 @@ test("CLI reviews list and stats work outside a Git repository with filters, JSO
 
   const listJson = spawnSync(
     process.execPath,
-    [CLI, "reviews", "list", "--repo", "owner/alpha", "--head", HEAD_A.toUpperCase(), "--json"],
+    [CLI, "reviews", "list", "--repo", "OWNER/Alpha", "--branch", "feat/safe\x1b[31mred\x1b[0m", "--head", HEAD_A.toUpperCase(), "--json"],
     { cwd: nonGitCwd, env, encoding: "utf8" },
   );
   expect(listJson.status).toBe(0);
   const parsedList = JSON.parse(listJson.stdout);
   expect(parsedList.reviews).toHaveLength(1);
   expect(parsedList.reviews[0].id).toBe("cli-1");
+
+  const emptyFilterText = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "list", "--branch", "does-not-exist"],
+    { cwd: nonGitCwd, env, encoding: "utf8" },
+  );
+  expect(emptyFilterText.status).toBe(0);
+  expect(emptyFilterText.stdout).toContain("No matching reviews in ");
 
   const listText = spawnSync(
     process.execPath,
@@ -514,11 +537,12 @@ test("CLI reviews list and stats work outside a Git repository with filters, JSO
 
   const statsJson = spawnSync(
     process.execPath,
-    [CLI, "reviews", "stats", "--json"],
+    [CLI, "reviews", "stats", "--include-backfill", "--json"],
     { cwd: nonGitCwd, env, encoding: "utf8" },
   );
   expect(statsJson.status).toBe(0);
   const parsedStats = JSON.parse(statsJson.stdout);
+  expect(parsedStats.includeBackfillDurations).toBe(true);
   expect(parsedStats.totals.runs).toBe(2);
   expect(parsedStats.totals.blocking).toBe(1);
 
@@ -538,6 +562,14 @@ test("CLI reviews list and stats work outside a Git repository with filters, JSO
   );
   expect(badRepo.status).not.toBe(0);
   expect(badRepo.stderr).toContain("Invalid --repo");
+
+  const badSince = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "list", "--since", "not-a-date"],
+    { cwd: nonGitCwd, env, encoding: "utf8" },
+  );
+  expect(badSince.status).not.toBe(0);
+  expect(badSince.stderr).toContain("Invalid --since");
 });
 
 test("reviews list and reviews stats are classified as read-only allow commands", () => {

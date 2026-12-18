@@ -46,18 +46,15 @@ export interface SkippedLedgerFile {
 
 export type ReviewRecordStatus = "reviewed" | "failed" | "abandoned" | "in-progress";
 
-export interface ReviewRecord {
+interface ReviewRecordBase {
   readonly id: string;
   readonly source: ReviewEventSource;
   readonly startedAt: string;
-  readonly finishedAt: string | null;
-  readonly status: ReviewRecordStatus;
   readonly repo: string | null;
   readonly branch: string | null;
   readonly prNumber: number | null;
   readonly reviewer: ReviewerName;
   readonly requestedModel: string | null;
-  readonly actualModel: string | null;
   readonly effort: ReviewEffort;
   readonly effortSource: ReviewEffortSource | null;
   readonly baseCommit: string;
@@ -69,13 +66,40 @@ export interface ReviewRecord {
   readonly requestedBy: ReviewCaller | null;
   readonly agentToolVersion: string | null;
   readonly machineId: string | null;
-  readonly durationMs: number | null;
-  readonly attempts: readonly ReviewAttemptRecord[];
-  readonly verdict: ReviewVerdict | null;
-  readonly reason: ReviewFailureReason | null;
-  readonly usage?: ReviewUsage;
-  readonly costUsd?: number;
 }
+
+export type ReviewRecord =
+  | (ReviewRecordBase & {
+      readonly status: "reviewed";
+      readonly finishedAt: string;
+      readonly actualModel: string | null;
+      readonly durationMs: number;
+      readonly attempts: readonly ReviewAttemptRecord[];
+      readonly verdict: ReviewVerdict;
+      readonly reason: null;
+      readonly usage?: ReviewUsage;
+      readonly costUsd?: number;
+    })
+  | (ReviewRecordBase & {
+      readonly status: "failed";
+      readonly finishedAt: string;
+      readonly actualModel: string | null;
+      readonly durationMs: number;
+      readonly attempts: readonly ReviewAttemptRecord[];
+      readonly verdict: null;
+      readonly reason: ReviewFailureReason;
+      readonly usage?: ReviewUsage;
+      readonly costUsd?: number;
+    })
+  | (ReviewRecordBase & {
+      readonly status: "abandoned" | "in-progress";
+      readonly finishedAt: null;
+      readonly actualModel: null;
+      readonly durationMs: null;
+      readonly attempts: readonly [];
+      readonly verdict: null;
+      readonly reason: null;
+    });
 
 export interface ReviewLedgerSnapshot {
   readonly dir: string;
@@ -248,59 +272,15 @@ function buildRecord(
   finished: ReviewFinishedEvent | undefined,
   nowMs: number,
 ): ReviewRecord {
-  if (finished !== undefined) {
-    const isReviewed = finished.outcome.status === "reviewed";
-    return {
-      id: started.id,
-      source: started.source,
-      startedAt: started.at,
-      finishedAt: finished.at,
-      status: isReviewed ? "reviewed" : "failed",
-      repo: started.repo,
-      branch: started.branch,
-      prNumber: started.prNumber,
-      reviewer: started.reviewer,
-      requestedModel: started.requestedModel,
-      actualModel: finished.actualModel,
-      effort: started.effort,
-      effortSource: started.effortSource,
-      baseCommit: started.baseCommit,
-      headCommit: started.headCommit,
-      diffBytes: started.diffBytes,
-      changedFiles: started.changedFiles,
-      timeoutMs: started.timeoutMs,
-      maxAttempts: started.maxAttempts,
-      requestedBy: started.requestedBy,
-      agentToolVersion: started.agentToolVersion,
-      machineId: started.machineId,
-      durationMs: finished.durationMs,
-      attempts: finished.attempts,
-      verdict: isReviewed ? finished.outcome.verdict : null,
-      reason: finished.outcome.status === "failed" ? finished.outcome.reason : null,
-      ...(finished.usage !== undefined ? { usage: finished.usage } : {}),
-      ...(finished.costUsd !== undefined ? { costUsd: finished.costUsd } : {}),
-    };
-  }
-
-  const budgetMs =
-    (started.timeoutMs ?? DEFAULT_TIMEOUT_MS) *
-      (started.maxAttempts ?? MAX_REVIEW_ATTEMPTS) +
-    ABANDONED_GRACE_MS;
-  const elapsedMs = nowMs - Date.parse(started.at);
-  const status: ReviewRecordStatus = elapsedMs > budgetMs ? "abandoned" : "in-progress";
-
-  return {
+  const common: ReviewRecordBase = {
     id: started.id,
     source: started.source,
     startedAt: started.at,
-    finishedAt: null,
-    status,
     repo: started.repo,
     branch: started.branch,
     prNumber: started.prNumber,
     reviewer: started.reviewer,
     requestedModel: started.requestedModel,
-    actualModel: null,
     effort: started.effort,
     effortSource: started.effortSource,
     baseCommit: started.baseCommit,
@@ -312,6 +292,46 @@ function buildRecord(
     requestedBy: started.requestedBy,
     agentToolVersion: started.agentToolVersion,
     machineId: started.machineId,
+  };
+  if (finished !== undefined) {
+    const metadata = {
+      finishedAt: finished.at,
+      actualModel: finished.actualModel,
+      durationMs: finished.durationMs,
+      attempts: finished.attempts,
+      ...(finished.usage !== undefined ? { usage: finished.usage } : {}),
+      ...(finished.costUsd !== undefined ? { costUsd: finished.costUsd } : {}),
+    };
+    if (finished.outcome.status === "reviewed") {
+      return {
+        ...common,
+        ...metadata,
+        status: "reviewed",
+        verdict: finished.outcome.verdict,
+        reason: null,
+      };
+    }
+    return {
+      ...common,
+      ...metadata,
+      status: "failed",
+      verdict: null,
+      reason: finished.outcome.reason,
+    };
+  }
+
+  const budgetMs =
+    (started.timeoutMs ?? DEFAULT_TIMEOUT_MS) *
+      (started.maxAttempts ?? MAX_REVIEW_ATTEMPTS) +
+    ABANDONED_GRACE_MS;
+  const elapsedMs = nowMs - Date.parse(started.at);
+  const status = elapsedMs > budgetMs ? "abandoned" : "in-progress";
+
+  return {
+    ...common,
+    status,
+    finishedAt: null,
+    actualModel: null,
     durationMs: null,
     attempts: [],
     verdict: null,
