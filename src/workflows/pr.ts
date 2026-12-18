@@ -142,6 +142,10 @@ export function preflight(expectedHead: string, baseBranch: string, reviewedBase
   return { ok: true, repo: identity.repo, pr: pr.number, url: pr.url, headOid: expectedHead, baseBranch, baseOid, liveBaseOid: liveBase, baseMoved: liveBase !== baseOid, strictBaseFreshness: strict, checks: checks.checks };
 }
 
+function warnStderr(message: string): void {
+  try { writeSync(2, `${message}\n`); } catch {}
+}
+
 function refreshPrReviewSummaryAfterMerge(
   rootDir: string,
   identity: { prNumber: string; repo: string; branch: string },
@@ -161,7 +165,7 @@ function refreshPrReviewSummaryAfterMerge(
     });
     const upserted = upsertPrReviewSummary(currentBody, summary);
     if (upserted.status === "unchanged") {
-      if (upserted.warning) writeSync(2, `agent-tool pr merge review summary warning: ${upserted.warning}\n`);
+      if (upserted.warning) warnStderr(`agent-tool pr merge review summary warning: ${upserted.warning}`);
       return;
     }
     const edit = spawnSync(
@@ -171,12 +175,11 @@ function refreshPrReviewSummaryAfterMerge(
     );
     if (edit.status !== 0) {
       const detail = (edit.stderr || edit.stdout || "").trim();
-      writeSync(2, `agent-tool pr merge review summary warning: gh pr edit failed${detail ? `: ${detail}` : "."}\n`);
+      warnStderr(`agent-tool pr merge review summary warning: gh pr edit failed${detail ? `: ${detail}` : "."}`);
     }
   } catch (error) {
-    writeSync(
-      2,
-      `agent-tool pr merge review summary warning: ${error instanceof Error ? error.message : String(error)}\n`,
+    warnStderr(
+      `agent-tool pr merge review summary warning: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }

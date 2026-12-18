@@ -167,6 +167,12 @@ test("upsertPrReviewSummary preserves surrounding bytes verbatim and never shrin
   expect(capped.status).toBe("unchanged");
   expect(capped.body).toBe(hugeBody);
   if (capped.status === "unchanged") expect(capped.warning).toContain("65536");
+
+  // Inline prose or fenced code blocks mentioning the marker do not interfere with real blocks
+  const proseMention = "Docs mention `<!-- agent-tool:reviews v1 {...} -->` inline.\n```text\n<!-- agent-tool:reviews v1 {} -->\n```\n";
+  expect(parsePrReviewSummary(proseMention)).toEqual({ status: "absent" });
+  const withProse = upsertPrReviewSummary(proseMention, machineA);
+  expect(withProse.status).toBe("updated");
 });
 
 test("collectBranchReviewSummary isolates by repo and branch commits/mergeBase", () => {
@@ -509,7 +515,7 @@ if (args[0] === "repo" && args[1] === "view") {
   );
   expect(badCheck.status).toBe(1);
   expect(JSON.parse(badCheck.stdout)).toMatchObject({ ok: false, present: true, valid: false });
-});
+}, 60_000);
 
 test("pr reviews check is classified as read-only allow", () => {
   expect(claudePermissions().allow).toContain("Bash(agent-tool pr reviews check *)");

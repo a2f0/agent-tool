@@ -278,6 +278,11 @@ export function validatePrReviewSummaryPayload(raw: unknown): PrReviewSummaryPay
   }
   if (!Array.isArray(raw.entries)) throw new Error("Review summary 'entries' must be an array.");
   const entries = raw.entries.map((entry, index) => validateSummaryRun(entry, index));
+  const seenIds = new Set<string>();
+  for (const entry of entries) {
+    if (seenIds.has(entry.id)) throw new Error(`Duplicate review summary entry id '${entry.id}'.`);
+    seenIds.add(entry.id);
+  }
   const carriedHeads: string[] = [];
   if (raw.carriedHeads !== undefined) {
     if (!Array.isArray(raw.carriedHeads)) {
@@ -319,30 +324,63 @@ export function validatePrReviewSummaryPayload(raw: unknown): PrReviewSummaryPay
   return canonical;
 }
 
+interface MarkerMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly unterminated: boolean;
+}
+
+/** Find standalone `<!-- agent-tool:reviews ... -->` lines outside fenced code blocks. */
+function findStandaloneMarkers(body: string): MarkerMatch[] {
+  const matches: MarkerMatch[] = [];
+  let offset = 0;
+  let fence: string | null = null;
+  for (const line of body.split("\n")) {
+    const lineStart = offset;
+    const content = line.endsWith("\r") ? line.slice(0, -1) : line;
+    offset += line.length + 1;
+    const fenceMatch = /^(?:```+|~~~+)/.exec(content.trimStart());
+    if (fenceMatch) {
+      const marker = fenceMatch[0]!;
+      if (fence === null) fence = marker;
+      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
+    if (!content.startsWith(MARKER_PREFIX)) continue;
+    const suffixIdx = content.indexOf(MARKER_SUFFIX, MARKER_PREFIX.length);
+    if (suffixIdx === -1) {
+      matches.push({ start: lineStart, end: lineStart + content.length, unterminated: true });
+    } else {
+      matches.push({ start: lineStart, end: lineStart + suffixIdx + MARKER_SUFFIX.length, unterminated: false });
+    }
+  }
+  return matches;
+}
+
 /** Locate, parse, and validate an `<!-- agent-tool:reviews ... -->` block in a PR body. */
 export function parsePrReviewSummary(body: string): ParsedPrReviewSummary {
-  const firstIndex = body.indexOf(MARKER_PREFIX);
-  if (firstIndex === -1) return { status: "absent" };
-
-  const secondIndex = body.indexOf(MARKER_PREFIX, firstIndex + MARKER_PREFIX.length);
-  const endIndex = body.indexOf(MARKER_SUFFIX, firstIndex + MARKER_PREFIX.length);
-  if (endIndex === -1) {
+  const matches = findStandaloneMarkers(body);
+  if (matches.length === 0) return { status: "absent" };
+  const first = matches[0]!;
+  if (first.unterminated) {
     return {
       status: "invalid",
       error: "Unterminated agent-tool:reviews HTML comment.",
-      blockStart: firstIndex,
-      blockEnd: body.length,
+      blockStart: first.start,
+      blockEnd: first.end,
     };
   }
-  const commentEnd = endIndex + MARKER_SUFFIX.length;
-  if (secondIndex !== -1) {
+  if (matches.length > 1) {
     return {
       status: "invalid",
       error: "PR body contains multiple agent-tool:reviews blocks.",
-      blockStart: firstIndex,
-      blockEnd: commentEnd,
+      blockStart: first.start,
+      blockEnd: first.end,
     };
   }
+  const firstIndex = first.start;
+  const commentEnd = first.end;
 
   let blockStart = firstIndex;
   let summaryLine: string | null = null;

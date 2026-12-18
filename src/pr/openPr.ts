@@ -72,13 +72,15 @@ export function openPr(rootDir: string, titleArg: string | undefined, bodyFile?:
     const upserted = upsertPrReviewSummary(rawBody, summary);
     body = upserted.body;
     if (upserted.status === "unchanged" && upserted.warning) {
-      writeSync(2, `agent-tool pr open warning: ${upserted.warning}\n`);
+      try { writeSync(2, `agent-tool pr open warning: ${upserted.warning}\n`); } catch {}
     }
   } catch (error) {
-    writeSync(
-      2,
-      `agent-tool pr open review summary warning: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
+    try {
+      writeSync(
+        2,
+        `agent-tool pr open review summary warning: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    } catch {}
   }
 
   // Pin the base to the repo default branch; without --base, gh honors a
