@@ -227,7 +227,10 @@ function assertOutsideCheckout(realFilePath: string, checkoutDir: string | undef
     realCheckout = path.resolve(checkoutDir);
   }
   const rel = path.relative(realCheckout, realFilePath);
-  if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+  if (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  ) {
     throw new Error(
       `Refusing ${label} inside the repository checkout ('${realFilePath}'); telemetry configuration must live outside the repository.`,
     );

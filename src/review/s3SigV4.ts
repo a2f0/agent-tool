@@ -120,10 +120,15 @@ export function buildSignedRequest(
 
 function decodeXmlEntities(value: string): string {
   return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) =>
+      String.fromCodePoint(Number.parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_, dec: string) =>
+      String.fromCodePoint(Number.parseInt(dec, 10)),
+    )
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
     .replaceAll("&lt;", "<")
-    .replaceAll(">", ">")
     .replaceAll("&gt;", ">")
     .replaceAll("&amp;", "&");
 }

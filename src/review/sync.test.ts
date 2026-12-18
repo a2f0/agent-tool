@@ -355,6 +355,37 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
   expect(loadTelemetryConfig(linked).status).toBe("enabled");
   expect(() => loadTelemetryConfig(linked, {}, dir)).toThrow(/inside the repository checkout/);
 
+  // A `..`-prefixed directory inside the checkout must still be treated as inside the checkout
+  // (for both telemetry.json and credentials.envFile).
+  const dotdotDir = path.join(dir, "..cfg");
+  mkdirSync(dotdotDir, { recursive: true });
+  const dotdotConfig = writeTelemetryConfig(dotdotDir, {
+    schemaVersion: 1,
+    reviews: {
+      enabled: true,
+      bucket: "example-reviews-bucket",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+  });
+  expect(() => loadTelemetryConfig(dotdotConfig, {}, dir)).toThrow(/inside the repository checkout/);
+
+  const dotdotEnv = path.join(dotdotDir, "creds.env");
+  writeFileSync(
+    dotdotEnv,
+    "AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=k\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=s\n",
+  );
+  expect(() =>
+    resolveSyncCredentials(
+      {
+        envFile: dotdotEnv,
+        accessKeyIdEnv: DEFAULT_ACCESS_KEY_ID_ENV,
+        secretAccessKeyEnv: DEFAULT_SECRET_ACCESS_KEY_ENV,
+      },
+      {},
+      dir,
+    ),
+  ).toThrow(/inside the repository checkout/);
+
   const dangling = path.join(dir, "dangling-telemetry.json");
   symlinkSync(path.join(dir, "does-not-exist.json"), dangling);
   expect(() => loadTelemetryConfig(dangling)).toThrow(/dangling link/);
@@ -499,7 +530,7 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
 test("syncReviews --full reconciles paginated remote listings and re-uploads missing keys", async () => {
   const dir = makeTempDir();
   const ledgerDir = path.join(dir, "ledger");
-  const mock = startMockS3({ bucket: "reviews-bucket", pageSize: 2 });
+  const mock = startMockS3({ bucket: "reviews-bucket", pageSize: 1 });
 
   writeEvent(ledgerDir, makeStarted());
   writeEvent(ledgerDir, makeFinished());
@@ -530,7 +561,7 @@ test("syncReviews --full reconciles paginated remote listings and re-uploads mis
   expect(full.alreadySynced).toBe(2);
   expect(full.pending).toBe(1);
   expect(full.uploaded).toBe(1);
-  expect(mock.listCalls).toBe(1);
+  expect(mock.listCalls).toBe(2);
   expect(mock.putCalls).toEqual([deletedKey]);
   expect(mock.objects.has(deletedKey)).toBe(true);
 
@@ -614,7 +645,7 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
   const authRes = await syncReviews({ ledgerDir: manyLedger, configPath: authConfig, env: TEST_CREDS_ENV });
   expect(authRes.status).toBe("partial");
   if (authRes.status !== "partial") return;
-  expect(authRes.authFailed).toBe(true);
+  expect(authRes.stopReason).toBe("auth");
   expect(authMock.putCalls.length).toBeLessThan(20);
 
   // Redirects are refused (redirect: "error") rather than resending payloads elsewhere.

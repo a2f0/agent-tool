@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 
+import { plainText } from "../commands/output";
 import { checkoutRoot } from "../workflows/core";
 import { assertNoLinks, readRegularFile } from "../system/files";
 import { reviewLedgerDir } from "./ledger";
@@ -61,6 +62,17 @@ interface SyncSummaryBase {
   readonly skipped: readonly SkippedLedgerFile[];
 }
 
+export type SyncStopReason = "none" | "timeout" | "auth";
+
+/** Pure transition for sync stop reason: auth failures take precedence over timeouts. */
+export function nextSyncStopReason(
+  current: SyncStopReason,
+  incoming: Exclude<SyncStopReason, "none">,
+): Exclude<SyncStopReason, "none"> {
+  if (current === "auth" || incoming === "auth") return "auth";
+  return "timeout";
+}
+
 export type SyncReviewsResult =
   | {
       readonly status: "disabled";
@@ -81,8 +93,8 @@ export type SyncReviewsResult =
       readonly dryRun: boolean;
       readonly uploaded: number;
       readonly failed: number;
+      readonly stopReason: SyncStopReason;
       readonly timedOut: boolean;
-      readonly authFailed: boolean;
       readonly errors: readonly string[];
     });
 
@@ -100,8 +112,10 @@ function detectCheckoutDir(explicit?: string): string | undefined {
   if (explicit) return explicit;
   try {
     return checkoutRoot();
-  } catch {
-    return undefined;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/not a git repository/i.test(message)) return undefined;
+    throw error;
   }
 }
 
@@ -281,6 +295,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
       remoteKeys = await listRemoteEventKeys(client!, config.prefix, deadlineMs);
     } catch (error) {
       if (error instanceof SyncTimeoutError || isAuthError(error)) {
+        const stopReason: SyncStopReason = isAuthError(error) ? "auth" : "timeout";
         return {
           status: "partial",
           dryRun,
@@ -293,13 +308,14 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           alreadySynced: 0,
           pending: files.length,
           uploaded: 0,
-          failed: isAuthError(error) ? 1 : 0,
-          timedOut: error instanceof SyncTimeoutError,
-          authFailed: isAuthError(error),
+          failed: stopReason === "auth" ? 1 : 0,
+          stopReason,
+          timedOut: stopReason === "timeout",
           skipped,
-          errors: isAuthError(error)
-            ? [`list: ${error instanceof Error ? error.message : String(error)}`]
-            : [],
+          errors:
+            stopReason === "auth"
+              ? [`list: ${error instanceof Error ? error.message : String(error)}`]
+              : [],
         };
       }
       throw error;
@@ -338,13 +354,12 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
 
   let uploaded = 0;
   let failed = 0;
-  let timedOut = false;
-  let authFailed = false;
+  const runState: { stopReason: SyncStopReason } = { stopReason: "none" };
   const errors: string[] = [];
   let cursor = 0;
 
   async function uploadWorker(): Promise<void> {
-    while (!timedOut && !authFailed) {
+    while (runState.stopReason === "none") {
       const idx = cursor++;
       const file = pendingFiles[idx];
       if (!file) return;
@@ -356,7 +371,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
         uploaded += 1;
       } catch (error) {
         if (error instanceof SyncTimeoutError) {
-          timedOut = true;
+          runState.stopReason = nextSyncStopReason(runState.stopReason, "timeout");
           return;
         }
         failed += 1;
@@ -364,7 +379,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           errors.push(`${file.relPath}: ${error instanceof Error ? error.message : String(error)}`);
         }
         if (isAuthError(error)) {
-          authFailed = true;
+          runState.stopReason = nextSyncStopReason(runState.stopReason, "auth");
           return;
         }
       }
@@ -385,7 +400,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     });
   }
 
-  if (failed === 0 && !timedOut && !authFailed) {
+  if (failed === 0 && runState.stopReason === "none") {
     return { ...summaryBase, status: "synced", dryRun: false, uploaded };
   }
   return {
@@ -394,15 +409,19 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     dryRun: false,
     uploaded,
     failed,
-    timedOut,
-    authFailed,
+    stopReason: runState.stopReason,
+    timedOut: runState.stopReason === "timeout",
     errors,
   };
 }
 
+function safeWarningLine(message: string): string {
+  return plainText(message).replace(/\s+/g, " ").trim();
+}
+
 /**
  * Best-effort post-merge sync bounded by `postMergeTimeoutMs`; prints at most
- * one compact warning on stderr and never throws or changes the caller's exit status.
+ * one compact sanitized warning on stderr and never throws or changes the caller's exit status.
  */
 export async function syncReviewsBestEffort(
   options: {
@@ -425,21 +444,20 @@ export async function syncReviewsBestEffort(
       timeoutMs: loaded.reviews.postMergeTimeoutMs,
     });
     if (result.status === "partial") {
-      const detail = result.timedOut
-        ? `timed out after ${loaded.reviews.postMergeTimeoutMs}ms (${result.uploaded}/${result.pending} uploaded)`
-        : result.authFailed
+      const detail =
+        result.stopReason === "auth"
           ? `authentication failed (${result.errors[0] ?? "401/403"})`
-          : `${result.failed} upload(s) failed`;
+          : result.stopReason === "timeout"
+            ? `timed out after ${loaded.reviews.postMergeTimeoutMs}ms (${result.uploaded}/${result.pending} uploaded)`
+            : `${result.failed} upload(s) failed`;
       try {
-        writeSync(2, `agent-tool reviews sync warning: ${detail}\n`);
+        writeSync(2, `agent-tool reviews sync warning: ${safeWarningLine(detail)}\n`);
       } catch {}
     }
   } catch (error) {
     try {
-      writeSync(
-        2,
-        `agent-tool reviews sync warning: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
+      const detail = error instanceof Error ? error.message : String(error);
+      writeSync(2, `agent-tool reviews sync warning: ${safeWarningLine(detail)}\n`);
     } catch {}
   }
 }

@@ -156,7 +156,12 @@ function formatSyncText(result: SyncReviewsResult): string {
   if (result.status === "synced") {
     lines.push(`Result: ${result.uploaded} uploaded, 0 failed`);
   } else if (result.status === "partial") {
-    const note = result.timedOut ? " (timed out)" : result.authFailed ? " (auth failed)" : "";
+    const note =
+      result.stopReason === "auth"
+        ? " (auth failed)"
+        : result.stopReason === "timeout"
+          ? " (timed out)"
+          : "";
     lines.push(`Result: ${result.uploaded} uploaded, ${result.failed} failed${note}`);
   }
   if (result.skipped.length > 0) {
