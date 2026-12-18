@@ -108,7 +108,28 @@ describe("extractAgyStreamResult", () => {
       status: "SUCCESS",
       review: "Looks good.\nVERDICT: CLEAN\n",
       error: null,
+      actualModel: null,
     });
+  });
+
+  test("extracts actualModel from init and result events, preferring result", () => {
+    const fromInit = [
+      '{"event":"init","conversation_id":"c1","model":"gemini-4-neon"}',
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "VERDICT: CLEAN\n" },
+      }),
+    ].join("\n");
+    expect(extractAgyStreamResult(fromInit).actualModel).toBe("gemini-4-neon");
+
+    const fromResult = [
+      '{"event":"init","conversation_id":"c1","model":"gemini-3-pro"}',
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: "VERDICT: CLEAN\n", model: "gemini-4-neon" },
+      }),
+    ].join("\n");
+    expect(extractAgyStreamResult(fromResult).actualModel).toBe("gemini-4-neon");
   });
 
   test("drops response and captures error when status is not SUCCESS", () => {
@@ -121,6 +142,7 @@ describe("extractAgyStreamResult", () => {
       status: "ERROR",
       review: "",
       error: "invalid model",
+      actualModel: null,
     });
   });
 
@@ -129,6 +151,7 @@ describe("extractAgyStreamResult", () => {
       status: null,
       review: "",
       error: null,
+      actualModel: null,
     });
   });
 });

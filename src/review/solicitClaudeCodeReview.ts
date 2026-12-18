@@ -1,23 +1,14 @@
-import { reviewExecutable } from "./executable";
-import { loadConfig } from "../config";
 import path from "node:path";
-
+import { loadConfig } from "../config";
+import { classifyReviewerFailure } from "./failureReason";
+import type { ReviewEffort } from "./reviewEffort";
 import {
-  MAX_BUFFER_BYTES,
-  resolveReviewContext,
-  spawnExitCode,
-} from "../git/prContext";
-import { withPinnedReviewInput } from "./pinnedReviewInput";
-import {
-  DEFAULT_CLAUDE_EFFORT,
-  type ReviewEffort,
-  resolveReviewEffort,
-} from "./reviewEffort";
-import { buildReviewPrompt, CLAUDE_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
-import { withReviewDiagnostics } from "./diagnostics";
-import { spawnReviewer } from "./reviewerProcess";
-import { assertReviewerEnabled } from "../userConfig";
+  executeReviewerProcess,
+  type ReviewerEnv,
+  type ReviewSpawnOptions,
+  relayReviewWithRetry,
+  requireReviewerExecutable,
+} from "./runReview";
 
 /**
  * Tools the reviewer gets. Read-only, and deliberately not empty: the diff alone
@@ -85,11 +76,8 @@ export async function spawnClaudeReview(
   env: ReviewerEnv = process.env,
   options?: ReviewSpawnOptions,
 ): Promise<number> {
-  const executable = reviewExecutable("claude", env);
-  if (executable === undefined) {
-    process.stderr.write("Claude executable unavailable outside the repository.\n");
-    return 1;
-  }
+  const executable = requireReviewerExecutable("claude", "Claude", env, options);
+  if (executable === undefined) return 1;
   const reviewConfig = loadConfig().review;
   const model = options?.model !== undefined ? options.model : reviewConfig.claudeModel;
   return await relayReviewWithRetry(
@@ -98,53 +86,33 @@ export async function spawnClaudeReview(
       // Captured rather than inherited: a review has to be read to be judged, and
       // `claude` exits 0 whether it reviewed the diff or merely said it would.
       // `--print` emits the review in one final block, so nothing streams anyway.
-      const result = await withReviewDiagnostics("claude", fd => spawnReviewer(
+      const { result, exitCode } = await executeReviewerProcess(
+        "claude",
         executable,
         buildClaudeReviewArgs(effort, snapshotRoot, model),
         {
-          stderr: fd,
           input: prompt,
-          maxBuffer: MAX_BUFFER_BYTES,
           timeoutMs: reviewConfig.timeoutMs,
           cwd: snapshotRoot,
           // Passed explicitly so `claude` resolves against this PATH rather than
           // the one the runtime snapshotted at startup.
           env,
         },
-      ));
+      );
       return {
-        exitCode: spawnExitCode("claude", result),
+        exitCode,
         review: result.stdout ?? "",
+        ...(exitCode !== 0
+          ? {
+              failureReason: classifyReviewerFailure("claude", result, {
+                stderrText: result.stderrTail,
+                stdoutText: result.stdout,
+              }),
+            }
+          : {}),
       };
     },
     options?.onOutcome,
+    options?.onAttempt,
   );
-}
-
-/**
- * Ask the local `claude` CLI to review the current branch's diff. Branch/PR/base
- * are derived from git + GitHub; when the branch has no PR yet the diff is taken
- * against the default branch, so a review can run before the PR is opened. The
- * prompt is streamed via stdin (not argv) to avoid "Argument list too long"
- * failures on large PRs. The effort level defaults to `xhigh` for Claude.
- */
-export function solicitClaudeCodeReview(
-  rootDir: string,
-  effortArg?: string,
-): Promise<number> {
-  assertReviewerEnabled("claude");
-  const effort = resolveReviewEffort(effortArg, DEFAULT_CLAUDE_EFFORT);
-  const context = resolveReviewContext();
-  return withPinnedReviewInput(rootDir, context, (input) => {
-    const prompt = buildReviewPrompt({
-      context,
-      diff: input.diff,
-      reviewInstructions: input.reviewInstructions,
-      accessNote: CLAUDE_ACCESS_NOTE,
-      repositoryRoot: input.snapshotRoot,
-      generatedFiles: input.generatedFiles,
-    });
-
-    return spawnClaudeReview(prompt, effort, input.snapshotRoot);
-  });
 }

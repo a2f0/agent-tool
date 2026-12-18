@@ -1,25 +1,16 @@
-import { reviewExecutable } from "./executable";
-import { loadConfig, DEFAULT_CONFIG } from "../config";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
+import { DEFAULT_CONFIG, loadConfig } from "../config";
+import { classifyReviewerFailure } from "./failureReason";
+import type { ReviewEffort } from "./reviewEffort";
 import {
-  MAX_BUFFER_BYTES,
-  resolveReviewContext,
-  spawnExitCode,
-} from "../git/prContext";
-import { withPinnedReviewInput } from "./pinnedReviewInput";
-import {
-  DEFAULT_OPENCODE_EFFORT,
-  type ReviewEffort,
-  resolveReviewEffort,
-} from "./reviewEffort";
-import { buildReviewPrompt, OPENCODE_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
-import { withReviewDiagnostics } from "./diagnostics";
-import { spawnReviewer } from "./reviewerProcess";
-import { assertReviewerEnabled } from "../userConfig";
+  executeReviewerProcess,
+  type ReviewerEnv,
+  type ReviewSpawnOptions,
+  relayReviewWithRetry,
+  requireReviewerExecutable,
+} from "./runReview";
 
 /**
  * The model every opencode review runs under. Pinned so the review never
@@ -199,11 +190,8 @@ export async function spawnOpencodeReview(
   env: ReviewerEnv = process.env,
   options?: ReviewSpawnOptions,
 ): Promise<number> {
-  const executable = reviewExecutable("opencode", env);
-  if (executable === undefined) {
-    process.stderr.write("OpenCode executable unavailable outside the repository.\n");
-    return 1;
-  }
+  const executable = requireReviewerExecutable("opencode", "OpenCode", env, options);
+  if (executable === undefined) return 1;
   const reviewConfig = loadConfig().review;
   const model = options?.model ?? reviewConfig.opencodeModel;
   const outDir = mkdtempSync(path.join(tmpdir(), "agent-tool-opencode-"));
@@ -211,58 +199,36 @@ export async function spawnOpencodeReview(
     return await relayReviewWithRetry(
       "opencode",
       async () => {
-        const result = await withReviewDiagnostics("opencode", fd => spawnReviewer(
+        const { result, exitCode } = await executeReviewerProcess(
+          "opencode",
           executable,
           buildOpencodeReviewArgs(resolveOpencodeVariant(effort, reviewConfig.opencodeVariants), model),
           {
-            stderr: fd,
             input: prompt,
-            maxBuffer: MAX_BUFFER_BYTES,
             timeoutMs: reviewConfig.timeoutMs,
             // Neutral cwd: opencode would otherwise load the snapshot's
             // branch-controlled config and instructions into the reviewer.
             cwd: outDir,
             env: buildOpencodeReviewEnv(env, snapshotRoot, outDir, model),
           },
-        ));
-        const exitCode = spawnExitCode("opencode", result);
+        );
         return {
           exitCode,
           review: result.stdout ?? "",
+          ...(exitCode !== 0
+            ? {
+                failureReason: classifyReviewerFailure("opencode", result, {
+                  stderrText: result.stderrTail,
+                  stdoutText: result.stdout,
+                }),
+              }
+            : {}),
         };
       },
       options?.onOutcome,
+      options?.onAttempt,
     );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
-}
-
-/**
- * Ask the local `opencode` CLI to review the current branch's diff with
- * deepseek-v4-pro. Branch/PR/base are derived from git + GitHub; when the
- * branch has no PR yet the diff is taken against the default branch, so a
- * review can run before the PR is opened. The prompt is streamed via stdin
- * (not argv) to avoid "Argument list too long" failures on large PRs. The
- * effort level defaults to `high` for opencode.
- */
-export function solicitOpencodeReview(
-  rootDir: string,
-  effortArg?: string,
-): Promise<number> {
-  assertReviewerEnabled("opencode");
-  const effort = resolveReviewEffort(effortArg, DEFAULT_OPENCODE_EFFORT);
-  const context = resolveReviewContext();
-  return withPinnedReviewInput(rootDir, context, (input) => {
-    const prompt = buildReviewPrompt({
-      context,
-      diff: input.diff,
-      reviewInstructions: input.reviewInstructions,
-      accessNote: OPENCODE_ACCESS_NOTE,
-      repositoryRoot: input.snapshotRoot,
-      generatedFiles: input.generatedFiles,
-    });
-
-    return spawnOpencodeReview(prompt, effort, input.snapshotRoot);
-  });
 }

@@ -1,29 +1,16 @@
-import { reviewExecutable } from "./executable";
-import { loadConfig } from "../config";
-import {
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
+import { loadConfig } from "../config";
+import { classifyReviewerFailure } from "./failureReason";
+import type { ReviewEffort } from "./reviewEffort";
 import {
-  MAX_BUFFER_BYTES,
-  resolveReviewContext,
-  spawnExitCode,
-} from "../git/prContext";
-import { withPinnedReviewInput } from "./pinnedReviewInput";
-import {
-  DEFAULT_CODEX_EFFORT,
-  type ReviewEffort,
-  resolveReviewEffort,
-} from "./reviewEffort";
-import { buildReviewPrompt, CODEX_ACCESS_NOTE } from "./reviewPrompt";
-import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
-import { withReviewDiagnostics } from "./diagnostics";
-import { spawnReviewer } from "./reviewerProcess";
-import { assertReviewerEnabled } from "../userConfig";
+  executeReviewerProcess,
+  type ReviewerEnv,
+  type ReviewSpawnOptions,
+  relayReviewWithRetry,
+  requireReviewerExecutable,
+} from "./runReview";
 
 /**
  * Build the `codex exec` argv. `exec`, not `review`: `codex review` writes its
@@ -131,11 +118,8 @@ export async function spawnCodexReview(
   env: ReviewerEnv = process.env,
   options?: ReviewSpawnOptions,
 ): Promise<number> {
-  const codexExecutable = reviewExecutable("codex", env);
-  if (codexExecutable === undefined) {
-    process.stderr.write("Codex executable unavailable outside the repository.\n");
-    return 1;
-  }
+  const codexExecutable = requireReviewerExecutable("codex", "Codex", env, options);
+  if (codexExecutable === undefined) return 1;
   const reviewConfig = loadConfig().review;
   const model = options?.model !== undefined ? options.model : reviewConfig.codexModel;
   const outDir = mkdtempSync(path.join(tmpdir(), "agent-tool-codex-"));
@@ -149,7 +133,8 @@ export async function spawnCodexReview(
         // never be read as the previous attempt's stale message.
         attempt += 1;
         const lastMessageFile = path.join(outDir, `review-${attempt}.md`);
-        const result = await withReviewDiagnostics("codex", fd => spawnReviewer(
+        const { result, exitCode } = await executeReviewerProcess(
+          "codex",
           codexExecutable,
           buildCodexReviewArgs(
             effort,
@@ -159,49 +144,31 @@ export async function spawnCodexReview(
             model,
           ),
           {
-            stderr: fd,
             input: prompt,
-            maxBuffer: MAX_BUFFER_BYTES,
             timeoutMs: reviewConfig.timeoutMs,
             // Codex loads project AGENTS.md from its cwd. Keep cwd neutral and
             // grant read-only access to the reviewed repository explicitly.
             cwd: outDir,
             env,
           },
-        ));
-        const exitCode = spawnExitCode("codex", result);
-        return { exitCode, review: readLastMessage(lastMessageFile) };
+        );
+        return {
+          exitCode,
+          review: readLastMessage(lastMessageFile),
+          ...(exitCode !== 0
+            ? {
+                failureReason: classifyReviewerFailure("codex", result, {
+                  stderrText: result.stderrTail,
+                  stdoutText: result.stdout,
+                }),
+              }
+            : {}),
+        };
       },
       options?.onOutcome,
+      options?.onAttempt,
     );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
-}
-
-/**
- * Ask the local `codex` CLI to review the current branch's diff. Branch/PR/base
- * are derived from git + GitHub; when the branch has no PR yet the diff is
- * taken against the default branch, so a review can run before the PR is
- * opened. The effort level defaults to `high` for Codex.
- */
-export function solicitCodexReview(
-  rootDir: string,
-  effortArg?: string,
-): Promise<number> {
-  assertReviewerEnabled("codex");
-  const effort = resolveReviewEffort(effortArg, DEFAULT_CODEX_EFFORT);
-  const context = resolveReviewContext();
-  return withPinnedReviewInput(rootDir, context, (input) => {
-    const prompt = buildReviewPrompt({
-      context,
-      diff: input.diff,
-      reviewInstructions: input.reviewInstructions,
-      accessNote: CODEX_ACCESS_NOTE,
-      repositoryRoot: input.snapshotRoot,
-      generatedFiles: input.generatedFiles,
-    });
-
-    return spawnCodexReview(prompt, effort, input.snapshotRoot);
-  });
 }

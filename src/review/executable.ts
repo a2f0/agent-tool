@@ -1,5 +1,5 @@
 import { outsideExecutable } from "../system/executable";
-import type { ReviewerEnv } from "./runReview";
+import type { ReviewerEnv } from "./reviewerProcess";
 
 // The generic PATH lookup lives in the primitives layer; re-exported for existing callers.
 export { outsideExecutable };

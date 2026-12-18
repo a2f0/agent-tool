@@ -268,10 +268,14 @@ describe("review --model validation and stderr review-receipt", () => {
         event: "review-receipt",
         reviewer: harness,
         model,
+        actualModel: null,
         effort,
         baseCommit: setup.baseCommit,
         headCommit: setup.headCommit,
         verdict: expectedVerdict,
+        reason: null,
+        durationMs: expect.any(Number),
+        attempts: 1,
       });
     }
 
@@ -288,14 +292,18 @@ describe("review --model validation and stderr review-receipt", () => {
       event: "review-receipt",
       reviewer: "claude",
       model: "claude-configured",
+      actualModel: null,
       effort: "xhigh",
       baseCommit: setup.baseCommit,
       headCommit: setup.headCommit,
       verdict: "CLEAN",
+      reason: null,
+      durationMs: expect.any(Number),
+      attempts: 1,
     });
   }, 60_000);
 
-  test("emits verdict: null in review-receipt when a review fails or exhausts retries and omits receipt on HEAD drift", () => {
+  test("emits verdict: null and failure reason in review-receipt on failure, exhausted retries, and HEAD drift", () => {
     const setup = createReviewFixture();
     writeFileSync(
       path.join(setup.bin, "claude"),
@@ -313,13 +321,17 @@ describe("review --model validation and stderr review-receipt", () => {
       event: "review-receipt",
       reviewer: "claude",
       model: null,
+      actualModel: null,
       effort: "xhigh",
       baseCommit: setup.baseCommit,
       headCommit: setup.headCommit,
       verdict: null,
+      reason: "quota",
+      durationMs: expect.any(Number),
+      attempts: 1,
     });
 
-    // Exit 0 twice with no verdict exhausts retries, exits 1, and still emits verdict: null.
+    // Exit 0 twice with no verdict exhausts retries, exits 1, and emits degenerate-output.
     writeFileSync(
       path.join(setup.bin, "claude"),
       "#!/bin/sh\ncat > /dev/null\nprintf 'I will review this diff.\\n'\nexit 0\n",
@@ -337,13 +349,17 @@ describe("review --model validation and stderr review-receipt", () => {
       event: "review-receipt",
       reviewer: "claude",
       model: null,
+      actualModel: null,
       effort: "xhigh",
       baseCommit: setup.baseCommit,
       headCommit: setup.headCommit,
       verdict: null,
+      reason: "degenerate-output",
+      durationMs: expect.any(Number),
+      attempts: 2,
     });
 
-    // If HEAD moves during review, fail loudly without emitting a receipt.
+    // If HEAD moves during review, fail loudly and emit a head-moved receipt.
     writeFileSync(
       path.join(setup.bin, "claude"),
       `#!/bin/sh\ncat > /dev/null\ngit -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${JSON.stringify(setup.repo)} commit --allow-empty -qm 'chore: drift'\nprintf 'VERDICT: CLEAN\\n'\n`,
@@ -356,6 +372,18 @@ describe("review --model validation and stderr review-receipt", () => {
     );
     expect(drifted.status).toBe(1);
     expect(drifted.stderr).toContain("HEAD changed during review");
-    expect(parseReceipt(drifted.stderr)).toBeNull();
+    expect(parseReceipt(drifted.stderr)).toEqual({
+      event: "review-receipt",
+      reviewer: "claude",
+      model: null,
+      actualModel: null,
+      effort: "xhigh",
+      baseCommit: setup.baseCommit,
+      headCommit: setup.headCommit,
+      verdict: null,
+      reason: "head-moved",
+      durationMs: expect.any(Number),
+      attempts: 1,
+    });
   }, 60_000);
 });
