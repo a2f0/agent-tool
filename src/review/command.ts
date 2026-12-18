@@ -153,10 +153,11 @@ function formatSyncText(result: SyncReviewsResult): string {
     `Review sync${suffix}: ${result.bucket}${result.prefix ? `/${result.prefix}` : ""}`,
     `Local events: ${result.totalLocal} total, ${result.alreadySynced} already synced, ${result.pending} pending`,
   ];
-  if (!result.dryRun) {
-    lines.push(
-      `Result: ${result.uploaded} uploaded, ${result.failed} failed${result.timedOut ? " (timed out)" : ""}`,
-    );
+  if (result.status === "synced") {
+    lines.push(`Result: ${result.uploaded} uploaded, 0 failed`);
+  } else if (result.status === "partial") {
+    const note = result.timedOut ? " (timed out)" : result.authFailed ? " (auth failed)" : "";
+    lines.push(`Result: ${result.uploaded} uploaded, ${result.failed} failed${note}`);
   }
   if (result.skipped.length > 0) {
     lines.push(`Skipped local files (${result.skipped.length}):`);
@@ -164,7 +165,7 @@ function formatSyncText(result: SyncReviewsResult): string {
       lines.push(`  ${safeInline(item.file)}: ${safeInline(item.reason)}`);
     }
   }
-  if (result.errors.length > 0) {
+  if (result.status === "partial" && result.errors.length > 0) {
     lines.push(`Upload errors (${result.errors.length}):`);
     for (const err of result.errors) lines.push(`  ${safeInline(err)}`);
   }

@@ -1,8 +1,7 @@
-import { existsSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { readRegularFile } from "../system/files";
 import { isRecord, nonNegativeInt } from "./modelMetadata";
 
 export const TELEMETRY_CONFIG_SCHEMA_VERSION = 1 as const;
@@ -182,21 +181,70 @@ function parseCredentialsSpec(
   };
 }
 
+function isDanglingLink(filePath: string): boolean {
+  try {
+    return lstatSync(filePath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Follow symlinks for dotfiles setups while failing closed on dangling links or irregular files. */
+function readFollowLinksFile(
+  filePath: string,
+  label: string,
+): { status: "missing" } | { status: "file"; contents: string; realPath: string } {
+  let stats: Stats;
+  try {
+    stats = statSync(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (isDanglingLink(filePath)) {
+        throw new Error(`Cannot read ${label} '${filePath}': dangling link.`);
+      }
+      return { status: "missing" };
+    }
+    throw new Error(
+      `Cannot read ${label} '${filePath}': ${(error as NodeJS.ErrnoException).code ?? String(error)}.`,
+    );
+  }
+  if (!stats.isFile()) {
+    throw new Error(`${label} '${filePath}' must be a regular file.`);
+  }
+  return {
+    status: "file",
+    contents: readFileSync(filePath, "utf8"),
+    realPath: realpathSync(filePath),
+  };
+}
+
+function assertOutsideCheckout(realFilePath: string, checkoutDir: string | undefined, label: string): void {
+  if (!checkoutDir) return;
+  let realCheckout: string;
+  try {
+    realCheckout = realpathSync(checkoutDir);
+  } catch {
+    realCheckout = path.resolve(checkoutDir);
+  }
+  const rel = path.relative(realCheckout, realFilePath);
+  if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+    throw new Error(
+      `Refusing ${label} inside the repository checkout ('${realFilePath}'); telemetry configuration must live outside the repository.`,
+    );
+  }
+}
+
 /** Parse and validate `telemetry.json` from `configPath`. */
 export function loadTelemetryConfig(
   configPath: string = telemetryConfigPath(),
   env: NodeJS.ProcessEnv = process.env,
+  checkoutDir?: string,
 ): TelemetryConfigResult {
-  if (!existsSync(configPath)) {
-    return { status: "disabled", path: configPath, reason: "Telemetry config file not found." };
-  }
-  const read = readRegularFile(configPath);
+  const read = readFollowLinksFile(configPath, "Telemetry config");
   if (read.status === "missing") {
     return { status: "disabled", path: configPath, reason: "Telemetry config file not found." };
   }
-  if (read.status !== "file") {
-    throw new Error(`Telemetry config '${configPath}' must be a regular file.`);
-  }
+  assertOutsideCheckout(read.realPath, checkoutDir, "telemetry config");
   let raw: unknown;
   try {
     raw = JSON.parse(read.contents);
@@ -297,11 +345,13 @@ export function parseEnvFile(source: string): Record<string, string> {
 export function resolveSyncCredentials(
   spec: ReviewsSyncCredentialsSpec,
   env: NodeJS.ProcessEnv = process.env,
+  checkoutDir?: string,
 ): { readonly accessKeyId: string; readonly secretAccessKey: string } {
   let fileValues: Record<string, string> = {};
   if (spec.envFile) {
-    const read = readRegularFile(spec.envFile);
+    const read = readFollowLinksFile(spec.envFile, "Telemetry credentials file");
     if (read.status === "file") {
+      assertOutsideCheckout(read.realPath, checkoutDir, "telemetry credentials file");
       fileValues = parseEnvFile(read.contents);
     } else if (!env[spec.accessKeyIdEnv]?.trim() || !env[spec.secretAccessKeyEnv]?.trim()) {
       throw new Error(`Telemetry credentials file '${spec.envFile}' could not be read.`);

@@ -203,7 +203,7 @@ export async function mergeReviewedHead(rootDir: string, subject: string | undef
   const status = squashMerge(rootDir, subject, expectedHead, baseBranch);
   if (status === 0) {
     refreshPrReviewSummaryAfterMerge(rootDir, identity, baseOid, expectedHead);
-    await syncReviewsBestEffort();
+    await syncReviewsBestEffort({ checkoutDir: rootDir });
   }
   return status;
 }

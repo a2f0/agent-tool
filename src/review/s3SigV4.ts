@@ -14,7 +14,16 @@ export interface S3ListPage {
   readonly nextContinuationToken?: string;
 }
 
-function sha256Hex(data: string | Uint8Array): string {
+export class S3HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, detail: string) {
+    super(`HTTP ${status}${detail ? `: ${detail}` : ""}`);
+    this.status = status;
+  }
+}
+
+export function sha256Hex(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
@@ -48,20 +57,22 @@ function buildCanonicalQuery(params: ReadonlyArray<readonly [string, string]>): 
     .join("&");
 }
 
-function buildSignedRequest(
+/** Build an AWS SigV4-signed URL and headers for an S3-compatible request. */
+export function buildSignedRequest(
   config: S3RequestConfig,
   method: "GET" | "PUT",
   objectKey: string,
   queryParams: ReadonlyArray<readonly [string, string]>,
   body: string,
   contentType?: string,
+  now: Date = new Date(),
 ): { readonly url: string; readonly headers: Record<string, string> } {
   const base = new URL(config.endpoint);
   const basePath = base.pathname.replace(/\/+$/, "");
   const suffix = objectKey ? `/${config.bucket}/${objectKey}` : `/${config.bucket}`;
   const canonicalUri = encodePathSegments(`${basePath}${suffix}`);
   const canonicalQuery = buildCanonicalQuery(queryParams);
-  const { amzDate, dateStamp } = formatAmzDate(new Date());
+  const { amzDate, dateStamp } = formatAmzDate(now);
   const payloadHash = sha256Hex(body);
 
   const signedEntries: Array<[string, string]> = [
@@ -112,6 +123,7 @@ function decodeXmlEntities(value: string): string {
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
     .replaceAll("&lt;", "<")
+    .replaceAll(">", ">")
     .replaceAll("&gt;", ">")
     .replaceAll("&amp;", "&");
 }
@@ -143,11 +155,12 @@ export async function s3PutObject(
     method: "PUT",
     headers,
     body,
+    redirect: "error",
     signal,
   });
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
-    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    throw new S3HttpError(response.status, detail);
   }
 }
 
@@ -167,11 +180,12 @@ export async function s3ListObjectsV2(
   const response = await fetch(url, {
     method: "GET",
     headers,
+    redirect: "error",
     signal,
   });
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
-    throw new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    throw new S3HttpError(response.status, detail);
   }
   return parseListBucketXml(await response.text());
 }

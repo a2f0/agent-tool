@@ -10,11 +10,12 @@ import {
 } from "node:fs";
 import path from "node:path";
 
+import { checkoutRoot } from "../workflows/core";
 import { assertNoLinks, readRegularFile } from "../system/files";
 import { reviewLedgerDir } from "./ledger";
 import { isRecord } from "./modelMetadata";
 import { type SkippedLedgerFile, walkReviewLedgerFiles } from "./readLedger";
-import { s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
+import { S3HttpError, s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
 import {
   loadTelemetryConfig,
   resolveSyncCredentials,
@@ -25,6 +26,7 @@ import {
 export const SYNC_INDEX_SCHEMA_VERSION = 1 as const;
 const SYNC_INDEX_FILE = "synced.json";
 const UPLOAD_CONCURRENCY = 8;
+const MAX_REPORTED_ERRORS = 20;
 
 class SyncTimeoutError extends Error {
   constructor() {
@@ -47,29 +49,42 @@ export interface LocalEventFile {
   readonly contents: string;
 }
 
+interface SyncSummaryBase {
+  readonly full: boolean;
+  readonly configPath: string;
+  readonly ledgerDir: string;
+  readonly bucket: string;
+  readonly prefix: string;
+  readonly totalLocal: number;
+  readonly alreadySynced: number;
+  readonly pending: number;
+  readonly skipped: readonly SkippedLedgerFile[];
+}
+
 export type SyncReviewsResult =
   | {
       readonly status: "disabled";
       readonly configPath: string;
       readonly reason: string;
     }
-  | {
-      readonly status: "preview" | "synced" | "partial";
+  | (SyncSummaryBase & {
+      readonly status: "preview";
+      readonly dryRun: true;
+    })
+  | (SyncSummaryBase & {
+      readonly status: "synced";
+      readonly dryRun: false;
+      readonly uploaded: number;
+    })
+  | (SyncSummaryBase & {
+      readonly status: "partial";
       readonly dryRun: boolean;
-      readonly full: boolean;
-      readonly configPath: string;
-      readonly ledgerDir: string;
-      readonly bucket: string;
-      readonly prefix: string;
-      readonly totalLocal: number;
-      readonly alreadySynced: number;
-      readonly pending: number;
       readonly uploaded: number;
       readonly failed: number;
       readonly timedOut: boolean;
-      readonly skipped: readonly SkippedLedgerFile[];
+      readonly authFailed: boolean;
       readonly errors: readonly string[];
-    };
+    });
 
 export interface SyncReviewsOptions {
   readonly full?: boolean;
@@ -77,7 +92,17 @@ export interface SyncReviewsOptions {
   readonly timeoutMs?: number;
   readonly ledgerDir?: string;
   readonly configPath?: string;
+  readonly checkoutDir?: string;
   readonly env?: NodeJS.ProcessEnv;
+}
+
+function detectCheckoutDir(explicit?: string): string | undefined {
+  if (explicit) return explicit;
+  try {
+    return checkoutRoot();
+  } catch {
+    return undefined;
+  }
 }
 
 function remoteKeyFor(prefix: string, dateName: string, fileName: string): string {
@@ -212,11 +237,16 @@ async function listRemoteEventKeys(
   return keys;
 }
 
+function isAuthError(error: unknown): boolean {
+  return error instanceof S3HttpError && (error.status === 401 || error.status === 403);
+}
+
 /** Upload pending local v1 review ledger events to the configured private R2 bucket. */
 export async function syncReviews(options: SyncReviewsOptions = {}): Promise<SyncReviewsResult> {
   const env = options.env ?? process.env;
+  const checkoutDir = detectCheckoutDir(options.checkoutDir);
   const configPath = options.configPath ?? telemetryConfigPath(env);
-  const loaded = loadTelemetryConfig(configPath, env);
+  const loaded = loadTelemetryConfig(configPath, env, checkoutDir);
   if (loaded.status === "disabled") {
     return { status: "disabled", configPath: loaded.path, reason: loaded.reason };
   }
@@ -234,7 +264,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
 
   let client: S3RequestConfig | null = null;
   if (needsClient) {
-    const creds = resolveSyncCredentials(config.credentials, env);
+    const creds = resolveSyncCredentials(config.credentials, env, checkoutDir);
     client = {
       bucket: config.bucket,
       endpoint: config.endpoint,
@@ -250,7 +280,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     try {
       remoteKeys = await listRemoteEventKeys(client!, config.prefix, deadlineMs);
     } catch (error) {
-      if (error instanceof SyncTimeoutError) {
+      if (error instanceof SyncTimeoutError || isAuthError(error)) {
         return {
           status: "partial",
           dryRun,
@@ -263,10 +293,13 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           alreadySynced: 0,
           pending: files.length,
           uploaded: 0,
-          failed: 0,
-          timedOut: true,
+          failed: isAuthError(error) ? 1 : 0,
+          timedOut: error instanceof SyncTimeoutError,
+          authFailed: isAuthError(error),
           skipped,
-          errors: [],
+          errors: isAuthError(error)
+            ? [`list: ${error instanceof Error ? error.message : String(error)}`]
+            : [],
         };
       }
       throw error;
@@ -281,24 +314,20 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   }
 
   const pendingFiles = files.filter((f) => !alreadySyncedKeys.has(f.relPath));
+  const summaryBase: SyncSummaryBase = {
+    full,
+    configPath: loaded.path,
+    ledgerDir,
+    bucket: config.bucket,
+    prefix: config.prefix,
+    totalLocal: files.length,
+    alreadySynced: alreadySyncedKeys.size,
+    pending: pendingFiles.length,
+    skipped,
+  };
+
   if (dryRun) {
-    return {
-      status: "preview",
-      dryRun: true,
-      full,
-      configPath: loaded.path,
-      ledgerDir,
-      bucket: config.bucket,
-      prefix: config.prefix,
-      totalLocal: files.length,
-      alreadySynced: alreadySyncedKeys.size,
-      pending: pendingFiles.length,
-      uploaded: 0,
-      failed: 0,
-      timedOut: false,
-      skipped,
-      errors: [],
-    };
+    return { ...summaryBase, status: "preview", dryRun: true };
   }
 
   const nextKeys: Record<string, string> = {};
@@ -310,11 +339,12 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   let uploaded = 0;
   let failed = 0;
   let timedOut = false;
+  let authFailed = false;
   const errors: string[] = [];
   let cursor = 0;
 
   async function uploadWorker(): Promise<void> {
-    while (!timedOut) {
+    while (!timedOut && !authFailed) {
       const idx = cursor++;
       const file = pendingFiles[idx];
       if (!file) return;
@@ -330,7 +360,13 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           return;
         }
         failed += 1;
-        errors.push(`${file.relPath}: ${error instanceof Error ? error.message : String(error)}`);
+        if (errors.length < MAX_REPORTED_ERRORS) {
+          errors.push(`${file.relPath}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (isAuthError(error)) {
+          authFailed = true;
+          return;
+        }
       }
     }
   }
@@ -349,21 +385,17 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     });
   }
 
+  if (failed === 0 && !timedOut && !authFailed) {
+    return { ...summaryBase, status: "synced", dryRun: false, uploaded };
+  }
   return {
-    status: failed === 0 && !timedOut ? "synced" : "partial",
+    ...summaryBase,
+    status: "partial",
     dryRun: false,
-    full,
-    configPath: loaded.path,
-    ledgerDir,
-    bucket: config.bucket,
-    prefix: config.prefix,
-    totalLocal: files.length,
-    alreadySynced: alreadySyncedKeys.size,
-    pending: pendingFiles.length,
     uploaded,
     failed,
     timedOut,
-    skipped,
+    authFailed,
     errors,
   };
 }
@@ -373,22 +405,31 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
  * one compact warning on stderr and never throws or changes the caller's exit status.
  */
 export async function syncReviewsBestEffort(
-  options: { readonly ledgerDir?: string; readonly configPath?: string; readonly env?: NodeJS.ProcessEnv } = {},
+  options: {
+    readonly ledgerDir?: string;
+    readonly configPath?: string;
+    readonly checkoutDir?: string;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<void> {
   try {
     const env = options.env ?? process.env;
+    const checkoutDir = detectCheckoutDir(options.checkoutDir);
     const configPath = options.configPath ?? telemetryConfigPath(env);
-    const loaded = loadTelemetryConfig(configPath, env);
+    const loaded = loadTelemetryConfig(configPath, env, checkoutDir);
     if (loaded.status === "disabled") return;
     const result = await syncReviews({
       ...options,
       configPath,
+      checkoutDir,
       timeoutMs: loaded.reviews.postMergeTimeoutMs,
     });
     if (result.status === "partial") {
       const detail = result.timedOut
         ? `timed out after ${loaded.reviews.postMergeTimeoutMs}ms (${result.uploaded}/${result.pending} uploaded)`
-        : `${result.failed} upload(s) failed`;
+        : result.authFailed
+          ? `authentication failed (${result.errors[0] ?? "401/403"})`
+          : `${result.failed} upload(s) failed`;
       try {
         writeSync(2, `agent-tool reviews sync warning: ${detail}\n`);
       } catch {}

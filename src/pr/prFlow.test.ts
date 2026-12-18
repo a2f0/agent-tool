@@ -380,17 +380,21 @@ describe("PR CLI flows ported from a2f0.net", () => {
 async function invokeAsync(
   scenario: string,
   args: string[],
-  extra: NodeJS.ProcessEnv = {},
+  extra: Record<string, string | undefined> = {},
 ): Promise<{ status: number; stdout: string; stderr: string }> {
+  const childEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries({
+    ...process.env,
+    PATH: `${path.join(temporary, "tools")}${path.delimiter}${process.env.PATH}`,
+    PR_SCENARIO: scenario,
+    PR_HEAD: head,
+    ...extra,
+  })) {
+    if (v !== undefined) childEnv[k] = v;
+  }
   const proc = Bun.spawn([process.execPath, entry, ...args], {
     cwd: fixture,
-    env: {
-      ...process.env,
-      PATH: `${path.join(temporary, "tools")}${path.delimiter}${process.env.PATH}`,
-      PR_SCENARIO: scenario,
-      PR_HEAD: head,
-      ...extra,
-    },
+    env: childEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -511,6 +515,41 @@ async function invokeAsync(
       expect(stalled.status).toBe(0);
       expect(Date.now() - startedAt).toBeLessThan(4_000);
       expect(stalled.stderr).toContain("agent-tool reviews sync warning: timed out after 500ms");
+
+      // A telemetry config living inside the repository checkout (e.g. via repo .env) is refused and uploads nothing.
+      uploaded.clear();
+      rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+      const repoTelemetry = path.join(fixture, "repo-telemetry.json");
+      writeFileSync(
+        repoTelemetry,
+        JSON.stringify({
+          schemaVersion: 1,
+          reviews: {
+            enabled: true,
+            bucket: "reviews-bucket",
+            endpoint: `http://127.0.0.1:${okServer.port}`,
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(fixture, ".env"),
+        `AGENT_TOOL_TELEMETRY_CONFIG=${repoTelemetry}\nAGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=repo-key\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=repo-secret\n`,
+      );
+      git("add", "repo-telemetry.json", ".env");
+      git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "chore: add repo dotenv",
+      );
+      head = git("rev-parse", "HEAD");
+      git("push", "-q", path.join(temporary, "remote.git"), "feature");
+
+      const envAttack = await invokeAsync("merged", ["pr", "merge", "", head, "production"], {
+        AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+        AGENT_TOOL_TELEMETRY_CONFIG: undefined,
+      });
+      expect(envAttack.status).toBe(0);
+      expect(uploaded.size).toBe(0);
+      expect(envAttack.stderr).toContain("inside the repository checkout");
     } finally {
       okServer.stop(true);
       stalledServer.stop(true);

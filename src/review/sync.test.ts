@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import {
   mkdirSync,
@@ -20,6 +21,7 @@ import {
   type ReviewLedgerEvent,
   type ReviewStartedEvent,
 } from "./ledger";
+import { buildSignedRequest, sha256Hex } from "./s3SigV4";
 import { syncReviews, syncReviewsBestEffort } from "./sync";
 import {
   DEFAULT_ACCESS_KEY_ID_ENV,
@@ -132,11 +134,15 @@ interface MockS3Options {
   readonly pageSize?: number;
   readonly putDelayMs?: number;
   readonly failPutKeys?: ReadonlySet<string>;
+  readonly authErrorStatus?: 401 | 403;
+  readonly redirectTo?: string;
 }
 
 interface MockS3 {
   readonly endpoint: string;
   readonly objects: Map<string, string>;
+  readonly seenAuthHeaders: string[];
+  readonly seenSecurityTokens: Array<string | null>;
   putCalls: string[];
   listCalls: number;
 }
@@ -144,6 +150,8 @@ interface MockS3 {
 function startMockS3(options: MockS3Options): MockS3 {
   const objects = new Map<string, string>();
   const putCalls: string[] = [];
+  const seenAuthHeaders: string[] = [];
+  const seenSecurityTokens: Array<string | null> = [];
   let listCalls = 0;
   const pageSize = options.pageSize ?? 1000;
 
@@ -151,6 +159,16 @@ function startMockS3(options: MockS3Options): MockS3 {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
+      if (options.redirectTo) {
+        return new Response(null, { status: 307, headers: { Location: options.redirectTo } });
+      }
+      const auth = req.headers.get("authorization") ?? "";
+      seenAuthHeaders.push(auth);
+      seenSecurityTokens.push(req.headers.get("x-amz-security-token"));
+      if (!auth.startsWith("AWS4-HMAC-SHA256 Credential=test-access-key/")) {
+        return new Response("InvalidSignature", { status: 403 });
+      }
+
       const url = new URL(req.url);
       const bucketPrefix = `/${options.bucket}`;
       if (url.pathname !== bucketPrefix && !url.pathname.startsWith(`${bucketPrefix}/`)) {
@@ -158,13 +176,22 @@ function startMockS3(options: MockS3Options): MockS3 {
       }
       const key = decodeURIComponent(url.pathname.slice(bucketPrefix.length).replace(/^\/+/, ""));
 
+      if (options.authErrorStatus) {
+        if (req.method === "PUT") putCalls.push(key);
+        return new Response("AccessDenied", { status: options.authErrorStatus });
+      }
+
       if (req.method === "PUT") {
         if (options.putDelayMs) await Bun.sleep(options.putDelayMs);
         putCalls.push(key);
+        const body = await req.text();
+        if (req.headers.get("x-amz-content-sha256") !== sha256Hex(body)) {
+          return new Response("XAmzContentSHA256Mismatch", { status: 400 });
+        }
         if (options.failPutKeys?.has(key)) {
           return new Response("InternalError", { status: 500 });
         }
-        objects.set(key, await req.text());
+        objects.set(key, body);
         return new Response(null, { status: 200, headers: { ETag: '"mock-etag"' } });
       }
 
@@ -203,6 +230,8 @@ function startMockS3(options: MockS3Options): MockS3 {
   return {
     endpoint: `http://127.0.0.1:${server.port}`,
     objects,
+    seenAuthHeaders,
+    seenSecurityTokens,
     putCalls,
     get listCalls() {
       return listCalls;
@@ -247,7 +276,7 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
       accessKeyId: "nope",
     },
@@ -258,7 +287,7 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
       credentials: { secretAccessKey: "nope" },
     },
@@ -275,7 +304,7 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "http://example.r2.cloudflarestorage.com",
     },
   }, "http.json");
@@ -285,7 +314,7 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com/?foo=bar",
     },
   }, "query.json");
@@ -305,12 +334,30 @@ test("loadTelemetryConfig rejects raw secret keys, unknown keys, non-https remot
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
       credentials: { accessKeyIdEnv: "GITHUB_TOKEN" },
     },
   }, "disallowed-env.json");
   expect(() => loadTelemetryConfig(disallowedEnv)).toThrow(/AGENT_TOOL_REVIEWS_/);
+
+  // Dotfiles symlink works; dangling symlink fails closed; config inside checkout is refused.
+  const realTarget = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: {
+      enabled: true,
+      bucket: "example-reviews-bucket",
+      endpoint: "https://example.r2.cloudflarestorage.com",
+    },
+  }, "dotfiles-telemetry.json");
+  const linked = path.join(dir, "linked-telemetry.json");
+  symlinkSync(realTarget, linked);
+  expect(loadTelemetryConfig(linked).status).toBe("enabled");
+  expect(() => loadTelemetryConfig(linked, {}, dir)).toThrow(/inside the repository checkout/);
+
+  const dangling = path.join(dir, "dangling-telemetry.json");
+  symlinkSync(path.join(dir, "does-not-exist.json"), dangling);
+  expect(() => loadTelemetryConfig(dangling)).toThrow(/dangling link/);
 });
 
 test("parseEnvFile and resolveSyncCredentials support env overrides, envFile, and ~/ expansion", () => {
@@ -336,7 +383,7 @@ test("parseEnvFile and resolveSyncCredentials support env overrides, envFile, an
     schemaVersion: 1,
     reviews: {
       enabled: true,
-      bucket: "tearleads-reviews-prod",
+      bucket: "example-reviews-bucket",
       endpoint: "https://example.r2.cloudflarestorage.com",
       credentials: { envFile: "~/secrets/uploader.env" },
     },
@@ -405,17 +452,18 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   expect(mock.listCalls).toBe(0);
 
   // First real sync uploads all 3 valid events and writes synced.json with 0600 permissions,
-  // ignoring ambient AWS/S3 session token variables.
+  // ignoring ambient AWS/S3 session token variables and sending valid SigV4 headers.
   const first = await syncReviews({
     ledgerDir,
     configPath,
     env: { ...TEST_CREDS_ENV, AWS_SESSION_TOKEN: "ambient-aws", S3_SESSION_TOKEN: "ambient-s3" },
   });
   expect(first.status).toBe("synced");
-  if (first.status === "disabled") return;
+  if (first.status !== "synced") return;
   expect(first.uploaded).toBe(3);
   expect(first.alreadySynced).toBe(0);
-  expect(first.failed).toBe(0);
+  expect(mock.seenAuthHeaders).toHaveLength(3);
+  expect(mock.seenSecurityTokens.every((t) => t === null)).toBe(true);
   expect(mock.objects.size).toBe(3);
   expect([...mock.objects.keys()].sort()).toEqual([
     "reviews/v1/events/2026-12-18/carry-1.carried.json",
@@ -429,7 +477,7 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   mock.putCalls.length = 0;
   const second = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
   expect(second.status).toBe("synced");
-  if (second.status === "disabled") return;
+  if (second.status !== "synced") return;
   expect(second.alreadySynced).toBe(3);
   expect(second.pending).toBe(0);
   expect(second.uploaded).toBe(0);
@@ -440,7 +488,7 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   writeEvent(ledgerDir, makeCarried({ id: "carry-2", at: "2026-12-19T01:00:00.000Z" }));
   const third = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
   expect(third.status).toBe("synced");
-  if (third.status === "disabled") return;
+  if (third.status !== "synced") return;
   expect(third.totalLocal).toBe(4);
   expect(third.alreadySynced).toBe(3);
   expect(third.pending).toBe(1);
@@ -477,7 +525,7 @@ test("syncReviews --full reconciles paginated remote listings and re-uploads mis
 
   const full = await syncReviews({ full: true, ledgerDir, configPath, env: TEST_CREDS_ENV });
   expect(full.status).toBe("synced");
-  if (full.status === "disabled") return;
+  if (full.status !== "synced") return;
   expect(full.full).toBe(true);
   expect(full.alreadySynced).toBe(2);
   expect(full.pending).toBe(1);
@@ -499,7 +547,7 @@ test("syncReviews --full reconciles paginated remote listings and re-uploads mis
   mock.putCalls.length = 0;
   const switched = await syncReviews({ ledgerDir, configPath: newPrefixConfig, env: TEST_CREDS_ENV });
   expect(switched.status).toBe("synced");
-  if (switched.status === "disabled") return;
+  if (switched.status !== "synced") return;
   expect(switched.alreadySynced).toBe(0);
   expect(switched.uploaded).toBe(3);
   expect(mock.putCalls.every((key) => key.startsWith("alt/v1/events/"))).toBe(true);
@@ -524,7 +572,7 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
 
   const partial = await syncReviews({ ledgerDir, configPath: flakyConfig, env: TEST_CREDS_ENV });
   expect(partial.status).toBe("partial");
-  if (partial.status === "disabled") return;
+  if (partial.status !== "partial") return;
   expect(partial.uploaded).toBe(1);
   expect(partial.failed).toBe(1);
   expect(partial.errors).toHaveLength(1);
@@ -550,8 +598,39 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
     env: TEST_CREDS_ENV,
   });
   expect(timedOut.status).toBe("partial");
-  if (timedOut.status === "disabled") return;
+  if (timedOut.status !== "partial") return;
   expect(timedOut.timedOut).toBe(true);
+
+  // Auth errors (403) stop immediately rather than sending one request per event.
+  const manyLedger = path.join(dir, "many-ledger");
+  for (let i = 0; i < 20; i += 1) {
+    writeEvent(manyLedger, makeCarried({ id: `carry-auth-${i}` }));
+  }
+  const authMock = startMockS3({ bucket: "reviews-bucket", authErrorStatus: 403 });
+  const authConfig = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: authMock.endpoint },
+  }, "auth-err.json");
+  const authRes = await syncReviews({ ledgerDir: manyLedger, configPath: authConfig, env: TEST_CREDS_ENV });
+  expect(authRes.status).toBe("partial");
+  if (authRes.status !== "partial") return;
+  expect(authRes.authFailed).toBe(true);
+  expect(authMock.putCalls.length).toBeLessThan(20);
+
+  // Redirects are refused (redirect: "error") rather than resending payloads elsewhere.
+  const redirMock = startMockS3({
+    bucket: "reviews-bucket",
+    redirectTo: "http://127.0.0.1:1/never-follow",
+  });
+  const redirConfig = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: redirMock.endpoint },
+  }, "redir.json");
+  const redirRes = await syncReviews({ ledgerDir, configPath: redirConfig, env: TEST_CREDS_ENV });
+  expect(redirRes.status).toBe("partial");
+  if (redirRes.status !== "partial") return;
+  expect(redirRes.uploaded).toBe(0);
+  expect(redirRes.failed).toBeGreaterThan(0);
 
   // Best-effort sync swallows broken config / missing credentials without throwing.
   const badConfig = writeTelemetryConfig(dir, { schemaVersion: 99 }, "bad.json");
@@ -707,6 +786,54 @@ test("telemetryConfigPath honors AGENT_TOOL_TELEMETRY_CONFIG and XDG_CONFIG_HOME
   );
   expect(telemetryConfigPath({ HOME: "/tmp/home" })).toBe(
     "/tmp/home/.config/agent-tool/telemetry.json",
+  );
+});
+
+test("buildSignedRequest produces deterministic AWS SigV4 signatures matching the known-answer derivation", () => {
+  const config = {
+    bucket: "example-reviews-bucket",
+    endpoint: "https://account.r2.cloudflarestorage.com",
+    region: "auto",
+    accessKeyId: "AKIAEXAMPLE123",
+    secretAccessKey: "SECRETEXAMPLE456",
+  };
+  const body = '{"ok":true}\n';
+  const now = new Date("2026-12-18T12:00:00.000Z");
+  const signed = buildSignedRequest(
+    config,
+    "PUT",
+    "reviews/v1/events/2026-12-18/run-1.started.json",
+    [],
+    body,
+    "application/json",
+    now,
+  );
+  expect(signed.url).toBe(
+    "https://account.r2.cloudflarestorage.com/example-reviews-bucket/reviews/v1/events/2026-12-18/run-1.started.json",
+  );
+  expect(signed.headers["x-amz-date"]).toBe("20261218T120000Z");
+  expect(signed.headers["x-amz-content-sha256"]).toBe(sha256Hex(body));
+  expect(signed.headers["x-amz-security-token"]).toBeUndefined();
+
+  // Independently compute the canonical AWS SigV4 signature for this fixed request.
+  const payloadHash = sha256Hex(body);
+  const canonicalRequest = [
+    "PUT",
+    "/example-reviews-bucket/reviews/v1/events/2026-12-18/run-1.started.json",
+    "",
+    `content-type:application/json\nhost:account.r2.cloudflarestorage.com\nx-amz-content-sha256:${payloadHash}\nx-amz-date:20261218T120000Z\n`,
+    "content-type;host;x-amz-content-sha256;x-amz-date",
+    payloadHash,
+  ].join("\n");
+  const scope = "20261218/auto/s3/aws4_request";
+  const stringToSign = `AWS4-HMAC-SHA256\n20261218T120000Z\n${scope}\n${sha256Hex(canonicalRequest)}`;
+  const kDate = createHmac("sha256", "AWS4SECRETEXAMPLE456").update("20261218").digest();
+  const kRegion = createHmac("sha256", kDate).update("auto").digest();
+  const kService = createHmac("sha256", kRegion).update("s3").digest();
+  const kSigning = createHmac("sha256", kService).update("aws4_request").digest();
+  const expectedSig = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+  expect(signed.headers.Authorization).toBe(
+    `AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/${scope}, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=${expectedSig}`,
   );
 });
 
