@@ -320,7 +320,7 @@ export function assertOutsideCheckouts(
       (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
     ) {
       throw new Error(
-        `Refusing ${label} inside the repository checkout ('${realTarget}'); telemetry configuration and ledger data must live outside the repository.`,
+        `Refusing ${label} inside the repository checkout '${realCheckout}' ('${realTarget}'); telemetry configuration and ledger data must live outside the repository.`,
       );
     }
   }

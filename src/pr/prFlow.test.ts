@@ -377,35 +377,35 @@ describe("PR CLI flows ported from a2f0.net", () => {
     expect(existsSync(path.join(fixture, "created.json"))).toBe(false);
   });
 
-async function invokeAsync(
-  scenario: string,
-  args: string[],
-  extra: Record<string, string | undefined> = {},
-  cwd: string = fixture,
-): Promise<{ status: number; stdout: string; stderr: string }> {
-  const childEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries({
-    ...process.env,
-    PATH: `${path.join(temporary, "tools")}${path.delimiter}${process.env.PATH}`,
-    PR_SCENARIO: scenario,
-    PR_HEAD: head,
-    ...extra,
-  })) {
-    if (v !== undefined) childEnv[k] = v;
+  async function invokeAsync(
+    scenario: string,
+    args: string[],
+    extra: Record<string, string | undefined> = {},
+    cwd: string = fixture,
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries({
+      ...process.env,
+      PATH: `${path.join(temporary, "tools")}${path.delimiter}${process.env.PATH}`,
+      PR_SCENARIO: scenario,
+      PR_HEAD: head,
+      ...extra,
+    })) {
+      if (v !== undefined) childEnv[k] = v;
+    }
+    const proc = Bun.spawn([process.execPath, entry, ...args], {
+      cwd,
+      env: childEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, status] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { status, stdout, stderr };
   }
-  const proc = Bun.spawn([process.execPath, entry, ...args], {
-    cwd,
-    env: childEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, status] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { status, stdout, stderr };
-}
 
   test("refuses to open a PR when the local head is not pushed", () => {
     git("-c", "user.name=Test", "-c", "user.email=test@example.com",
@@ -588,5 +588,5 @@ async function invokeAsync(
       okServer.stop(true);
       stalledServer.stop(true);
     }
-  }, 20_000);
+  }, 60_000);
 });

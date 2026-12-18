@@ -31,6 +31,7 @@ const UPLOAD_CONCURRENCY = 8;
 const MAX_REPORTED_ERRORS = 20;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const CHECKPOINT_EVERY_UPLOADS = 50;
+const MAX_CONSECUTIVE_FAILURES = 10;
 
 class SyncDeadlineError extends Error {
   constructor() {
@@ -410,12 +411,14 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   let uploaded = 0;
   let alreadyRemote = 0;
   let failed = 0;
+  let consecutiveFailures = 0;
+  let abortedOnFailures = false;
   const runState: { stopReason: SyncStopReason } = { stopReason: "none" };
   const errors: string[] = [];
   let cursor = 0;
 
   async function uploadWorker(): Promise<void> {
-    while (runState.stopReason === "none") {
+    while (runState.stopReason === "none" && !abortedOnFailures) {
       const idx = cursor++;
       const file = pendingFiles[idx];
       if (!file) return;
@@ -425,6 +428,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           (signal) => s3PutObject(client!, file.remoteKey, file.contents, signal),
           requestTimeoutMs,
         );
+        consecutiveFailures = 0;
         nextKeys[file.relPath] = new Date().toISOString();
         if (putOutcome === "exists") alreadyRemote += 1;
         else uploaded += 1;
@@ -439,11 +443,16 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           return;
         }
         failed += 1;
+        consecutiveFailures += 1;
         if (errors.length < MAX_REPORTED_ERRORS) {
           errors.push(`${file.relPath}: ${error instanceof Error ? error.message : String(error)}`);
         }
         if (isAuthError(error)) {
           runState.stopReason = nextSyncStopReason(runState.stopReason, "auth");
+          return;
+        }
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          abortedOnFailures = true;
           return;
         }
       }
@@ -504,12 +513,13 @@ export async function syncReviewsBestEffort(
         loaded.reviews.postMergeTimeoutMs > DEFAULT_REQUEST_TIMEOUT_MS
           ? `${loaded.reviews.postMergeTimeoutMs}ms (${DEFAULT_REQUEST_TIMEOUT_MS}ms per-request limit)`
           : `${loaded.reviews.postMergeTimeoutMs}ms`;
+      const firstErr = result.errors[0] ? ` (${result.errors[0]})` : "";
       const detail =
         result.stopReason === "auth"
           ? `authentication failed (${result.errors[0] ?? "401/403"})`
           : result.stopReason === "timeout"
             ? `timed out after ${timeoutLabel} (${result.uploaded}/${result.pending} uploaded)`
-            : `${result.failed} upload(s) failed`;
+            : `${result.failed} upload(s) failed${firstErr}`;
       try {
         writeSync(2, `agent-tool reviews sync warning: ${safeWarningLine(detail)}\n`);
       } catch {}

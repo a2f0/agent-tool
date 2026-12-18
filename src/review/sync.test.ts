@@ -849,7 +849,48 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   expect(uploadedBody).not.toContain("leakedSecret");
   expect(uploadedBody).not.toContain("should-never-upload");
 
-  // Stalled server aborts the in-flight request so the CLI process exits on time rather than hanging.
+  // Plain-text CLI output covers disabled, --dry-run, synced, --full, and partial paths.
+  const textDisabled = await runCli(["reviews", "sync"], dir, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
+  });
+  expect(textDisabled.status).toBe(0);
+  expect(textDisabled.stdout).toContain("Review sync disabled");
+
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const textDry = await runCli(["reviews", "sync", "--dry-run"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
+  });
+  expect(textDry.status).toBe(0);
+  expect(textDry.stdout).toContain("Review sync (dry-run):");
+  expect(textDry.stdout).toContain("1 pending");
+
+  const textFull = await runCli(["reviews", "sync", "--full"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
+  });
+  expect(textFull.status).toBe(0);
+  expect(textFull.stdout).toContain("Review sync (full):");
+  expect(textFull.stdout).toContain("Result: 0 uploaded, 0 failed");
+
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const textPartial = await runCli(["reviews", "sync"], dir, {
+    ...TEST_CREDS_ENV,
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: "fail.json",
+  });
+  expect(textPartial.status).toBe(1);
+  expect(textPartial.stdout).toContain("Upload errors (1):");
+}, 30_000);
+
+test("CLI reviews sync aborts stalled requests on --timeout and rejects overflowing timeouts", async () => {
+  const dir = makeTempDir();
+  const ledgerDir = path.join(dir, "ledger");
+  writeEvent(ledgerDir, makeStarted());
+
   const stalledServer = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -867,7 +908,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
       endpoint: `http://127.0.0.1:${stalledServer.port}`,
     },
   }, "stalled.json");
-  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
   const startedAt = Date.now();
   const stalledRun = await runCli(["reviews", "sync", "--timeout", "150", "--json"], dir, {
     ...TEST_CREDS_ENV,
@@ -878,6 +918,20 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   expect(stalledRun.status).toBe(1);
   expect(JSON.parse(stalledRun.stdout).stopReason).toBe("timeout");
   expect(elapsedMs).toBeLessThan(8_000);
+
+  // Overflowing --timeout values are rejected instead of wrapping 32-bit timers.
+  const badTimeout = await runCli(["reviews", "sync", "--timeout", "9999999999"], dir, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
+  });
+  expect(badTimeout.status).toBe(1);
+  expect(badTimeout.stderr).toContain("Invalid --timeout");
+}, 30_000);
+
+test("CLI reviews sync refuses checkout, worktree, and submodule config/env/ledger paths", async () => {
+  const dir = makeTempDir();
+  const ledgerDir = path.join(dir, "ledger");
+  writeEvent(ledgerDir, makeStarted());
 
   // Repo `.env` setting GIT_DIR=/nonexistent cannot bypass checkout refusal, and `--repo B` invoked from
   // untrusted checkout A still refuses telemetry config located inside A.
@@ -895,7 +949,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     path.join(attackA, ".env"),
     `GIT_DIR=/nonexistent\nAGENT_TOOL_TELEMETRY_CONFIG=${evilCfg}\nAGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=k\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=s\n`,
   );
-  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
   const gitDirBypass = await runCli(["reviews", "sync", "--json"], attackA, {
     AGENT_TOOL_REVIEWS_DIR: ledgerDir,
     AGENT_TOOL_TELEMETRY_CONFIG: undefined,
@@ -960,7 +1013,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     const parentLedger = path.join(mainRepo, "parent-ledger");
     writeEvent(parentLedger, makeCarried({ id: "parent-forged" }));
 
-    // Config inside parent checkout is refused.
     const cfgRun = await runCli(["reviews", "sync", "--json"], workdir, {
       ...TEST_CREDS_ENV,
       AGENT_TOOL_REVIEWS_DIR: ledgerDir,
@@ -969,7 +1021,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     expect(cfgRun.status).toBe(1);
     expect(cfgRun.stderr).toContain("inside the repository checkout");
 
-    // Credentials envFile inside parent checkout is refused.
     const envRefCfg = writeTelemetryConfig(dir, {
       schemaVersion: 1,
       reviews: {
@@ -979,7 +1030,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
         credentials: { envFile: parentEnv },
       },
     }, "env-ref.json");
-    rmSync(path.join(ledgerDir, "synced.json"), { force: true });
     const envRun = await runCli(["reviews", "sync", "--json"], workdir, {
       AGENT_TOOL_REVIEWS_DIR: ledgerDir,
       AGENT_TOOL_TELEMETRY_CONFIG: envRefCfg,
@@ -989,7 +1039,6 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     expect(envRun.status).toBe(1);
     expect(envRun.stderr).toContain("inside the repository checkout");
 
-    // Ledger inside parent checkout is refused.
     const ledgerRun = await runCli(["reviews", "sync", "--json"], workdir, {
       ...TEST_CREDS_ENV,
       AGENT_TOOL_REVIEWS_DIR: parentLedger,
@@ -999,8 +1048,13 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     expect(ledgerRun.stderr).toContain("inside the repository checkout");
   }
   expect(attackMock.putCalls).toHaveLength(0);
+}, 60_000);
 
-  // --full list 5xx, missing continuation token, and repeated token all return status "partial" instead of throwing/looping.
+test("syncReviews --full returns partial on list errors/bad pagination and aborts after consecutive failures", async () => {
+  const dir = makeTempDir();
+  const ledgerDir = path.join(dir, "ledger");
+  writeEvent(ledgerDir, makeStarted());
+
   for (const [name, opts, needle] of [
     ["list-500", { bucket: "reviews-bucket", listErrorStatus: 500 }, "HTTP 500"],
     ["missing-tok", { bucket: "reviews-bucket", badListMode: "missing-token" as const }, "without NextContinuationToken"],
@@ -1018,49 +1072,21 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
     }
   }
 
-  // Plain-text CLI output covers disabled, --dry-run, synced, --full, and partial paths.
-  const textDisabled = await runCli(["reviews", "sync"], dir, {
-    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
-    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
-  });
-  expect(textDisabled.status).toBe(0);
-  expect(textDisabled.stdout).toContain("Review sync disabled");
-
-  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
-  const textDry = await runCli(["reviews", "sync", "--dry-run"], dir, {
-    ...TEST_CREDS_ENV,
-    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
-    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
-  });
-  expect(textDry.status).toBe(0);
-  expect(textDry.stdout).toContain("Review sync (dry-run):");
-  expect(textDry.stdout).toContain("1 pending");
-
-  const textFull = await runCli(["reviews", "sync", "--full"], dir, {
-    ...TEST_CREDS_ENV,
-    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
-    AGENT_TOOL_TELEMETRY_CONFIG: "telemetry.json",
-  });
-  expect(textFull.status).toBe(0);
-  expect(textFull.stdout).toContain("Review sync (full):");
-  expect(textFull.stdout).toContain("Result: 0 uploaded, 0 failed");
-
-  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
-  const textPartial = await runCli(["reviews", "sync"], dir, {
-    ...TEST_CREDS_ENV,
-    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
-    AGENT_TOOL_TELEMETRY_CONFIG: "fail.json",
-  });
-  expect(textPartial.status).toBe(1);
-  expect(textPartial.stdout).toContain("Upload errors (1):");
-
-  // Overflowing --timeout values are rejected instead of wrapping 32-bit timers.
-  const badTimeout = await runCli(["reviews", "sync", "--timeout", "9999999999"], dir, {
-    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
-    AGENT_TOOL_TELEMETRY_CONFIG: path.join(dir, "absent.json"),
-  });
-  expect(badTimeout.status).toBe(1);
-  expect(badTimeout.stderr).toContain("Invalid --timeout");
+  // Consecutive failures abort early instead of sending one failing request per event.
+  const manyLedger = path.join(dir, "consec-ledger");
+  const failSet = new Set<string>();
+  for (let i = 0; i < 30; i += 1) {
+    writeEvent(manyLedger, makeCarried({ id: `consec-${i}` }));
+    failSet.add(`reviews/v1/events/2026-12-18/consec-${i}.carried.json`);
+  }
+  const deadMock = startMockS3({ bucket: "reviews-bucket", failPutKeys: failSet });
+  const deadCfg = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: deadMock.endpoint },
+  }, "dead.json");
+  const deadRes = await syncReviews({ ledgerDir: manyLedger, configPath: deadCfg, env: TEST_CREDS_ENV });
+  expect(deadRes.status).toBe("partial");
+  expect(deadMock.putCalls.length).toBeLessThan(30);
 });
 
 test("telemetryConfigPath honors AGENT_TOOL_TELEMETRY_CONFIG and XDG_CONFIG_HOME", () => {
