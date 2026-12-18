@@ -51,6 +51,8 @@ describe("buildClaudeReviewArgs", () => {
       "--effort",
       "xhigh",
       "--print",
+      "--output-format",
+      "json",
       "--safe-mode",
       "--no-chrome",
       "--no-session-persistence",

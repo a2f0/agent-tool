@@ -112,6 +112,35 @@ describe("classifyReviewerFailure", () => {
     expect(
       classifyReviewerFailure("claude", {}, { stdoutText: "\x1b[31mCredit balance too low\x1b[0m\n" }),
     ).toBe("quota");
+    // Earlier recovered line does not beat a trailing final failure in the tail,
+    // while rule priority (quota over HTTP 429) holds within the same line.
+    expect(
+      classifyReviewerFailure("claude", {}, { stderrText: "warn: token expired, retrying\nHTTP 503 Service Unavailable\n" }),
+    ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("codex", {}, { stderrText: "insufficient_quota (HTTP 429)\n" }),
+    ).toBe("quota");
+    // Long review prose on stdout is not misclassified as an error when an unrelated crash occurs.
+    expect(
+      classifyReviewerFailure(
+        "opencode",
+        {},
+        { stdoutText: "## Review\n\n- **Minor**: handle unauthorized and rate limit errors cleanly.\n" },
+      ),
+    ).toBe("reviewer-exit");
+    // Structured API error status acts as fallback when error text is generic, while quota text wins over 429.
+    expect(
+      classifyReviewerFailure("claude", {}, { structuredError: "Request failed", apiErrorStatus: 401 }),
+    ).toBe("auth");
+    expect(
+      classifyReviewerFailure("claude", {}, { structuredError: "Request failed", apiErrorStatus: 413 }),
+    ).toBe("context-limit");
+    expect(
+      classifyReviewerFailure("claude", {}, { structuredError: "Request failed", apiErrorStatus: 529 }),
+    ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("claude", {}, { structuredError: "quota exceeded", apiErrorStatus: 429 }),
+    ).toBe("quota");
     expect(
       classifyReviewerFailure("codex", {}, { stderrText: "unexpected panic at worker.rs:42" }),
     ).toBe("reviewer-exit");

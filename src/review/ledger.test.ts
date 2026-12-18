@@ -305,10 +305,10 @@ describe("review ledger end-to-end recording", () => {
     const setup = createFixture();
     const marker = path.join(setup.root, "flaked");
 
-    // 1. Retry then success.
+    // 1. Retry then success (verifying actualModel, summed usage, and summed costUsd across attempts).
     writeFileSync(
       path.join(setup.bin, "claude"),
-      `#!/bin/sh\ncat > /dev/null\nif [ -f ${JSON.stringify(marker)} ]; then\n  printf 'Good\\nVERDICT: MINOR\\n'\nelse\n  touch ${JSON.stringify(marker)}\n  printf 'I will review this diff.\\n'\nfi\n`,
+      `#!/bin/sh\ncat > /dev/null\nif [ -f ${JSON.stringify(marker)} ]; then\n  printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Good\\nVERDICT: MINOR\\n","total_cost_usd":0.02,"usage":{"input_tokens":100,"output_tokens":40},"modelUsage":{"claude-opus-5-5":{"inputTokens":100,"outputTokens":40,"costUSD":0.02}}}'\nelse\n  touch ${JSON.stringify(marker)}\n  printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"I will review this diff.\\n","total_cost_usd":0.01,"usage":{"input_tokens":50,"output_tokens":10},"modelUsage":{"claude-opus-5-5":{"inputTokens":50,"outputTokens":10,"costUSD":0.01}}}'\nfi\n`,
       { mode: 0o755 },
     );
     const retried = spawnSync(process.execPath, [cli, "review", "claude", "--base", "main"], {
@@ -320,6 +320,9 @@ describe("review ledger end-to-end recording", () => {
     );
     expect(finished).toHaveLength(1);
     expect(finished[0]!.outcome).toEqual({ status: "reviewed", verdict: "MINOR" });
+    expect(finished[0]!.actualModel).toBe("claude-opus-5-5");
+    expect(finished[0]!.usage).toEqual({ inputTokens: 150, outputTokens: 50 });
+    expect(finished[0]!.costUsd).toBeCloseTo(0.03, 6);
     expect(finished[0]!.attempts).toEqual([
       { durationMs: expect.any(Number), outcome: { status: "failed", reason: "degenerate-output" } },
       { durationMs: expect.any(Number), outcome: { status: "reviewed", verdict: "MINOR" } },
@@ -365,7 +368,7 @@ describe("review ledger end-to-end recording", () => {
     // 4. Degenerate output exhausted.
     writeFileSync(
       path.join(setup.bin, "claude"),
-      "#!/bin/sh\ncat > /dev/null\nprintf 'No verdict here\\n'\nexit 0\n",
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"No verdict here\\n"}'\nexit 0\n`,
       { mode: 0o755 },
     );
     const degenerate = spawnSync(process.execPath, [cli, "review", "claude", "--base", "main"], {
@@ -409,7 +412,7 @@ describe("review ledger end-to-end recording", () => {
     const setup = createFixture();
     writeFileSync(
       path.join(setup.bin, "claude"),
-      `#!/bin/sh\ncat > /dev/null\ngit -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${JSON.stringify(setup.repo)} commit --allow-empty -qm 'chore: move head'\nprintf 'All good\\nVERDICT: CLEAN\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\ngit -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${JSON.stringify(setup.repo)} commit --allow-empty -qm 'chore: move head'\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"All good\\nVERDICT: CLEAN\\n"}'\n`,
       { mode: 0o755 },
     );
     const result = spawnSync(process.execPath, [cli, "review", "claude", "--base", "main"], {
@@ -492,13 +495,40 @@ describe("review ledger end-to-end recording", () => {
     )!;
     expect(trappedFinished.outcome).toEqual({ status: "failed", reason: "interrupted" });
     expect(trappedFinished.attempts).toHaveLength(1);
+
+    // Pre-spawn interrupt (signal already pending before spawning reviewer) records 0 attempts.
+    const preSpawnModule = path.join(import.meta.dir, "reviewerProcess.ts");
+    const claudeModule = path.join(import.meta.dir, "solicitClaudeCodeReview.ts");
+    const preSpawnOut = path.join(setup.root, "pre-spawn-result.json");
+    const preSpawnScript = [
+      `import { writeFileSync } from "node:fs";`,
+      `import { withReviewInterrupts } from ${JSON.stringify(preSpawnModule)};`,
+      `import { spawnClaudeReview } from ${JSON.stringify(claudeModule)};`,
+      `await withReviewInterrupts(async () => {`,
+      `  process.kill(process.pid, "SIGTERM");`,
+      `  const until = Date.now() + 50; while (Date.now() < until) {}`,
+      `  const attempts: unknown[] = [];`,
+      `  let outcome: unknown = null;`,
+      `  await spawnClaudeReview("prompt", "xhigh", ${JSON.stringify(setup.repo)}, { PATH: ${JSON.stringify(`${setup.bin}:/usr/bin:/bin`)} }, {`,
+      `    onAttempt: (a) => attempts.push(a),`,
+      `    onOutcome: (o) => { outcome = o; },`,
+      `  });`,
+      `  writeFileSync(${JSON.stringify(preSpawnOut)}, JSON.stringify({ attempts, outcome }));`,
+      `});`,
+    ].join("\n");
+    const preSpawn = spawnSync(process.execPath, ["-e", preSpawnScript], { encoding: "utf8", timeout: 15_000 });
+    expect(preSpawn.signal).toBe("SIGTERM");
+    expect(JSON.parse(readFileSync(preSpawnOut, "utf8"))).toEqual({
+      attempts: [],
+      outcome: { status: "failed", reason: "interrupted" },
+    });
   }, 45_000);
 
   test("unwritable ledger prints one stderr warning and leaves stdout and exit code identical", () => {
     const setup = createFixture();
     writeFileSync(
       path.join(setup.bin, "claude"),
-      "#!/bin/sh\ncat > /dev/null\nprintf 'Detailed review.\\nVERDICT: CLEAN\\n'\n",
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Detailed review.\\nVERDICT: CLEAN\\n"}'\n`,
       { mode: 0o755 },
     );
     const blockedPath = path.join(setup.root, "not-a-dir");
@@ -584,7 +614,7 @@ describe("review ledger end-to-end recording", () => {
     const setup = createFixture({ remoteUrl: "git@github.com:a2f0/legacy-repo.git" });
     writeFileSync(
       path.join(setup.bin, "claude"),
-      "#!/bin/sh\ncat > /dev/null\nprintf 'Legacy routed review\\nVERDICT: CLEAN\\n'\n",
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Legacy routed review\\nVERDICT: CLEAN\\n"}'\n`,
       { mode: 0o755 },
     );
     // Stub gh for resolveReviewContext (no open PR -> uses default branch main).

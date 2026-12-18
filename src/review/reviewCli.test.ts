@@ -165,7 +165,11 @@ describe("review --model validation and stderr review-receipt", () => {
     for (const tool of ["codex", "opencode"]) {
       writeFileSync(path.join(setup.bin, tool), `#!/bin/sh\ntouch ${JSON.stringify(spawnedMarker)}\n`, { mode: 0o755 });
     }
-    writeFileSync(path.join(setup.bin, "claude"), "#!/bin/sh\ncat > /dev/null\nprintf 'Claude notes\\nVERDICT: CLEAN\\n'\n", { mode: 0o755 });
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Claude notes\\nVERDICT: CLEAN\\n"}'\n`,
+      { mode: 0o755 },
+    );
     const userConfig = path.join(setup.root, "user-config.json");
     writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { disabled: ["codex", "opencode"] } }));
     const env = { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig };
@@ -228,7 +232,7 @@ describe("review --model validation and stderr review-receipt", () => {
     );
     writeFileSync(
       path.join(setup.bin, "claude"),
-      `#!/bin/sh\ncat > /dev/null\nprintf '%s' "$*" > ${q(argvFile)}\nprintf 'Claude notes\\nVERDICT: CLEAN\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s' "$*" > ${q(argvFile)}\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Claude notes\\nVERDICT: CLEAN\\n"}'\n`,
       { mode: 0o755 },
     );
     writeFileSync(
@@ -334,7 +338,7 @@ describe("review --model validation and stderr review-receipt", () => {
     // Exit 0 twice with no verdict exhausts retries, exits 1, and emits degenerate-output.
     writeFileSync(
       path.join(setup.bin, "claude"),
-      "#!/bin/sh\ncat > /dev/null\nprintf 'I will review this diff.\\n'\nexit 0\n",
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"I will review this diff.\\n"}'\nexit 0\n`,
       { mode: 0o755 },
     );
     const exhausted = spawnSync(
@@ -362,7 +366,7 @@ describe("review --model validation and stderr review-receipt", () => {
     // If HEAD moves during review, fail loudly and emit a head-moved receipt.
     writeFileSync(
       path.join(setup.bin, "claude"),
-      `#!/bin/sh\ncat > /dev/null\ngit -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${JSON.stringify(setup.repo)} commit --allow-empty -qm 'chore: drift'\nprintf 'VERDICT: CLEAN\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\ngit -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${JSON.stringify(setup.repo)} commit --allow-empty -qm 'chore: drift'\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"VERDICT: CLEAN\\n"}'\n`,
       { mode: 0o755 },
     );
     const drifted = spawnSync(

@@ -35,7 +35,8 @@ export function currentReviewInterruptSignal(): NodeJS.Signals | null {
 }
 
 /** Signal handlers run only between tasks; let one that is already pending run first. */
-const handlePendingSignals = () => new Promise(resolve => setImmediate(resolve));
+export const handlePendingSignals = (): Promise<void> =>
+  new Promise(resolve => setImmediate(resolve));
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Each reviewer leads its own process group, so stopping it reaches every descendant that stays

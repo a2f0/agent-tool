@@ -3,11 +3,18 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../config";
 import { classifyReviewerFailure } from "./failureReason";
+import {
+  isRecord,
+  parseTokenUsage,
+  sumTokenUsage,
+  validModelId,
+} from "./modelMetadata";
 import type { ReviewEffort } from "./reviewEffort";
 import {
   executeReviewerProcess,
   type ReviewerEnv,
   type ReviewSpawnOptions,
+  type ReviewUsage,
   relayReviewWithRetry,
   requireReviewerExecutable,
 } from "./runReview";
@@ -83,10 +90,67 @@ export function buildCodexReviewArgs(
     'shell_environment_policy.inherit="none"',
     "--color",
     "never",
+    "--json",
     "--output-last-message",
     lastMessageFile,
     "-",
   ];
+}
+
+/**
+ * Parse `codex exec --json` JSONL events from stdout for verified model,
+ * accumulated token usage, and structured error text without altering how the
+ * review itself is read from `--output-last-message`.
+ */
+export function extractCodexJsonEvents(stdout: string): {
+  readonly actualModel: string | null;
+  readonly usage?: ReviewUsage;
+  readonly error: string | null;
+} {
+  let actualModel: string | null = null;
+  let usage: ReviewUsage | undefined;
+  let error: string | null = null;
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const model = validModelId("codex", parsed.model);
+    if (model !== null) actualModel = model;
+    const rawUsage = parseTokenUsage(parsed.usage);
+    if (rawUsage !== undefined) {
+      // OpenAI/Codex reports `input_tokens` inclusive of `cached_input_tokens`; normalize to
+      // uncached input tokens so `inputTokens` matches Claude's ledger semantics.
+      const normalizedUsage: ReviewUsage =
+        rawUsage.inputTokens !== undefined && rawUsage.cacheReadTokens !== undefined
+          ? {
+              ...rawUsage,
+              inputTokens: Math.max(0, rawUsage.inputTokens - rawUsage.cacheReadTokens),
+            }
+          : rawUsage;
+      usage = sumTokenUsage(usage, normalizedUsage);
+    }
+    if (parsed.type === "error" || parsed.type === "turn.failed") {
+      const nested = isRecord(parsed.error) ? parsed.error : null;
+      const message =
+        typeof parsed.message === "string"
+          ? parsed.message
+          : nested && typeof nested.message === "string"
+            ? nested.message
+            : null;
+      if (message && message.trim().length > 0) error = message.trim();
+    }
+  }
+  return {
+    actualModel,
+    ...(usage !== undefined ? { usage } : {}),
+    error,
+  };
 }
 
 /** Content of the last-message file, or "" when codex never wrote one. */
@@ -133,7 +197,7 @@ export async function spawnCodexReview(
         // never be read as the previous attempt's stale message.
         attempt += 1;
         const lastMessageFile = path.join(outDir, `review-${attempt}.md`);
-        const { result, exitCode } = await executeReviewerProcess(
+        const { result, exitCode, skippedSpawn } = await executeReviewerProcess(
           "codex",
           codexExecutable,
           buildCodexReviewArgs(
@@ -152,14 +216,25 @@ export async function spawnCodexReview(
             env,
           },
         );
+        const events = extractCodexJsonEvents(result.stdout ?? "");
+        const metaFields = {
+          actualModel: events.actualModel,
+          ...(events.usage !== undefined ? { usage: events.usage } : {}),
+        };
+        if (exitCode !== 0 && events.error) {
+          process.stderr.write(`codex review error: ${events.error}\n`);
+        }
         return {
           exitCode,
           review: readLastMessage(lastMessageFile),
+          ...metaFields,
+          ...(skippedSpawn ? { skippedSpawn: true } : {}),
           ...(exitCode !== 0
             ? {
                 failureReason: classifyReviewerFailure("codex", result, {
+                  structuredError: events.error,
                   stderrText: result.stderrTail,
-                  stdoutText: result.stdout,
+                  stdoutText: events.error ? undefined : result.stdout,
                 }),
               }
             : {}),

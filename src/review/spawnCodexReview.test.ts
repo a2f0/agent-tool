@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   mkdtempSync,
@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { MAX_REVIEW_ATTEMPTS, type ReviewerEnv } from "./runReview";
+import { MAX_REVIEW_ATTEMPTS, type ReviewAttemptMetadata, type ReviewAttemptRecord, type ReviewerEnv } from "./runReview";
 import { spawnCodexReview } from "./solicitCodexReview";
 
 /**
@@ -173,5 +173,71 @@ describe("spawnCodexReview", () => {
       if (previous === undefined) delete process.env.AGENT_TOOL_CONFIG;
       else process.env.AGENT_TOOL_CONFIG = previous;
     }
+  });
+
+  test("relays JSONL errors to stderr and forwards actualModel and normalized usage to onAttempt", async () => {
+    const jsonlStdout = [
+      JSON.stringify({ type: "thread.started", thread_id: "t1", model: "gpt-5.4-codex" }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1000, cached_input_tokens: 250, output_tokens: 120 } }),
+    ].join("\n");
+    const review = "## Review\n\nLooks clean.\n\nVERDICT: CLEAN\n";
+    const payloadPath = path.join(stubDir, "jsonl-review");
+    const stdoutPath = path.join(stubDir, "jsonl-stdout");
+    writeFileSync(payloadPath, review);
+    writeFileSync(stdoutPath, `${jsonlStdout}\n`);
+    writeFileSync(
+      path.join(stubDir, "codex"),
+      [
+        "#!/bin/sh",
+        "cat > /dev/null",
+        'out=""; prev=""',
+        'for a in "$@"; do if [ "$prev" = "--output-last-message" ]; then out="$a"; fi; prev="$a"; done',
+        `cat ${JSON.stringify(stdoutPath)}`,
+        `cp ${JSON.stringify(payloadPath)} "$out"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const attempts: { attempt: ReviewAttemptRecord; meta: ReviewAttemptMetadata }[] = [];
+    expect(
+      await spawnCodexReview("prompt", "high", stubDir, stubEnv, {
+        onAttempt: (attempt, meta) => { attempts.push({ attempt, meta }); },
+      }),
+    ).toBe(0);
+    expect(attempts).toEqual([
+      {
+        attempt: { durationMs: expect.any(Number), outcome: { status: "reviewed", verdict: "CLEAN" } },
+        meta: {
+          actualModel: "gpt-5.4-codex",
+          usage: { inputTokens: 750, cacheReadTokens: 250, outputTokens: 120 },
+        },
+      },
+    ]);
+
+    // On nonzero exit, JSONL error message is relayed to stderr and classified.
+    const errorStdout = `${JSON.stringify({ type: "turn.failed", error: { message: "usage_limit_reached: quota exhausted" } })}\n`;
+    writeFileSync(stdoutPath, errorStdout);
+    writeFileSync(
+      path.join(stubDir, "codex"),
+      `#!/bin/sh\ncat > /dev/null\ncat ${JSON.stringify(stdoutPath)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const runnerPath = path.join(stubDir, "codex-err-runner.ts");
+    const modulePath = path.join(import.meta.dir, "solicitCodexReview.ts");
+    writeFileSync(
+      runnerPath,
+      [
+        `import { spawnCodexReview } from ${JSON.stringify(modulePath)};`,
+        `let outcome: unknown = null;`,
+        `const code = await spawnCodexReview("prompt", "high", ${JSON.stringify(stubDir)}, { PATH: ${JSON.stringify(STUB_PATH)} }, { onOutcome: v => { outcome = v; } });`,
+        `console.log(JSON.stringify({ code, outcome }));`,
+      ].join("\n"),
+    );
+    const failed = spawnSync(process.execPath, [runnerPath], { encoding: "utf8", timeout: 15_000 });
+    expect(JSON.parse(failed.stdout.trim())).toEqual({
+      code: 1,
+      outcome: { status: "failed", reason: "quota" },
+    });
+    expect(failed.stderr).toContain("codex review error: usage_limit_reached: quota exhausted");
   });
 });

@@ -1065,10 +1065,14 @@ Each harness runs with its own read-only protections:
   `VERDICT:` requirement are never truncated. User-global rules,
   skills, hooks, and plugins under `~/.gemini/` still load because `agy` has no
   `--safe-mode` flag, though `--settings` denies still outrank user allow rules.
-- **Claude**: safe mode and read-only tools.
+- **Claude**: safe mode, read-only tools, and `--output-format json` so
+  `actualModel`, token usage, cost, and structured error status are recorded
+  without changing the verdict gate.
 - **Codex**: an ephemeral session, snapshot-scoped filesystem permissions, no
-  inherited environment for model commands, hosted web search disabled, and
-  final-message capture.
+  inherited environment for model commands, hosted web search disabled,
+  `--json` event capture for token usage/model metadata (with cached tokens
+  subtracted from `inputTokens` to match Claude's uncached-input semantics), and
+  final-message capture (`--output-last-message`).
 - **OpenCode**: a private `--standalone` server rather than the shared
   background service, which would never see the review's configuration; an
   empty directory as its working directory, `PWD`, and config directory, so

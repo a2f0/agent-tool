@@ -199,7 +199,7 @@ export async function spawnOpencodeReview(
     return await relayReviewWithRetry(
       "opencode",
       async () => {
-        const { result, exitCode } = await executeReviewerProcess(
+        const { result, exitCode, skippedSpawn } = await executeReviewerProcess(
           "opencode",
           executable,
           buildOpencodeReviewArgs(resolveOpencodeVariant(effort, reviewConfig.opencodeVariants), model),
@@ -215,6 +215,7 @@ export async function spawnOpencodeReview(
         return {
           exitCode,
           review: result.stdout ?? "",
+          ...(skippedSpawn ? { skippedSpawn: true } : {}),
           ...(exitCode !== 0
             ? {
                 failureReason: classifyReviewerFailure("opencode", result, {

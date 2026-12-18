@@ -110,6 +110,7 @@ export async function executeReviewerProcess(
 ): Promise<{
   readonly result: ReviewerResult & { readonly stderrTail: string };
   readonly exitCode: number;
+  readonly skippedSpawn: boolean;
 }> {
   const result = await withReviewDiagnostics(reviewer, (fd) =>
     spawnReviewer(executable, args, {
@@ -121,7 +122,8 @@ export async function executeReviewerProcess(
       env: options.env,
     }),
   );
-  return { result, exitCode: spawnExitCode(reviewer, result) };
+  const skippedSpawn = (result.error as NodeJS.ErrnoException | undefined)?.code === "EINTR";
+  return { result, exitCode: spawnExitCode(reviewer, result), skippedSpawn };
 }
 
 /** One reviewer-CLI run: its exit code, review text, and optional failure/model metadata. */
@@ -132,6 +134,8 @@ export interface ReviewAttempt {
   readonly actualModel?: string | null;
   readonly usage?: ReviewUsage;
   readonly costUsd?: number;
+  /** True when the attempt aborted before spawning a reviewer process (e.g., pre-spawn interrupt). */
+  readonly skippedSpawn?: boolean;
 }
 
 /**
@@ -185,7 +189,7 @@ export async function relayReviewWithRetry(
         status: "failed",
         reason: last.failureReason ?? "reviewer-exit",
       };
-      onAttempt?.({ durationMs, outcome }, meta);
+      if (!last.skippedSpawn) onAttempt?.({ durationMs, outcome }, meta);
       writeSync(1, last.review);
       onOutcome?.(outcome);
       return last.exitCode;

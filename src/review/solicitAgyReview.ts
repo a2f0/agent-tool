@@ -1,13 +1,15 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isValidReviewModel, loadConfig } from "../config";
+import { loadConfig } from "../config";
 import { classifyReviewerFailure } from "./failureReason";
+import { isRecord, parseTokenUsage, validModelId } from "./modelMetadata";
 import type { ReviewEffort } from "./reviewEffort";
 import {
   executeReviewerProcess,
   type ReviewerEnv,
   type ReviewSpawnOptions,
+  type ReviewUsage,
   relayReviewWithRetry,
   requireReviewerExecutable,
 } from "./runReview";
@@ -104,19 +106,6 @@ export function buildAgyReviewArgs(
   ];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-const MAX_MODEL_ID_LENGTH = 128;
-
-function validModelId(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_MODEL_ID_LENGTH) return null;
-  return isValidReviewModel("agy", trimmed) ? trimmed : null;
-}
-
 /**
  * Extract the terminal `result` event from `agy --output-format stream-json`
  * NDJSON output. Non-JSON lines are ignored so diagnostic noise cannot hide a
@@ -128,12 +117,14 @@ export function extractAgyStreamResult(stdout: string): {
   readonly review: string;
   readonly error: string | null;
   readonly actualModel: string | null;
+  readonly usage?: ReviewUsage;
 } {
   let found: {
     status: string | null;
     review: string;
     error: string | null;
     actualModel: string | null;
+    usage?: ReviewUsage;
   } = {
     status: null,
     review: "",
@@ -151,7 +142,10 @@ export function extractAgyStreamResult(stdout: string): {
     }
     if (!isRecord(parsed)) continue;
     if (parsed.event === "init") {
-      const initModel = validModelId(parsed.model);
+      const nested = isRecord(parsed.init) ? parsed.init : null;
+      const initModel =
+        validModelId("agy", parsed.model) ??
+        (nested ? validModelId("agy", nested.model) : null);
       if (initModel !== null) found = { ...found, actualModel: initModel };
       continue;
     }
@@ -161,8 +155,18 @@ export function extractAgyStreamResult(stdout: string): {
     const status = typeof result.status === "string" ? result.status : null;
     const response = typeof result.response === "string" ? result.response : "";
     const error = typeof result.error === "string" ? result.error : null;
-    const model = validModelId(result.model) ?? validModelId(parsed.model) ?? found.actualModel;
-    found = { status, review: status === "SUCCESS" ? response : "", error, actualModel: model };
+    const model =
+      validModelId("agy", result.model) ??
+      validModelId("agy", parsed.model) ??
+      found.actualModel;
+    const usage = parseTokenUsage(result.usage) ?? found.usage;
+    found = {
+      status,
+      review: status === "SUCCESS" ? response : "",
+      error,
+      actualModel: model,
+      ...(usage !== undefined ? { usage } : {}),
+    };
   }
   return found;
 }
@@ -216,7 +220,7 @@ export async function spawnAgyReview(
     return await relayReviewWithRetry(
       "agy",
       async () => {
-        const { result, exitCode } = await executeReviewerProcess(
+        const { result, exitCode, skippedSpawn } = await executeReviewerProcess(
           "agy",
           executable,
           buildAgyReviewArgs(effort, snapshotRoot, model, extraReadFiles),
@@ -230,12 +234,15 @@ export async function spawnAgyReview(
           },
         );
         const parsed = extractAgyStreamResult(result.stdout ?? "");
+        const usageField = parsed.usage !== undefined ? { usage: parsed.usage } : {};
         if (exitCode !== 0) {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
           return {
             exitCode,
             review: "",
             actualModel: parsed.actualModel,
+            ...usageField,
+            ...(skippedSpawn ? { skippedSpawn: true } : {}),
             failureReason: classifyReviewerFailure("agy", result, {
               structuredError: parsed.error,
               stderrText: result.stderrTail,
@@ -249,13 +256,14 @@ export async function spawnAgyReview(
             exitCode: 1,
             review: "",
             actualModel: parsed.actualModel,
+            ...usageField,
             failureReason: classifyReviewerFailure("agy", result, {
               structuredError: parsed.error,
               stderrText: result.stderrTail,
             }),
           };
         }
-        return { exitCode: 0, review: parsed.review, actualModel: parsed.actualModel };
+        return { exitCode: 0, review: parsed.review, actualModel: parsed.actualModel, ...usageField };
       },
       options?.onOutcome,
       options?.onAttempt,
