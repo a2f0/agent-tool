@@ -154,15 +154,17 @@ function formatSyncText(result: SyncReviewsResult): string {
     `Local events: ${result.totalLocal} total, ${result.alreadySynced} already synced, ${result.pending} pending`,
   ];
   if (result.status === "synced") {
-    lines.push(`Result: ${result.uploaded} uploaded, 0 failed`);
+    const existing = result.alreadyRemote > 0 ? ` (${result.alreadyRemote} already on remote)` : "";
+    lines.push(`Result: ${result.uploaded} uploaded, 0 failed${existing}`);
   } else if (result.status === "partial") {
+    const existing = result.alreadyRemote > 0 ? `, ${result.alreadyRemote} already on remote` : "";
     const note =
       result.stopReason === "auth"
         ? " (auth failed)"
         : result.stopReason === "timeout"
           ? " (timed out)"
           : "";
-    lines.push(`Result: ${result.uploaded} uploaded, ${result.failed} failed${note}`);
+    lines.push(`Result: ${result.uploaded} uploaded, ${result.failed} failed${existing}${note}`);
   }
   if (result.skipped.length > 0) {
     lines.push(`Skipped local files (${result.skipped.length}):`);

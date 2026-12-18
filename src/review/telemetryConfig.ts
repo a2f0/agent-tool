@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -218,24 +218,80 @@ function readFollowLinksFile(
   };
 }
 
-/**
- * Locate the enclosing Git checkout by walking up the filesystem for `.git`
- * without invoking `git` (so ambient `GIT_DIR` / `GIT_CEILING_DIRECTORIES`
- * from a checkout's `.env` cannot hide the repository boundary).
- */
-export function findGitCheckoutDir(startDir: string): string | undefined {
+function findMainWorktreeFromGitdir(gitdirPath: string): string | undefined {
+  let current: string;
+  try {
+    current = realpathSync(gitdirPath);
+  } catch {
+    current = path.resolve(gitdirPath);
+  }
+  while (true) {
+    if (path.basename(current) === ".git") {
+      const parent = path.dirname(current);
+      return parent !== current ? parent : undefined;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+function collectGitCheckoutsFrom(startDir: string, found: Set<string>, visited: Set<string>): void {
   let current: string;
   try {
     current = realpathSync(startDir);
   } catch {
     current = path.resolve(startDir);
   }
-  while (true) {
-    if (existsSync(path.join(current, ".git"))) return current;
+  while (!visited.has(current)) {
+    visited.add(current);
+    const dotGit = path.join(current, ".git");
+    let st: Stats | null = null;
+    try {
+      st = lstatSync(dotGit);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      found.add(current);
+      if (st.isFile()) {
+        try {
+          const text = readFileSync(dotGit, "utf8");
+          const match = /^gitdir:\s*(.+)$/m.exec(text);
+          if (match?.[1]) {
+            const targetGitdir = path.resolve(current, match[1].trim());
+            const mainRoot = findMainWorktreeFromGitdir(targetGitdir);
+            if (mainRoot) {
+              found.add(mainRoot);
+              collectGitCheckoutsFrom(mainRoot, found, visited);
+            }
+          }
+        } catch {}
+      }
+    }
     const parent = path.dirname(current);
-    if (parent === current) return undefined;
+    if (parent === current) break;
     current = parent;
   }
+}
+
+/**
+ * Walk upward from `startDir` collecting every enclosing Git checkout root
+ * (including parent checkouts of nested worktrees/submodules and the main
+ * worktree referenced by a `.git` file's `gitdir:` pointer) without invoking
+ * `git` (so ambient `GIT_DIR` / `GIT_CEILING_DIRECTORIES` from a checkout's
+ * `.env` cannot hide the repository boundary).
+ */
+export function findGitCheckoutDirs(startDir: string): string[] {
+  const found = new Set<string>();
+  const visited = new Set<string>();
+  collectGitCheckoutsFrom(startDir, found, visited);
+  return [...found];
+}
+
+/** Return the nearest enclosing Git checkout root, if any. */
+export function findGitCheckoutDir(startDir: string): string | undefined {
+  return findGitCheckoutDirs(startDir)[0];
 }
 
 /** Refuse `targetPath` when it resolves inside any blocked repository checkout. */

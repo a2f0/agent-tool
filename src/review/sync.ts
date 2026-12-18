@@ -18,7 +18,7 @@ import { type SkippedLedgerFile, walkReviewLedgerFiles } from "./readLedger";
 import { S3HttpError, s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
 import {
   assertOutsideCheckouts,
-  findGitCheckoutDir,
+  findGitCheckoutDirs,
   loadTelemetryConfig,
   resolveSyncCredentials,
   telemetryConfigPath,
@@ -32,9 +32,15 @@ const MAX_REPORTED_ERRORS = 20;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const CHECKPOINT_EVERY_UPLOADS = 50;
 
-class SyncTimeoutError extends Error {
+class SyncDeadlineError extends Error {
   constructor() {
     super("Sync timed out.");
+  }
+}
+
+class RequestTimeoutError extends Error {
+  constructor(limitMs: number) {
+    super(`Request timed out after ${limitMs}ms.`);
   }
 }
 
@@ -90,11 +96,13 @@ export type SyncReviewsResult =
       readonly status: "synced";
       readonly dryRun: false;
       readonly uploaded: number;
+      readonly alreadyRemote: number;
     })
   | (SyncSummaryBase & {
       readonly status: "partial";
       readonly dryRun: boolean;
       readonly uploaded: number;
+      readonly alreadyRemote: number;
       readonly failed: number;
       readonly stopReason: SyncStopReason;
       readonly errors: readonly string[];
@@ -104,6 +112,7 @@ export interface SyncReviewsOptions {
   readonly full?: boolean;
   readonly dryRun?: boolean;
   readonly timeoutMs?: number;
+  readonly requestTimeoutMs?: number;
   readonly ledgerDir?: string;
   readonly configPath?: string;
   readonly checkoutDirs?: readonly string[];
@@ -118,8 +127,7 @@ function collectBlockedCheckoutDirs(options: {
   const dirs = new Set<string>();
   const add = (candidate: string | undefined) => {
     if (!candidate) return;
-    const found = findGitCheckoutDir(candidate);
-    if (found) dirs.add(found);
+    for (const found of findGitCheckoutDirs(candidate)) dirs.add(found);
   };
   for (const dir of options.checkoutDirs ?? []) {
     dirs.add(dir);
@@ -226,19 +234,27 @@ function writeSyncIndex(ledgerDir: string, index: SyncedLedgerIndex): void {
 async function runWithDeadline<T>(
   deadlineMs: number,
   action: (signal: AbortSignal) => Promise<T>,
+  requestTimeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
-  const remaining = Number.isFinite(deadlineMs)
-    ? Math.min(deadlineMs - Date.now(), DEFAULT_REQUEST_TIMEOUT_MS)
-    : DEFAULT_REQUEST_TIMEOUT_MS;
-  if (remaining <= 0) {
-    throw new SyncTimeoutError();
+  const overallRemaining = Number.isFinite(deadlineMs)
+    ? deadlineMs - Date.now()
+    : Number.POSITIVE_INFINITY;
+  if (overallRemaining <= 0) {
+    throw new SyncDeadlineError();
   }
-  const timer = setTimeout(() => controller.abort(new SyncTimeoutError()), remaining);
+  const isOverall = overallRemaining <= requestTimeoutMs;
+  const waitMs = isOverall ? overallRemaining : requestTimeoutMs;
+  const timeoutError = isOverall
+    ? new SyncDeadlineError()
+    : new RequestTimeoutError(requestTimeoutMs);
+  const timer = setTimeout(() => controller.abort(timeoutError), waitMs);
   try {
     return await action(controller.signal);
   } catch (error) {
-    if (controller.signal.aborted) throw new SyncTimeoutError();
+    if (controller.signal.aborted) {
+      throw controller.signal.reason instanceof Error ? controller.signal.reason : timeoutError;
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -249,13 +265,16 @@ async function listRemoteEventKeys(
   client: S3RequestConfig,
   prefix: string,
   deadlineMs: number,
+  requestTimeoutMs: number,
 ): Promise<Set<string>> {
   const keys = new Set<string>();
   const seenTokens = new Set<string>();
   let continuationToken: string | undefined;
   do {
-    const page = await runWithDeadline(deadlineMs, (signal) =>
-      s3ListObjectsV2(client, remotePrefixFor(prefix), continuationToken, signal),
+    const page = await runWithDeadline(
+      deadlineMs,
+      (signal) => s3ListObjectsV2(client, remotePrefixFor(prefix), continuationToken, signal),
+      requestTimeoutMs,
     );
     for (const key of page.keys) keys.add(key);
     if (page.isTruncated) {
@@ -295,6 +314,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const dryRun = options.dryRun ?? false;
   const deadlineMs =
     options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
+  const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   const { files, skipped } = scanLocalEventFiles(ledgerDir, config.prefix);
   const index = readSyncIndex(ledgerDir, config);
@@ -316,11 +336,11 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   if (full) {
     let remoteKeys: Set<string>;
     try {
-      remoteKeys = await listRemoteEventKeys(client!, config.prefix, deadlineMs);
+      remoteKeys = await listRemoteEventKeys(client!, config.prefix, deadlineMs, requestTimeoutMs);
     } catch (error) {
       const stopReason: SyncStopReason = isAuthError(error)
         ? "auth"
-        : error instanceof SyncTimeoutError
+        : error instanceof SyncDeadlineError
           ? "timeout"
           : "none";
       const isTimeout = stopReason === "timeout";
@@ -336,6 +356,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
         alreadySynced: 0,
         pending: files.length,
         uploaded: 0,
+        alreadyRemote: 0,
         failed: isTimeout ? 0 : 1,
         stopReason,
         skipped,
@@ -387,6 +408,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     });
 
   let uploaded = 0;
+  let alreadyRemote = 0;
   let failed = 0;
   const runState: { stopReason: SyncStopReason } = { stopReason: "none" };
   const errors: string[] = [];
@@ -398,18 +420,21 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
       const file = pendingFiles[idx];
       if (!file) return;
       try {
-        await runWithDeadline(deadlineMs, (signal) =>
-          s3PutObject(client!, file.remoteKey, file.contents, signal),
+        const putOutcome = await runWithDeadline(
+          deadlineMs,
+          (signal) => s3PutObject(client!, file.remoteKey, file.contents, signal),
+          requestTimeoutMs,
         );
         nextKeys[file.relPath] = new Date().toISOString();
-        uploaded += 1;
-        if (uploaded % CHECKPOINT_EVERY_UPLOADS === 0) {
+        if (putOutcome === "exists") alreadyRemote += 1;
+        else uploaded += 1;
+        if ((uploaded + alreadyRemote) % CHECKPOINT_EVERY_UPLOADS === 0) {
           try {
             persistIndex();
           } catch {}
         }
       } catch (error) {
-        if (error instanceof SyncTimeoutError) {
+        if (error instanceof SyncDeadlineError) {
           runState.stopReason = nextSyncStopReason(runState.stopReason, "timeout");
           return;
         }
@@ -428,16 +453,17 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingFiles.length);
   await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
 
-  if (uploaded > 0 || full) persistIndex();
+  if (uploaded > 0 || alreadyRemote > 0 || full) persistIndex();
 
   if (failed === 0 && runState.stopReason === "none") {
-    return { ...summaryBase, status: "synced", dryRun: false, uploaded };
+    return { ...summaryBase, status: "synced", dryRun: false, uploaded, alreadyRemote };
   }
   return {
     ...summaryBase,
     status: "partial",
     dryRun: false,
     uploaded,
+    alreadyRemote,
     failed,
     stopReason: runState.stopReason,
     errors,

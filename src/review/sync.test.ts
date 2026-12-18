@@ -27,6 +27,7 @@ import {
   DEFAULT_ACCESS_KEY_ID_ENV,
   DEFAULT_SECRET_ACCESS_KEY_ENV,
   findGitCheckoutDir,
+  findGitCheckoutDirs,
   loadTelemetryConfig,
   parseEnvFile,
   resolveSyncCredentials,
@@ -134,6 +135,7 @@ interface MockS3Options {
   readonly bucket: string;
   readonly pageSize?: number;
   readonly putDelayMs?: number;
+  readonly stallPutKeys?: ReadonlySet<string>;
   readonly failPutKeys?: ReadonlySet<string>;
   readonly authErrorStatus?: 401 | 403;
   readonly listErrorStatus?: number;
@@ -187,6 +189,7 @@ function startMockS3(options: MockS3Options): MockS3 {
       }
 
       if (req.method === "PUT") {
+        if (options.stallPutKeys?.has(key)) await Bun.sleep(5_000);
         if (options.putDelayMs) await Bun.sleep(options.putDelayMs);
         putCalls.push(key);
         const ifNoneMatch = req.headers.get("if-none-match");
@@ -525,11 +528,16 @@ test("syncReviews uploads valid v1 events incrementally, skips malformed/symlink
   expect(mock.objects.size).toBe(3);
 
   // Removing synced.json and re-syncing sends If-None-Match: *, receives 412,
-  // preserves the original remote payload, and records the keys as synced.
+  // preserves the original remote payload, reports uploaded: 0 / alreadyRemote: 3,
+  // and records the keys as synced.
   const originalBody = mock.objects.get("reviews/v1/events/2026-12-18/run-1.started.json");
   rmSync(path.join(ledgerDir, "synced.json"), { force: true });
   const idempotent = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
   expect(idempotent.status).toBe("synced");
+  if (idempotent.status === "synced") {
+    expect(idempotent.uploaded).toBe(0);
+    expect(idempotent.alreadyRemote).toBe(3);
+  }
   expect(mock.objects.get("reviews/v1/events/2026-12-18/run-1.started.json")).toBe(originalBody);
   expect([...mock.objects.keys()].sort()).toEqual([
     "reviews/v1/events/2026-12-18/carry-1.carried.json",
@@ -672,6 +680,33 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
   expect(nextSyncStopReason("none", "auth")).toBe("auth");
   expect(nextSyncStopReason("timeout", "auth")).toBe("auth");
   expect(nextSyncStopReason("auth", "timeout")).toBe("auth");
+
+  // A per-request timeout without an overall deadline fails only the stalled file,
+  // continues uploading the rest of the queue, and keeps stopReason as "none".
+  const partialStallLedger = path.join(dir, "partial-stall-ledger");
+  writeEvent(partialStallLedger, makeStarted());
+  writeEvent(partialStallLedger, makeFinished());
+  const oneStallMock = startMockS3({
+    bucket: "reviews-bucket",
+    stallPutKeys: new Set(["reviews/v1/events/2026-12-18/run-1.started.json"]),
+  });
+  const oneStallCfg = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: oneStallMock.endpoint },
+  }, "one-stall.json");
+  const oneStallRes = await syncReviews({
+    ledgerDir: partialStallLedger,
+    configPath: oneStallCfg,
+    requestTimeoutMs: 60,
+    env: TEST_CREDS_ENV,
+  });
+  expect(oneStallRes.status).toBe("partial");
+  if (oneStallRes.status === "partial") {
+    expect(oneStallRes.stopReason).toBe("none");
+    expect(oneStallRes.uploaded).toBe(1);
+    expect(oneStallRes.failed).toBe(1);
+    expect(oneStallRes.errors[0]).toContain("Request timed out");
+  }
 
   // Auth errors (403) stop immediately rather than sending one request per event.
   const manyLedger = path.join(dir, "many-ledger");
@@ -895,6 +930,74 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   });
   expect(ledgerInRepo.status).toBe(1);
   expect(ledgerInRepo.stderr).toContain("inside the repository checkout");
+  expect(attackMock.putCalls).toHaveLength(0);
+
+  // Nested worktree (<main>/.worktrees/wt), sibling worktree (<sibling> -> gitdir: <main>/.git/worktrees/s),
+  // and submodule (<main>/sub -> gitdir: ../.git/modules/sub) all block config, envFile, and ledger inside <main>.
+  const mainRepo = path.join(dir, "main-repo");
+  mkdirSync(path.join(mainRepo, ".git", "worktrees", "nested"), { recursive: true });
+  mkdirSync(path.join(mainRepo, ".git", "worktrees", "sibling"), { recursive: true });
+  mkdirSync(path.join(mainRepo, ".git", "modules", "sub"), { recursive: true });
+  const nestedWt = path.join(mainRepo, ".worktrees", "nested");
+  const siblingWt = path.join(dir, "sibling-wt");
+  const submodule = path.join(mainRepo, "sub");
+  mkdirSync(nestedWt, { recursive: true });
+  mkdirSync(siblingWt, { recursive: true });
+  mkdirSync(submodule, { recursive: true });
+  writeFileSync(path.join(nestedWt, ".git"), `gitdir: ${path.join(mainRepo, ".git", "worktrees", "nested")}\n`);
+  writeFileSync(path.join(siblingWt, ".git"), `gitdir: ${path.relative(siblingWt, path.join(mainRepo, ".git", "worktrees", "sibling"))}\n`);
+  writeFileSync(path.join(submodule, ".git"), "gitdir: ../.git/modules/sub\n");
+
+  for (const workdir of [nestedWt, siblingWt, submodule]) {
+    const blocked = findGitCheckoutDirs(workdir);
+    expect(blocked.length).toBeGreaterThanOrEqual(2);
+    const parentCfg = writeTelemetryConfig(mainRepo, {
+      schemaVersion: 1,
+      reviews: { enabled: true, bucket: "reviews-bucket", endpoint: attackMock.endpoint },
+    }, "parent-evil.json");
+    const parentEnv = path.join(mainRepo, "parent.env");
+    writeFileSync(parentEnv, "AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=k\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=s\n");
+    const parentLedger = path.join(mainRepo, "parent-ledger");
+    writeEvent(parentLedger, makeCarried({ id: "parent-forged" }));
+
+    // Config inside parent checkout is refused.
+    const cfgRun = await runCli(["reviews", "sync", "--json"], workdir, {
+      ...TEST_CREDS_ENV,
+      AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+      AGENT_TOOL_TELEMETRY_CONFIG: parentCfg,
+    });
+    expect(cfgRun.status).toBe(1);
+    expect(cfgRun.stderr).toContain("inside the repository checkout");
+
+    // Credentials envFile inside parent checkout is refused.
+    const envRefCfg = writeTelemetryConfig(dir, {
+      schemaVersion: 1,
+      reviews: {
+        enabled: true,
+        bucket: "reviews-bucket",
+        endpoint: attackMock.endpoint,
+        credentials: { envFile: parentEnv },
+      },
+    }, "env-ref.json");
+    rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+    const envRun = await runCli(["reviews", "sync", "--json"], workdir, {
+      AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+      AGENT_TOOL_TELEMETRY_CONFIG: envRefCfg,
+      AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID: undefined,
+      AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY: undefined,
+    });
+    expect(envRun.status).toBe(1);
+    expect(envRun.stderr).toContain("inside the repository checkout");
+
+    // Ledger inside parent checkout is refused.
+    const ledgerRun = await runCli(["reviews", "sync", "--json"], workdir, {
+      ...TEST_CREDS_ENV,
+      AGENT_TOOL_REVIEWS_DIR: parentLedger,
+      AGENT_TOOL_TELEMETRY_CONFIG: validOutsideCfg,
+    });
+    expect(ledgerRun.status).toBe(1);
+    expect(ledgerRun.stderr).toContain("inside the repository checkout");
+  }
   expect(attackMock.putCalls).toHaveLength(0);
 
   // --full list 5xx, missing continuation token, and repeated token all return status "partial" instead of throwing/looping.
