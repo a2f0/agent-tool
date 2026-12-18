@@ -1139,6 +1139,27 @@ per branch (distinct reviewed `headCommit`s ordered by earliest `startedAt`,
 tie-broken by `id`; failed runs, extra reviewers on the same head, and
 `carried` heads do not add rounds).
 
+### Structured PR review summary blocks
+
+When the local ledger holds reviews matching the branch's commits, `pr open`
+appends a concise summary line and a machine-readable HTML comment block:
+
+```text
+Reviewed by claude (xhigh): 2 rounds (3 runs), final verdict CLEAN on abc1234, 2m31s total.
+<!-- agent-tool:reviews v1 {"schemaVersion":1,"rounds":2,...} -->
+```
+
+Characters `<`, `>`, and `--` inside the JSON payload are escaped as
+`\u003c`, `\u003e`, and `\u002d\u002d` so the comment never terminates early.
+With no matching local reviews, `pr open` leaves the body untouched. After
+`pr merge` confirms `MERGED`, it refreshes the block in place (non-fatally),
+leaving the rest of the body byte-for-byte unchanged and unioning entries by
+run `id` and carried heads so a partial multi-machine ledger never shrinks an
+existing block. `pr merge` sends `commitBody=""`, so the block stays out of Git
+history. `agent-tool pr reviews check [--require]` validates any summary block
+in the current PR's body and lists any local ledger runs not yet reflected in
+it.
+
 ## Diagnostics
 
 `toolchain check` compares simple numeric `.mise.toml` pins with executables

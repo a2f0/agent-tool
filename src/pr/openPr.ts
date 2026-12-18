@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import {
   findOpenPrNumber,
   remoteBranchHead,
@@ -8,6 +8,11 @@ import {
   run,
   spawnExitCode,
 } from "../git/prContext";
+import {
+  collectBranchReviewSummary,
+  resolveBranchCommits,
+  upsertPrReviewSummary,
+} from "../review/prSummary";
 import { assertBranchPushed } from "./assertBranchPushed";
 import { assertNoClaudeBranding } from "./assertNoClaudeBranding";
 import { singleLineSubject } from "./subjectLine";
@@ -47,15 +52,34 @@ export function openPr(rootDir: string, titleArg: string | undefined, bodyFile?:
   const title = singleLineSubject(titleArg, tipSubject, "PR title");
   validateCommitSubject(rootDir, title);
 
-  const body = readBody(bodyFile);
-  if (loadConfig(rootDir).pr.rejectClaudeBranding) assertNoClaudeBranding(body);
+  const rawBody = readBody(bodyFile);
+  if (loadConfig(rootDir).pr.rejectClaudeBranding) assertNoClaudeBranding(rawBody);
 
   // Local validation first; the remote head is the last thing checked.
+  const localHead = run("git", ["rev-parse", "HEAD"]);
   assertBranchPushed({
     branch,
-    localHead: run("git", ["rev-parse", "HEAD"]),
+    localHead,
     remoteHead: remoteBranchHead(resolveRepositoryGitUrl(repo), branch),
   });
+
+  // Append structured review summary from the local ledger when entries exist; strictly non-fatal.
+  let body = rawBody;
+  try {
+    const baseRef = defaultBranch.length > 0 ? `origin/${defaultBranch}` : "";
+    const { commits, mergeBase } = resolveBranchCommits(rootDir, baseRef, localHead);
+    const summary = collectBranchReviewSummary({ repo, branch, commits, mergeBase });
+    const upserted = upsertPrReviewSummary(rawBody, summary);
+    body = upserted.body;
+    if (upserted.status === "unchanged" && upserted.warning) {
+      writeSync(2, `agent-tool pr open warning: ${upserted.warning}\n`);
+    }
+  } catch (error) {
+    writeSync(
+      2,
+      `agent-tool pr open review summary warning: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
 
   // Pin the base to the repo default branch; without --base, gh honors a
   // branch.<name>.gh-merge-base git config that could target another branch.

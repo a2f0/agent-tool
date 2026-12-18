@@ -1,12 +1,18 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { gitEnvironment } from "../git/environment";
-import { closeSync, readFileSync } from "node:fs";
+import { closeSync, readFileSync, writeSync } from "node:fs";
 import { createLog } from "../commands/logFile";
 import { DEFAULT_LIMITS, logTail, outputLimit } from "../commands/output";
 import { loadConfig } from "../config";
 import { remoteBranchHead, resolveFreshBaseRef, resolvePr, resolveRepositoryGitUrl } from "../git/prContext";
 import { assertMergeChecks } from "../pr/mergeChecks";
 import { assertStrictBaseFreshness } from "../pr/baseFreshness";
+import {
+  collectBranchReviewSummary,
+  parsePrReviewSummary,
+  resolveBranchCommits,
+  upsertPrReviewSummary,
+} from "../review/prSummary";
 import { baseFreshness, behindReason, cancelRuns } from "./prFreshness";
 import { resolvePullRequestMergeTarget, squashMerge } from "../pr/squashMerge";
 import { planVersions } from "../version/bumpVersions";
@@ -136,6 +142,45 @@ export function preflight(expectedHead: string, baseBranch: string, reviewedBase
   return { ok: true, repo: identity.repo, pr: pr.number, url: pr.url, headOid: expectedHead, baseBranch, baseOid, liveBaseOid: liveBase, baseMoved: liveBase !== baseOid, strictBaseFreshness: strict, checks: checks.checks };
 }
 
+function refreshPrReviewSummaryAfterMerge(
+  rootDir: string,
+  identity: { prNumber: string; repo: string; branch: string },
+  baseOid: string,
+  expectedHead: string,
+): void {
+  try {
+    const view = json<{ body: string }>(["pr", "view", identity.prNumber, "-R", identity.repo, "--json", "body"]);
+    const currentBody = typeof view.body === "string" ? view.body : "";
+    const { commits, mergeBase } = resolveBranchCommits(rootDir, baseOid, expectedHead);
+    const summary = collectBranchReviewSummary({
+      repo: identity.repo,
+      branch: identity.branch,
+      commits,
+      mergeBase,
+      prNumber: Number(identity.prNumber),
+    });
+    const upserted = upsertPrReviewSummary(currentBody, summary);
+    if (upserted.status === "unchanged") {
+      if (upserted.warning) writeSync(2, `agent-tool pr merge review summary warning: ${upserted.warning}\n`);
+      return;
+    }
+    const edit = spawnSync(
+      "gh",
+      ["pr", "edit", identity.prNumber, "-R", identity.repo, "--body-file", "-"],
+      { input: upserted.body, encoding: "utf8", env: gitEnvironment() },
+    );
+    if (edit.status !== 0) {
+      const detail = (edit.stderr || edit.stdout || "").trim();
+      writeSync(2, `agent-tool pr merge review summary warning: gh pr edit failed${detail ? `: ${detail}` : "."}\n`);
+    }
+  } catch (error) {
+    writeSync(
+      2,
+      `agent-tool pr merge review summary warning: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+  }
+}
+
 /**
  * Merge a reviewed HEAD only after every preflight gate passes against the
  * freshly fetched live base: a skipped, failed, or stale preflight run never
@@ -151,7 +196,11 @@ export function mergeReviewedHead(rootDir: string, subject: string | undefined, 
   try { preflight(expectedHead, baseBranch, strict ? baseOid : null, baseOid); }
   catch (error) { throw new Error(`Refusing to merge: preflight failed against live ${baseBranch} ${baseOid}: ${(error as Error).message}`); }
   // Bind the merge to the branch that passed preflight, so a retarget in between is refused.
-  return squashMerge(rootDir, subject, expectedHead, baseBranch);
+  const status = squashMerge(rootDir, subject, expectedHead, baseBranch);
+  if (status === 0) {
+    refreshPrReviewSummaryAfterMerge(rootDir, identity, baseOid, expectedHead);
+  }
+  return status;
 }
 
 interface Comment { id: string; databaseId: number; body: string; url: string; author: { login: string } | null }
@@ -204,9 +253,73 @@ function threadsCommand(args: string[]): number {
   output(graphql("mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}", { id: thread.id }, true)); return 0;
 }
 
+function prReviewsCommand(args: string[]): number {
+  const action = args.shift();
+  const requirePresent = flag(args, "--require");
+  assert(action === "check" && args.length === 0, "Usage: pr reviews check [--require]");
+  const identity = resolvePr();
+  const pr = json<{ body: string; headRefOid: string; baseRefName: string; baseRefOid: string }>([
+    "pr",
+    "view",
+    identity.prNumber,
+    "-R",
+    identity.repo,
+    "--json",
+    "body,headRefOid,baseRefName,baseRefOid",
+  ]);
+  const parsed = parsePrReviewSummary(typeof pr.body === "string" ? pr.body : "");
+  const { commits, mergeBase } = resolveBranchCommits(process.cwd(), pr.baseRefOid || `origin/${pr.baseRefName}`, pr.headRefOid);
+  const local = collectBranchReviewSummary({
+    repo: identity.repo,
+    branch: identity.branch,
+    commits,
+    mergeBase,
+    prNumber: Number(identity.prNumber),
+  });
+  const recordedIds = new Set(parsed.status === "valid" ? parsed.payload.entries.map((e) => e.id) : []);
+  const missingLocalIds = local ? local.entries.filter((e) => !recordedIds.has(e.id)).map((e) => e.id) : [];
+
+  if (parsed.status === "invalid") {
+    output({
+      ...identity,
+      ok: false,
+      present: true,
+      valid: false,
+      summary: null,
+      error: parsed.error,
+      missingLocalIds,
+    });
+    return 1;
+  }
+  if (parsed.status === "absent") {
+    const ok = !requirePresent;
+    output({
+      ...identity,
+      ok,
+      present: false,
+      valid: true,
+      summary: null,
+      error: ok ? null : "PR body does not contain an agent-tool:reviews summary block.",
+      missingLocalIds,
+    });
+    return ok ? 0 : 1;
+  }
+  output({
+    ...identity,
+    ok: true,
+    present: true,
+    valid: true,
+    summary: parsed.payload,
+    error: null,
+    missingLocalIds,
+  });
+  return 0;
+}
+
 export async function prWorkflowCommand(args: string[]): Promise<number> {
   const action = args.shift();
   if (action === "threads") return threadsCommand(args);
+  if (action === "reviews") return prReviewsCommand(args);
   if (action === "context") {
     assert(!args.length, "Usage: pr context");
     const identity = resolvePr(); const pr = pullRequest(identity.prNumber, identity.repo);

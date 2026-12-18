@@ -74,6 +74,37 @@ export interface ReviewStatsReport {
   };
 }
 
+const VERDICT_SEVERITY: Record<ReviewVerdict, number> = {
+  BLOCKER: 4,
+  MAJOR: 3,
+  MINOR: 2,
+  SUGGESTION: 1,
+  CLEAN: 0,
+};
+
+/** Return the highest-severity verdict among `verdicts`, or `null` when empty. */
+export function mostSevereVerdict(verdicts: readonly ReviewVerdict[]): ReviewVerdict | null {
+  let worst: ReviewVerdict | null = null;
+  for (const verdict of verdicts) {
+    if (worst === null || VERDICT_SEVERITY[verdict] > VERDICT_SEVERITY[worst]) {
+      worst = verdict;
+    }
+  }
+  return worst;
+}
+
+/** Format a millisecond duration compactly without minute-rollover artifacts (`1m60s`). */
+export function formatReviewDuration(ms: number | null): string {
+  if (ms === null) return "n/a";
+  if (ms < 1000) return `${ms}ms`;
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rem = totalSeconds % 60;
+  return `${minutes}m${String(rem).padStart(2, "0")}s`;
+}
+
 export function isBlockingVerdict(verdict: ReviewVerdict | null): boolean {
   return verdict === "BLOCKER" || verdict === "MAJOR";
 }
@@ -195,15 +226,13 @@ function computeBranchRounds(
   for (const bucket of byKey.values()) {
     const heads = orderedReviewedHeads(bucket.reviews);
     const finalHead = heads.at(-1) ?? null;
-    const finalReviews = finalHead
+    const finalVerdicts = finalHead
       ? bucket.reviews
-          .filter((r) => r.status === "reviewed" && r.headCommit === finalHead)
-          .sort(
-            (a, b) =>
-              Date.parse(b.startedAt) - Date.parse(a.startedAt) ||
-              b.startedAt.localeCompare(a.startedAt) ||
-              b.id.localeCompare(a.id),
+          .filter(
+            (r): r is Extract<ReviewRecord, { status: "reviewed" }> =>
+              r.status === "reviewed" && r.headCommit === finalHead,
           )
+          .map((r) => r.verdict)
       : [];
     const totalDurationMs = bucket.reviews.reduce(
       (sum, r) =>
@@ -223,7 +252,7 @@ function computeBranchRounds(
       abandonedRuns: bucket.reviews.filter((r) => r.status === "abandoned").length,
       carriedCount: bucket.carried,
       finalHead,
-      finalVerdict: finalReviews[0]?.verdict ?? null,
+      finalVerdict: mostSevereVerdict(finalVerdicts),
       totalDurationMs,
     });
   }
