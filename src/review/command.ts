@@ -163,7 +163,9 @@ function formatSyncText(result: SyncReviewsResult): string {
         ? " (auth failed)"
         : result.stopReason === "timeout"
           ? " (timed out)"
-          : "";
+          : result.stopReason === "failures"
+            ? " (stopped after repeated failures)"
+            : "";
     lines.push(`Result: ${result.uploaded} uploaded, ${result.failed} failed${existing}${note}`);
   }
   if (result.skipped.length > 0) {

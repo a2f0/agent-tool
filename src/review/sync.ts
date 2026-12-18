@@ -72,15 +72,16 @@ interface SyncSummaryBase {
   readonly skipped: readonly SkippedLedgerFile[];
 }
 
-export type SyncStopReason = "none" | "timeout" | "auth";
+export type SyncStopReason = "none" | "timeout" | "auth" | "failures";
 
-/** Pure transition for sync stop reason: auth failures take precedence over timeouts. */
+/** Pure transition for sync stop reason: auth > timeout > failures. */
 export function nextSyncStopReason(
   current: SyncStopReason,
   incoming: Exclude<SyncStopReason, "none">,
 ): Exclude<SyncStopReason, "none"> {
   if (current === "auth" || incoming === "auth") return "auth";
-  return "timeout";
+  if (current === "timeout" || incoming === "timeout") return "timeout";
+  return "failures";
 }
 
 export type SyncReviewsResult =
@@ -313,13 +314,13 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   assertOutsideCheckouts(ledgerDir, blockedCheckoutDirs, "review ledger directory");
   const full = options.full ?? false;
   const dryRun = options.dryRun ?? false;
-  const deadlineMs =
-    options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
   const { files, skipped } = scanLocalEventFiles(ledgerDir, config.prefix);
   const index = readSyncIndex(ledgerDir, config);
   const needsClient = full || (!dryRun && files.some((f) => !(f.relPath in index.keys)));
+  const deadlineMs =
+    options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
 
   let client: S3RequestConfig | null = null;
   if (needsClient) {
@@ -412,13 +413,12 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   let alreadyRemote = 0;
   let failed = 0;
   let consecutiveFailures = 0;
-  let abortedOnFailures = false;
   const runState: { stopReason: SyncStopReason } = { stopReason: "none" };
   const errors: string[] = [];
   let cursor = 0;
 
   async function uploadWorker(): Promise<void> {
-    while (runState.stopReason === "none" && !abortedOnFailures) {
+    while (runState.stopReason === "none") {
       const idx = cursor++;
       const file = pendingFiles[idx];
       if (!file) return;
@@ -452,7 +452,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           return;
         }
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          abortedOnFailures = true;
+          runState.stopReason = nextSyncStopReason(runState.stopReason, "failures");
           return;
         }
       }
@@ -462,7 +462,16 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingFiles.length);
   await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
 
-  if (uploaded > 0 || alreadyRemote > 0 || full) persistIndex();
+  if (uploaded > 0 || alreadyRemote > 0 || full) {
+    try {
+      persistIndex();
+    } catch (error) {
+      failed += 1;
+      if (errors.length < MAX_REPORTED_ERRORS) {
+        errors.push(`synced.json: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
 
   if (failed === 0 && runState.stopReason === "none") {
     return { ...summaryBase, status: "synced", dryRun: false, uploaded, alreadyRemote };
@@ -519,7 +528,9 @@ export async function syncReviewsBestEffort(
           ? `authentication failed (${result.errors[0] ?? "401/403"})`
           : result.stopReason === "timeout"
             ? `timed out after ${timeoutLabel} (${result.uploaded}/${result.pending} uploaded)`
-            : `${result.failed} upload(s) failed${firstErr}`;
+            : result.stopReason === "failures"
+              ? `stopped after repeated upload failures${firstErr}`
+              : `${result.failed} upload(s) failed${firstErr}`;
       try {
         writeSync(2, `agent-tool reviews sync warning: ${safeWarningLine(detail)}\n`);
       } catch {}

@@ -1192,7 +1192,9 @@ optional file, `${AGENT_TOOL_TELEMETRY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/age
 Raw credentials in `telemetry.json`, non-HTTPS endpoints (outside loopback test
 endpoints), credential env var names outside the `AGENT_TOOL_REVIEWS_*` prefix,
 and telemetry configs, credential env files, or ledger directories resolving
-inside the invoking or `--repo` Git checkout are rejected. Credentials resolve
+inside any enclosing Git checkout (invoking directory, `--repo` target, parent
+checkouts of nested/sibling worktrees and submodules, or a `$HOME` initialized
+as a Git repository) are rejected. Credentials resolve
 from environment variables first, then `credentials.envFile` (plain `KEY=VALUE`
 lines parsed without a shell). When `telemetry.json` is absent or
 `reviews.enabled` is `false`, `reviews sync` is a zero-exit no-op. Each upload

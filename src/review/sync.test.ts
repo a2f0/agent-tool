@@ -675,11 +675,15 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
   if (timedOut.status !== "partial") return;
   expect(timedOut.stopReason).toBe("timeout");
 
-  // Pure stopReason transitions always keep auth precedence over timeout.
+  // Pure stopReason transitions enforce auth > timeout > failures priority.
+  expect(nextSyncStopReason("none", "failures")).toBe("failures");
   expect(nextSyncStopReason("none", "timeout")).toBe("timeout");
   expect(nextSyncStopReason("none", "auth")).toBe("auth");
+  expect(nextSyncStopReason("failures", "timeout")).toBe("timeout");
+  expect(nextSyncStopReason("timeout", "failures")).toBe("timeout");
   expect(nextSyncStopReason("timeout", "auth")).toBe("auth");
   expect(nextSyncStopReason("auth", "timeout")).toBe("auth");
+  expect(nextSyncStopReason("auth", "failures")).toBe("auth");
 
   // A per-request timeout without an overall deadline fails only the stalled file,
   // continues uploading the rest of the queue, and keeps stopReason as "none".
@@ -697,7 +701,7 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
   const oneStallRes = await syncReviews({
     ledgerDir: partialStallLedger,
     configPath: oneStallCfg,
-    requestTimeoutMs: 60,
+    requestTimeoutMs: 500,
     env: TEST_CREDS_ENV,
   });
   expect(oneStallRes.status).toBe("partial");
@@ -1086,6 +1090,9 @@ test("syncReviews --full returns partial on list errors/bad pagination and abort
   }, "dead.json");
   const deadRes = await syncReviews({ ledgerDir: manyLedger, configPath: deadCfg, env: TEST_CREDS_ENV });
   expect(deadRes.status).toBe("partial");
+  if (deadRes.status === "partial") {
+    expect(deadRes.stopReason).toBe("failures");
+  }
   expect(deadMock.putCalls.length).toBeLessThan(30);
 });
 
