@@ -100,7 +100,8 @@ The bounded command retains the complete test scope and every assertion; plain
 `bun test` still runs the same suite serially. Keep each test file independent
 of the others, with its own temporary directories and stubs. `bunfig.toml`
 preloads `scripts/testing/isolateUserConfig.ts`, so no test reads the
-developer's own user configuration, which may disable reviewers; the compiled
+developer's own user configuration (which may disable reviewers) or writes to
+the developer's real review ledger (`AGENT_TOOL_REVIEWS_DIR`); the compiled
 smoke sets the same isolation itself.
 
 Build regenerates `src/skills/bundled.ts`; commit it with canonical skill changes.

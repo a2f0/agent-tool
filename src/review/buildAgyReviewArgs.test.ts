@@ -136,6 +136,20 @@ describe("extractAgyStreamResult", () => {
       result: { status: "SUCCESS", response: "VERDICT: CLEAN\n", model: "not a valid model id" },
     });
     expect(extractAgyStreamResult(invalidModel).actualModel).toBeNull();
+
+    const withUsage = JSON.stringify({
+      event: "result",
+      result: {
+        status: "SUCCESS",
+        response: "VERDICT: CLEAN\n",
+        usage: { input_tokens: 16158, output_tokens: 27, cache_read_tokens: 0 },
+      },
+    });
+    expect(extractAgyStreamResult(withUsage).usage).toEqual({
+      inputTokens: 16158,
+      outputTokens: 27,
+      cacheReadTokens: 0,
+    });
   });
 
   test("drops response and captures error when status is not SUCCESS", () => {

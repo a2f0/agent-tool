@@ -11,12 +11,13 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import type { ReviewerEnv } from "./runReview";
-import { spawnClaudeReview } from "./solicitClaudeCodeReview";
+import type { ReviewAttemptMetadata, ReviewAttemptRecord, ReviewerEnv, ReviewOutcome } from "./runReview";
+import { extractClaudeJsonResult, spawnClaudeReview } from "./solicitClaudeCodeReview";
 
 /**
  * Exercise the real spawn path against a stub `claude`, so the wiring between
- * "what the CLI printed" and "did we accept it" is covered rather than assumed.
+ * `--output-format json`, model/usage extraction, and the verdict gate is
+ * covered rather than assumed.
  */
 const stubDir = mkdtempSync(path.join(tmpdir(), "agent-tool-claude-stub-"));
 
@@ -34,26 +35,45 @@ const stubEnv: ReviewerEnv = {
 const bareEnv: ReviewerEnv = { PATH: SYSTEM_PATH };
 const cwdPath = path.join(stubDir, "cwd");
 const argvPath = path.join(stubDir, "argv");
+const countPath = path.join(stubDir, "count");
+
+function claudeJson(
+  result: string,
+  extra: Record<string, unknown> = {},
+): string {
+  return `${JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result,
+    ...extra,
+  })}\n`;
+}
 
 /**
- * Install a stub `claude` that prints `stdout` and exits with `exitCode`. The
- * payload goes through a file rather than an inlined string so newlines survive
- * the shell verbatim — the verdict line is only a verdict line if it is a line.
+ * Install a stub `claude` that prints `stdout` (raw JSON or plain text) and
+ * exits with `exitCode`.
  */
-function stubClaude(stdout: string, exitCode = 0): void {
+function stubClaudeRaw(stdout: string, exitCode = 0): void {
   const payloadPath = path.join(stubDir, "payload");
+  rmSync(countPath, { force: true });
   writeFileSync(payloadPath, stdout);
   const script = [
     "#!/bin/sh",
     "cat > /dev/null", // drain the prompt on stdin, as the real CLI does
     `pwd > ${JSON.stringify(cwdPath)}`,
     `printf '%s' "$*" > ${JSON.stringify(argvPath)}`,
+    `echo x >> ${JSON.stringify(countPath)}`,
     `cat ${JSON.stringify(payloadPath)}`,
     `exit ${exitCode}`,
   ].join("\n");
   const stubPath = path.join(stubDir, "claude");
   writeFileSync(stubPath, script);
   chmodSync(stubPath, 0o755);
+}
+
+function stubClaude(result: string, exitCode = 0, extra: Record<string, unknown> = {}): void {
+  stubClaudeRaw(claudeJson(result, extra), exitCode);
 }
 
 /**
@@ -63,18 +83,22 @@ function stubClaude(stdout: string, exitCode = 0): void {
  */
 function stubFlakyClaude(review: string): void {
   const payloadPath = path.join(stubDir, "payload");
+  const flakyPath = path.join(stubDir, "flaky-payload");
   const markerPath = path.join(stubDir, "flaked-once");
   rmSync(markerPath, { force: true });
-  writeFileSync(payloadPath, review);
+  rmSync(countPath, { force: true });
+  writeFileSync(payloadPath, claudeJson(review));
+  writeFileSync(flakyPath, claudeJson("I'll review this PR diff using the project's guidelines.\n"));
   const script = [
     "#!/bin/sh",
     "cat > /dev/null",
     `pwd > ${JSON.stringify(cwdPath)}`,
+    `echo x >> ${JSON.stringify(countPath)}`,
     `if [ -f ${JSON.stringify(markerPath)} ]; then`,
     `  cat ${JSON.stringify(payloadPath)}`,
     "else",
     `  touch ${JSON.stringify(markerPath)}`,
-    `  echo "I'll review this PR diff using the project's guidelines."`,
+    `  cat ${JSON.stringify(flakyPath)}`,
     "fi",
   ].join("\n");
   const stubPath = path.join(stubDir, "claude");
@@ -86,47 +110,183 @@ afterAll(() => {
   rmSync(stubDir, { recursive: true, force: true });
 });
 
-describe("spawnClaudeReview", () => {
-  test("accepts a review that ends with a verdict", async () => {
-    stubClaude("## Review\n\n- Minor: `a.ts:1` naming.\n\nVERDICT: MINOR\n");
+describe("extractClaudeJsonResult", () => {
+  test("extracts review text, primary model, token usage, and cost from captured JSON output", () => {
+    // Redacted payload matching `claude --print --output-format json`.
+    const payload = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      api_error_status: null,
+      result: "## Review\n\nLooks clean.\n\nVERDICT: CLEAN\n",
+      total_cost_usd: 0.0163938,
+      usage: {
+        input_tokens: 2,
+        output_tokens: 4,
+        cache_read_input_tokens: 649,
+        cache_creation_input_tokens: 2022,
+      },
+      modelUsage: {
+        "claude-opus-5-5": {
+          inputTokens: 2,
+          outputTokens: 4,
+          cacheReadInputTokens: 649,
+          cacheCreationInputTokens: 2022,
+          costUSD: 0.0163938,
+          canonicalModel: "claude-opus-5-5",
+        },
+      },
+    });
 
-    expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(0);
-    expect(realpathSync(readFileSync(cwdPath, "utf8").trim())).toBe(
-      realpathSync(stubDir),
-    );
+    expect(extractClaudeJsonResult(payload)).toEqual({
+      parsedJson: true,
+      isError: false,
+      subtype: "success",
+      apiErrorStatus: null,
+      review: "## Review\n\nLooks clean.\n\nVERDICT: CLEAN\n",
+      errorText: null,
+      actualModel: "claude-opus-5-5",
+      usage: {
+        inputTokens: 2,
+        outputTokens: 4,
+        cacheReadTokens: 649,
+        cacheCreationTokens: 2022,
+      },
+      costUsd: 0.0163938,
+    });
+  });
+
+  test("picks the primary model from multi-key modelUsage by highest cost then output tokens", () => {
+    const payload = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "VERDICT: CLEAN\n",
+      modelUsage: {
+        "claude-haiku-4-5": { inputTokens: 500, outputTokens: 20, costUSD: 0.001 },
+        "claude-opus-5-5": { inputTokens: 1000, outputTokens: 300, costUSD: 0.045, canonicalModel: "claude-opus-5-5" },
+      },
+    });
+
+    expect(extractClaudeJsonResult(payload).actualModel).toBe("claude-opus-5-5");
+  });
+
+  test("captures structured errors and rejects non-JSON output", () => {
+    const errorPayload = JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      api_error_status: 429,
+      result: "Credit balance is too low",
+      total_cost_usd: 0,
+    });
+    expect(extractClaudeJsonResult(errorPayload)).toEqual({
+      parsedJson: true,
+      isError: true,
+      subtype: "error_during_execution",
+      apiErrorStatus: 429,
+      review: "",
+      errorText: "Credit balance is too low",
+      actualModel: null,
+      costUsd: 0,
+    });
+
+    expect(extractClaudeJsonResult("plain text without json\n")).toEqual({
+      parsedJson: false,
+      isError: false,
+      subtype: null,
+      apiErrorStatus: null,
+      review: "",
+      errorText: null,
+      actualModel: null,
+    });
+  });
+});
+
+describe("spawnClaudeReview", () => {
+  test("accepts a JSON review that ends with a verdict", async () => {
+    stubClaude("## Review\n\n- Minor: `a.ts:1` naming.\n\nVERDICT: MINOR\n", 0, {
+      total_cost_usd: 0.025,
+      usage: { input_tokens: 100, output_tokens: 50 },
+      modelUsage: { "claude-opus-5-5": { inputTokens: 100, outputTokens: 50, costUSD: 0.025 } },
+    });
+
+    const attempts: { attempt: ReviewAttemptRecord; meta: ReviewAttemptMetadata }[] = [];
+    expect(
+      await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv, {
+        onAttempt: (attempt, meta) => { attempts.push({ attempt, meta }); },
+      }),
+    ).toBe(0);
+    expect(realpathSync(readFileSync(cwdPath, "utf8").trim())).toBe(realpathSync(stubDir));
+    expect(readFileSync(argvPath, "utf8")).toContain("--output-format json");
+    expect(attempts).toEqual([
+      {
+        attempt: { durationMs: expect.any(Number), outcome: { status: "reviewed", verdict: "MINOR" } },
+        meta: {
+          actualModel: "claude-opus-5-5",
+          usage: { inputTokens: 100, outputTokens: 50 },
+          costUsd: 0.025,
+        },
+      },
+    ]);
   });
 
   test("rejects a bare intent sentence despite a success exit", async () => {
-    // The regression: claude exits 0 having only announced what it would do.
     stubClaude("I'll review this PR diff using the project's guidelines.\n");
 
     expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(1);
   });
 
   test("recovers when the degenerate output does not repeat", async () => {
-    // The observed flake is stochastic; one retry should absorb it.
     stubFlakyClaude("## Review\n\nLooks fine.\n\nVERDICT: CLEAN\n");
 
     expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(0);
     expect(existsSync(path.join(stubDir, "flaked-once"))).toBe(true);
   });
 
-  test("rejects empty output despite a success exit", async () => {
+  test("rejects empty result or non-JSON stdout despite exit 0", async () => {
     stubClaude("");
-
     expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(1);
+
+    stubClaudeRaw("not json at all\n", 0);
+    expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(1);
+    expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(2);
   });
 
-  test("passes through a nonzero exit without second-guessing it", async () => {
-    stubClaude("Credit balance too low\n", 2);
+  test("fails without retrying when JSON reports is_error even on exit 0", async () => {
+    stubClaudeRaw(
+      claudeJson("Credit balance is too low", {
+        is_error: true,
+        subtype: "error_during_execution",
+        api_error_status: 400,
+      }),
+      0,
+    );
+    const outcomes: ReviewOutcome[] = [];
+    expect(
+      await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(1);
+    expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
+  });
 
-    expect(await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv)).toBe(2);
+  test("passes through a nonzero plain-text crash without second-guessing it", async () => {
+    stubClaudeRaw("Credit balance too low\n", 2);
+
+    const outcomes: ReviewOutcome[] = [];
+    expect(
+      await spawnClaudeReview("prompt", "xhigh", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(2);
+    expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
   });
 
   test("reports failure when the CLI is missing entirely", async () => {
-    stubClaude("VERDICT: CLEAN"); // installed, but not on bareEnv's PATH
+    stubClaude("VERDICT: CLEAN");
 
-    // Missing executables may be ENOENT (1) or a runtime launch failure (127).
     expect(await spawnClaudeReview("prompt", "xhigh", stubDir, bareEnv)).not.toBe(0);
   });
 
@@ -136,7 +296,9 @@ describe("spawnClaudeReview", () => {
       configPath,
       JSON.stringify({ schemaVersion: 1, review: { claudeModel: "claude-sonnet-4" } }),
     );
-    stubClaude("## Review\n\n**VERDICT: MINOR.**\n");
+    stubClaude("## Review\n\n**VERDICT: MINOR.**\n", 0, {
+      modelUsage: { "claude-opus-4-6": { inputTokens: 10, outputTokens: 5, costUSD: 0.01 } },
+    });
     const previous = process.env.AGENT_TOOL_CONFIG;
     process.env.AGENT_TOOL_CONFIG = configPath;
     try {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { buildCodexReviewArgs } from "./solicitCodexReview";
+import { buildCodexReviewArgs, extractCodexJsonEvents } from "./solicitCodexReview";
 
 describe("buildCodexReviewArgs", () => {
   test("execs ephemerally with pinned permissions and output", () => {
@@ -38,6 +38,7 @@ describe("buildCodexReviewArgs", () => {
       'shell_environment_policy.inherit="none"',
       "--color",
       "never",
+      "--json",
       "--output-last-message",
       "/tmp/x/review-1.md",
       "-",
@@ -95,5 +96,28 @@ describe("buildCodexReviewArgs", () => {
     // prompt (and its potentially argv-breaking diff) from stdin.
     expect(args.at(-1)).toBe("-");
     expect(args).toContain('model_reasoning_effort="xhigh"');
+  });
+});
+
+describe("extractCodexJsonEvents", () => {
+  test("extracts optional model, accumulated multi-turn usage, and structured errors from JSONL", () => {
+    const jsonl = [
+      "non-json banner line",
+      JSON.stringify({ type: "thread.started", thread_id: "t1", model: "gpt-5.4-codex" }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 150 } }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 800, cached_input_tokens: 100, output_tokens: 50 } }),
+      JSON.stringify({ type: "turn.failed", error: { message: "usage_limit_reached" } }),
+    ].join("\n");
+
+    expect(extractCodexJsonEvents(jsonl)).toEqual({
+      actualModel: "gpt-5.4-codex",
+      usage: { inputTokens: 2000, cacheReadTokens: 400, outputTokens: 200 },
+      error: "usage_limit_reached",
+    });
+
+    expect(extractCodexJsonEvents("plain stdout chatter\n")).toEqual({
+      actualModel: null,
+      error: null,
+    });
   });
 });

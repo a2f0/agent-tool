@@ -1,4 +1,5 @@
 import type { ReviewFailureReason } from "./failureReason";
+import { sumTokenUsage } from "./modelMetadata";
 import type { ReviewVerdict } from "./reviewOutput";
 import type {
   ReviewAttemptRecord,
@@ -102,24 +103,6 @@ function sumOptional(a: number | undefined, b: number | undefined): number | und
   return a + b;
 }
 
-function mergeUsage(
-  current: ReviewUsage | undefined,
-  next: ReviewUsage | undefined,
-): ReviewUsage | undefined {
-  if (current === undefined) return next;
-  if (next === undefined) return current;
-  const inputTokens = sumOptional(current.inputTokens, next.inputTokens);
-  const outputTokens = sumOptional(current.outputTokens, next.outputTokens);
-  const cacheReadTokens = sumOptional(current.cacheReadTokens, next.cacheReadTokens);
-  const cacheCreationTokens = sumOptional(current.cacheCreationTokens, next.cacheCreationTokens);
-  return {
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
-  };
-}
-
 function optionalUsageFields(
   usage: ReviewUsage | undefined,
   costUsd: number | undefined,
@@ -154,7 +137,7 @@ export function reviewLifecycleTransition(
     case "attemptFinished": {
       if (state.status !== "running") return state;
       const actualModel = event.actualModel ?? state.actualModel;
-      const usage = mergeUsage(state.usage, event.usage);
+      const usage = sumTokenUsage(state.usage, event.usage);
       const costUsd = sumOptional(state.costUsd, event.costUsd);
       return {
         status: "running",
@@ -168,7 +151,7 @@ export function reviewLifecycleTransition(
     case "complete": {
       if (state.status !== "running") return state;
       const actualModel = event.actualModel ?? state.actualModel;
-      const usage = mergeUsage(state.usage, event.usage);
+      const usage = sumTokenUsage(state.usage, event.usage);
       const costUsd = sumOptional(state.costUsd, event.costUsd);
       const durationMs = Math.max(0, Math.round(event.durationMs));
       if (event.outcome.status === "reviewed") {

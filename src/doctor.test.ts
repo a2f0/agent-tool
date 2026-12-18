@@ -23,8 +23,8 @@ beforeEach(() => {
   process.env.PATH = binDir;
   stub("git", "git version 2.50.0", "usage: git");
   stub("agy", "1.5.18", "--input-format --output-format --disable-slash-commands --settings --effort");
-  stub("claude", "2.1.0", "--safe-mode --permission-mode --effort");
-  stub("codex", "codex-cli 0.160.0", "--ignore-user-config --ignore-rules --strict-config --ephemeral --output-last-message");
+  stub("claude", "2.1.0", "--safe-mode --permission-mode --effort --output-format");
+  stub("codex", "codex-cli 0.160.0", "--ignore-user-config --ignore-rules --strict-config --ephemeral --output-last-message --json");
   stub("opencode", "opencode v2.3.2", "--model, -m string  Model to use in the format provider/model#variant --agent --archived --standalone");
 });
 

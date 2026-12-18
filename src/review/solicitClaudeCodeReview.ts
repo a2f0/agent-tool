@@ -1,11 +1,19 @@
 import path from "node:path";
 import { loadConfig } from "../config";
 import { classifyReviewerFailure } from "./failureReason";
+import {
+  isRecord,
+  nonNegativeInt,
+  nonNegativeNumber,
+  parseTokenUsage,
+  validModelId,
+} from "./modelMetadata";
 import type { ReviewEffort } from "./reviewEffort";
 import {
   executeReviewerProcess,
   type ReviewerEnv,
   type ReviewSpawnOptions,
+  type ReviewUsage,
   relayReviewWithRetry,
   requireReviewerExecutable,
 } from "./runReview";
@@ -37,7 +45,9 @@ function absoluteClaudeReadRule(snapshotRoot: string): string {
 
 /**
  * Build the `claude` argv for a non-interactive review at the given effort
- * level. The prompt itself goes over stdin, not argv.
+ * level. The prompt goes over stdin, and `--output-format json` returns one
+ * structured result object carrying the review text alongside the actual
+ * model, token usage, cost, and error status.
  */
 export function buildClaudeReviewArgs(
   effort: ReviewEffort,
@@ -49,6 +59,8 @@ export function buildClaudeReviewArgs(
     "--effort",
     effort,
     "--print",
+    "--output-format",
+    "json",
     "--safe-mode",
     "--no-chrome",
     "--no-session-persistence",
@@ -59,6 +71,123 @@ export function buildClaudeReviewArgs(
     "--allowedTools",
     absoluteClaudeReadRule(snapshotRoot),
   ];
+}
+
+export interface ClaudeJsonResult {
+  readonly parsedJson: boolean;
+  readonly isError: boolean;
+  readonly subtype: string | null;
+  readonly apiErrorStatus: number | null;
+  readonly review: string;
+  readonly errorText: string | null;
+  readonly actualModel: string | null;
+  readonly usage?: ReviewUsage;
+  readonly costUsd?: number;
+}
+
+function parseJsonObject(stdout: string): Record<string, unknown> | null {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const whole: unknown = JSON.parse(trimmed);
+    if (isRecord(whole)) return whole;
+  } catch {
+    // Fall back to scanning trailing lines in case non-JSON noise preceded the JSON result.
+  }
+  const lines = trimmed.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (isRecord(parsed) && (parsed.type === "result" || typeof parsed.result === "string")) {
+        return parsed;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/**
+ * Select the primary model from Claude's `modelUsage` map. When multiple models
+ * ran (e.g., a helper model beside the reviewer), pick the one with the largest
+ * cost, breaking ties by output tokens, input tokens, then deterministic key
+ * order.
+ */
+function primaryClaudeModel(modelUsage: unknown): string | null {
+  if (!isRecord(modelUsage)) return null;
+  let bestModel: string | null = null;
+  let bestScore: readonly [number, number, number] = [-1, -1, -1];
+  let bestKey = "";
+  for (const key of Object.keys(modelUsage).sort()) {
+    const entry = modelUsage[key];
+    if (!isRecord(entry)) continue;
+    const candidate =
+      validModelId("claude", entry.canonicalModel) ?? validModelId("claude", key);
+    if (candidate === null) continue;
+    const score: readonly [number, number, number] = [
+      nonNegativeNumber(entry.costUSD) ?? -1,
+      nonNegativeInt(entry.outputTokens) ?? -1,
+      nonNegativeInt(entry.inputTokens) ?? -1,
+    ];
+    const better =
+      bestModel === null ||
+      score[0] > bestScore[0] ||
+      (score[0] === bestScore[0] && score[1] > bestScore[1]) ||
+      (score[0] === bestScore[0] && score[1] === bestScore[1] && score[2] > bestScore[2]) ||
+      (score[0] === bestScore[0] &&
+        score[1] === bestScore[1] &&
+        score[2] === bestScore[2] &&
+        key < bestKey);
+    if (better) {
+      bestModel = candidate;
+      bestScore = score;
+      bestKey = key;
+    }
+  }
+  return bestModel;
+}
+
+/**
+ * Parse `claude --print --output-format json` stdout into review text and
+ * verified model/usage metadata. Non-JSON output yields `parsedJson: false` so
+ * callers treat a plain-text crash cleanly and retry malformed exit-0 output.
+ */
+export function extractClaudeJsonResult(stdout: string): ClaudeJsonResult {
+  const parsed = parseJsonObject(stdout);
+  if (parsed === null || (parsed.type !== "result" && typeof parsed.result !== "string")) {
+    return {
+      parsedJson: false,
+      isError: false,
+      subtype: null,
+      apiErrorStatus: null,
+      review: "",
+      errorText: null,
+      actualModel: null,
+    };
+  }
+  const subtype = typeof parsed.subtype === "string" ? parsed.subtype : null;
+  const isError =
+    parsed.is_error === true || (subtype !== null && subtype !== "success");
+  const apiErrorStatus = nonNegativeInt(parsed.api_error_status) ?? null;
+  const rawResult = typeof parsed.result === "string" ? parsed.result : "";
+  const actualModel =
+    primaryClaudeModel(parsed.modelUsage) ?? validModelId("claude", parsed.model);
+  const usage = parseTokenUsage(parsed.usage);
+  const costUsd = nonNegativeNumber(parsed.total_cost_usd);
+  return {
+    parsedJson: true,
+    isError,
+    subtype,
+    apiErrorStatus,
+    review: isError ? "" : rawResult,
+    errorText: isError && rawResult.trim().length > 0 ? rawResult.trim() : null,
+    actualModel,
+    ...(usage !== undefined ? { usage } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
 }
 
 /**
@@ -85,8 +214,8 @@ export async function spawnClaudeReview(
     async () => {
       // Captured rather than inherited: a review has to be read to be judged, and
       // `claude` exits 0 whether it reviewed the diff or merely said it would.
-      // `--print` emits the review in one final block, so nothing streams anyway.
-      const { result, exitCode } = await executeReviewerProcess(
+      // `--print --output-format json` emits one final result object.
+      const { result, exitCode, skippedSpawn } = await executeReviewerProcess(
         "claude",
         executable,
         buildClaudeReviewArgs(effort, snapshotRoot, model),
@@ -99,17 +228,49 @@ export async function spawnClaudeReview(
           env,
         },
       );
+      const parsed = extractClaudeJsonResult(result.stdout ?? "");
+      const metaFields = {
+        actualModel: parsed.actualModel,
+        ...(parsed.usage !== undefined ? { usage: parsed.usage } : {}),
+        ...(parsed.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
+      };
+      if (exitCode !== 0) {
+        const relayed = parsed.parsedJson
+          ? parsed.errorText
+            ? `${parsed.errorText}\n`
+            : ""
+          : result.stdout ?? "";
+        return {
+          exitCode,
+          review: relayed,
+          ...metaFields,
+          ...(skippedSpawn ? { skippedSpawn: true } : {}),
+          failureReason: classifyReviewerFailure("claude", result, {
+            structuredError: parsed.errorText,
+            stderrText: result.stderrTail,
+            stdoutText: parsed.parsedJson ? undefined : result.stdout,
+            apiErrorStatus: parsed.apiErrorStatus,
+            subtype: parsed.subtype,
+          }),
+        };
+      }
+      if (parsed.parsedJson && parsed.isError) {
+        return {
+          exitCode: 1,
+          review: parsed.errorText ? `${parsed.errorText}\n` : "",
+          ...metaFields,
+          failureReason: classifyReviewerFailure("claude", result, {
+            structuredError: parsed.errorText,
+            stderrText: result.stderrTail,
+            apiErrorStatus: parsed.apiErrorStatus,
+            subtype: parsed.subtype,
+          }),
+        };
+      }
       return {
-        exitCode,
-        review: result.stdout ?? "",
-        ...(exitCode !== 0
-          ? {
-              failureReason: classifyReviewerFailure("claude", result, {
-                stderrText: result.stderrTail,
-                stdoutText: result.stdout,
-              }),
-            }
-          : {}),
+        exitCode: 0,
+        review: parsed.parsedJson ? parsed.review : "",
+        ...metaFields,
       };
     },
     options?.onOutcome,

@@ -28,6 +28,8 @@ export type ReviewFailureReason = (typeof REVIEW_FAILURE_REASONS)[number];
 /** Maximum bytes and trailing non-empty lines inspected by error classifiers. */
 const MAX_CLASSIFY_BYTES = 2048;
 const MAX_CLASSIFY_LINES = 20;
+/** Stdout larger than this or shaped like a Markdown review is treated as prose, not a CLI error. */
+const MAX_STDOUT_ERROR_BYTES = 2048;
 
 interface PatternRule {
   readonly reason: ReviewFailureReason;
@@ -148,14 +150,47 @@ function boundedTail(text: string): string {
   return encoded.subarray(offset).toString("utf8");
 }
 
+function lastMatchEnd(pattern: RegExp, sample: string): number {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const scanner = new RegExp(pattern.source, flags);
+  let latest = -1;
+  let match: RegExpExecArray | null;
+  while ((match = scanner.exec(sample)) !== null) {
+    latest = match.index + match[0].length;
+    if (match[0].length === 0) scanner.lastIndex += 1;
+  }
+  return latest;
+}
+
 function classifyText(reviewer: ReviewerName, text: string): ReviewFailureReason | null {
   const sample = boundedTail(text);
   if (sample.length === 0) return null;
+  let bestReason: ReviewFailureReason | null = null;
+  let bestPosition = -1;
   for (const rule of FAILURE_RULES) {
     const patterns = [...rule.shared, ...(rule.byReviewer?.[reviewer] ?? [])];
-    if (patterns.some((pattern) => pattern.test(sample))) {
-      return rule.reason;
+    for (const pattern of patterns) {
+      const position = lastMatchEnd(pattern, sample);
+      if (position > bestPosition) {
+        bestPosition = position;
+        bestReason = rule.reason;
+      }
     }
+  }
+  return bestReason;
+}
+
+function looksLikeReviewProse(text: string): boolean {
+  const trimmed = plainText(text).trim();
+  if (Buffer.byteLength(trimmed, "utf8") > MAX_STDOUT_ERROR_BYTES) return true;
+  return /(?:^|\n)#{1,3}\s+(?:Review|Findings|Summary)\b/i.test(trimmed) || /(?:^|\n)-\s+\*\*(?:Blocker|Major|Minor|Suggestion)\*\*/i.test(trimmed);
+}
+
+function classifyApiErrorStatus(status: number | null | undefined): ReviewFailureReason | null {
+  if (status === 401 || status === 403) return "auth";
+  if (status === 413) return "context-limit";
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
+    return "service-error";
   }
   return null;
 }
@@ -163,8 +198,9 @@ function classifyText(reviewer: ReviewerName, text: string): ReviewFailureReason
 /**
  * Classify a failed reviewer process into a closed failure reason. Structural
  * runtime causes (interrupt, timeout, buffer overflow, missing executable) win
- * over text matching; otherwise structured errors, stderr tail, and stdout tail
- * are checked in order before falling back to `reviewer-exit`.
+ * over text matching; otherwise structured errors, stderr tail, and short
+ * error-shaped stdout are checked in order, preferring the latest match in the
+ * tail, before falling back to structured HTTP status or `reviewer-exit`.
  */
 export function classifyReviewerFailure(
   reviewer: ReviewerName,
@@ -173,6 +209,8 @@ export function classifyReviewerFailure(
     readonly structuredError?: string | null;
     readonly stderrText?: string;
     readonly stdoutText?: string;
+    readonly apiErrorStatus?: number | null;
+    readonly subtype?: string | null;
   } = {},
 ): ReviewFailureReason {
   if (result.interrupted) return "interrupted";
@@ -184,10 +222,18 @@ export function classifyReviewerFailure(
     return "reviewer-unavailable";
   }
 
-  for (const text of [details.structuredError, details.stderrText, details.stdoutText]) {
+  const candidates = [
+    details.structuredError,
+    details.stderrText,
+    details.stdoutText && !looksLikeReviewProse(details.stdoutText) ? details.stdoutText : undefined,
+  ];
+  for (const text of candidates) {
     if (!text) continue;
     const matched = classifyText(reviewer, text);
     if (matched !== null) return matched;
   }
+  const byStatus = classifyApiErrorStatus(details.apiErrorStatus);
+  if (byStatus !== null) return byStatus;
+  if (details.subtype === "error_max_structured_output_retries") return "degenerate-output";
   return "reviewer-exit";
 }

@@ -32,7 +32,10 @@ describe("review delivery", () => {
     expect(review.length).toBeGreaterThan(64 * 1024);
 
     const payloadPath = path.join(workDir, "payload");
-    writeFileSync(payloadPath, review);
+    writeFileSync(
+      payloadPath,
+      `${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: review })}\n`,
+    );
 
     const stubPath = path.join(workDir, "claude");
     writeFileSync(

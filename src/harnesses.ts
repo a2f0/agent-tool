@@ -26,7 +26,7 @@ import {
   OPENCODE_ACCESS_NOTE,
   type ReviewPromptParams,
 } from "./review/reviewPrompt";
-import { currentReviewInterruptSignal } from "./review/reviewerProcess";
+import { currentReviewInterruptSignal, handlePendingSignals } from "./review/reviewerProcess";
 import {
   MAX_REVIEW_ATTEMPTS,
   type ReviewOutcome,
@@ -298,14 +298,22 @@ export async function review(
           capturedOutcome = value;
         },
       });
+      await handlePendingSignals();
       if (currentReviewInterruptSignal() !== null) {
         runResult = { kind: "interrupted", code };
-      } else if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
-        runResult = { kind: "head-moved" };
       } else {
-        runResult = { kind: "completed", code, outcome: capturedOutcome };
+        const currentHead = run("git", ["-C", rootDir, "rev-parse", "HEAD"]);
+        await handlePendingSignals();
+        if (currentReviewInterruptSignal() !== null) {
+          runResult = { kind: "interrupted", code };
+        } else if (currentHead !== input.headCommit) {
+          runResult = { kind: "head-moved" };
+        } else {
+          runResult = { kind: "completed", code, outcome: capturedOutcome };
+        }
       }
     } catch (error) {
+      await handlePendingSignals();
       runResult = currentReviewInterruptSignal() !== null
         ? { kind: "interrupted", code: 1 }
         : { kind: "error", error };

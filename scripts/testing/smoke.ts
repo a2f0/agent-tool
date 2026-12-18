@@ -31,7 +31,7 @@ try {
   // Paths are generated temporary paths, quoted for the shell with single quotes.
   const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   stub("agy", `cat > ${q(prompt)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"Compiled agy review\\nVERDICT: CLEAN\\n"}}'`);
-  stub("claude", `cat > ${q(prompt)}\nprintf 'Compiled Claude review\\nVERDICT: CLEAN\\n'`);
+  stub("claude", `cat > ${q(prompt)}\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Compiled Claude review\\nVERDICT: CLEAN\\n","modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"costUSD":0.01}}}'`);
   stub("opencode", `cat > ${q(prompt)}\nprintf 'Compiled OpenCode review\\nVERDICT: CLEAN\\n'`);
   stub("codex", `cat > ${q(prompt)}\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = '--output-last-message' ]; then shift; printf 'Compiled Codex review\\nVERDICT: CLEAN\\n' > "$1"; exit 0; fi\n  shift\ndone\nexit 92`);
   assert.equal(run("--version").status, 0);
@@ -137,7 +137,7 @@ try {
     assert.match(stdout, /title \(10 chars\): Smoke Site\n  description/);
     assert.match(stdout, /x-robots-tag: noindex\n/);
   } finally { site.stop(true); }
-  stub("claude", `cat > /dev/null\ngit -c commit.gpgsign=false -c core.hooksPath=/dev/null -C ${q(repository)} commit --allow-empty -qm 'test: concurrent head change'\nprintf 'Complete review\\nVERDICT: CLEAN\\n'`);
+  stub("claude", `cat > /dev/null\ngit -c commit.gpgsign=false -c core.hooksPath=/dev/null -C ${q(repository)} commit --allow-empty -qm 'test: concurrent head change'\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Complete review\\nVERDICT: CLEAN\\n"}'`);
   const drifted = run("review", "claude", "--base", "main");
   assert.equal(drifted.status, 1);
   assert.match(drifted.stderr, /HEAD changed during review/);
