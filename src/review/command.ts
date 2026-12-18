@@ -1,0 +1,224 @@
+import { writeSync } from "node:fs";
+import { plainText } from "../commands/output";
+import { assert, flag, oid, option, output } from "../workflows/core";
+import { parseRepoSlug } from "./ledger";
+import {
+  readReviewLedger,
+  type ReviewRecord,
+  type SkippedLedgerFile,
+} from "./readLedger";
+import {
+  computeReviewStats,
+  filterCarried,
+  filterReviews,
+  type ReviewFilters,
+  type ReviewStatsReport,
+} from "./stats";
+
+const REVIEWS_HELP = `Usage: agent-tool reviews <list|stats> [options]
+
+  reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
+  reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
+`;
+
+export function formatDuration(ms: number | null): string {
+  if (ms === null) return "n/a";
+  if (ms < 1000) return `${ms}ms`;
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rem = totalSeconds % 60;
+  return `${minutes}m${String(rem).padStart(2, "0")}s`;
+}
+
+function formatRate(blocking: number, reviewed: number): string {
+  if (reviewed === 0) return "n/a";
+  const pct = Math.round((blocking / reviewed) * 1000) / 10;
+  return `${blocking}/${reviewed} (${pct}%)`;
+}
+
+function safeInline(value: string): string {
+  return plainText(value).replace(/\n/g, " ");
+}
+
+function formatUtcTimestamp(iso: string): string {
+  return `${new Date(Date.parse(iso)).toISOString().slice(0, 19)}Z`;
+}
+
+function formatListText(
+  dir: string,
+  reviews: readonly ReviewRecord[],
+  totalRecorded: number,
+  carriedCount: number,
+  skipped: readonly SkippedLedgerFile[],
+): string {
+  const lines: string[] = [];
+  if (reviews.length === 0) {
+    lines.push(
+      totalRecorded > 0
+        ? `No matching reviews in ${safeInline(dir)}.`
+        : `No reviews recorded in ${safeInline(dir)}.`,
+    );
+  } else {
+    for (const r of reviews) {
+      const outcome =
+        r.status === "reviewed"
+          ? `VERDICT:${r.verdict}`
+          : r.status === "failed"
+            ? `FAILED:${r.reason}`
+            : r.status.toUpperCase();
+      const model = safeInline(r.actualModel ?? r.requestedModel ?? "-");
+      const target = [r.repo ?? "(local)", safeInline(r.branch ?? "(detached)")].join(" ");
+      const head = r.headCommit.slice(0, 7);
+      const tag = r.source === "backfill" ? " [backfill]" : "";
+      lines.push(
+        `${formatUtcTimestamp(r.startedAt)}  ${r.reviewer}/${r.effort} (${model})  ${outcome}  ${formatDuration(r.durationMs)}  ${target}@${head}${tag}`,
+      );
+    }
+  }
+  if (carriedCount > 0) lines.push(`Carried reviews: ${carriedCount}`);
+  if (skipped.length > 0) {
+    lines.push(`Skipped malformed files (${skipped.length}):`);
+    for (const item of skipped) {
+      lines.push(`  ${safeInline(item.file)}: ${safeInline(item.reason)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatStatsText(
+  dir: string,
+  stats: ReviewStatsReport,
+  skipped: readonly SkippedLedgerFile[],
+): string {
+  const t = stats.totals;
+  const lines: string[] = [
+    `Review ledger: ${safeInline(dir)}`,
+    `Totals: ${t.runs} runs (${t.liveRuns} live, ${t.backfillRuns} backfill), ${t.reviewed} reviewed, ${t.failed} failed, ${t.abandoned} abandoned, ${t.inProgress} in-progress, ${t.carried} carried`,
+    `Blocking: ${formatRate(t.blocking, t.reviewed)}${t.totalCostUsd !== null ? `  Cost: $${t.totalCostUsd.toFixed(4)}` : ""}`,
+  ];
+  if (stats.groups.length > 0) {
+    lines.push("", "By reviewer / model / effort:");
+    for (const g of stats.groups) {
+      const model = safeInline(g.model ?? "unknown");
+      const dur =
+        g.durationCount > 0
+          ? `p50=${formatDuration(g.p50DurationMs)} p90=${formatDuration(g.p90DurationMs)} max=${formatDuration(g.maxDurationMs)} (n=${g.durationCount})`
+          : "duration=n/a";
+      const cost = g.totalCostUsd !== null ? ` $${g.totalCostUsd.toFixed(4)}` : "";
+      lines.push(
+        `  ${g.reviewer} / ${model} / ${g.effort}: ${g.runs} runs, ${g.reviewed} reviewed, ${g.failed} failed, ${g.abandoned} abandoned, blocking ${formatRate(g.blocking, g.reviewed)}, ${dur}${cost}`,
+      );
+    }
+  }
+  const failureEntries = Object.entries(stats.failuresByReason);
+  if (failureEntries.length > 0) {
+    lines.push(
+      "",
+      `Failures by reason: ${failureEntries.map(([reason, count]) => `${reason}=${count}`).join(", ")}`,
+    );
+  }
+  if (stats.rounds.branches > 0) {
+    lines.push(
+      "",
+      `Rounds per branch (${stats.rounds.branches} branches): avg=${stats.rounds.avgRoundsPerBranch} rounds (${stats.rounds.avgRunsPerBranch} runs), max=${stats.rounds.maxRoundsPerBranch} rounds`,
+    );
+  }
+  if (skipped.length > 0) {
+    lines.push("", `Skipped malformed files (${skipped.length}):`);
+    for (const item of skipped) {
+      lines.push(`  ${safeInline(item.file)}: ${safeInline(item.reason)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function parseSince(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  assert(Number.isFinite(Date.parse(raw)), `Invalid --since timestamp '${raw}'.`);
+  return raw;
+}
+
+function parseRepoFilter(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const slug = parseRepoSlug(raw);
+  assert(slug !== null, `Invalid --repo '${raw}'; expected owner/name.`);
+  return slug!;
+}
+
+/** Dispatch `agent-tool reviews <list|stats>`. Runs without requiring a Git checkout. */
+export function reviewsCommand(args: string[]): number {
+  const rest = [...args];
+  if (rest.length === 0 || rest[0] === "--help" || rest[0] === "-h") {
+    assert(rest.length <= 1, "Unexpected arguments after --help.");
+    writeSync(1, REVIEWS_HELP);
+    return 0;
+  }
+  const action = rest.shift();
+  if (rest[0] === "--help" || rest[0] === "-h") {
+    assert(rest.length === 1, "Unexpected arguments after --help.");
+    writeSync(1, REVIEWS_HELP);
+    return 0;
+  }
+
+  if (action === "list") {
+    const repo = parseRepoFilter(option(rest, "--repo"));
+    const branch = option(rest, "--branch");
+    const head = option(rest, "--head");
+    const since = parseSince(option(rest, "--since"));
+    const json = flag(rest, "--json");
+    assert(rest.length === 0, `Unexpected reviews list argument '${rest[0]}'.`);
+    if (head) oid(head);
+    const filters: ReviewFilters = {
+      ...(repo ? { repo } : {}),
+      ...(branch ? { branch } : {}),
+      ...(head ? { head } : {}),
+      ...(since ? { since } : {}),
+    };
+    const snapshot = readReviewLedger();
+    const reviews = filterReviews(snapshot.reviews, filters);
+    const carried = filterCarried(snapshot.carried, filters);
+    if (json) {
+      output({ dir: snapshot.dir, reviews, carried, skipped: snapshot.skipped });
+    } else {
+      writeSync(
+        1,
+        formatListText(
+          snapshot.dir,
+          reviews,
+          snapshot.reviews.length,
+          carried.length,
+          snapshot.skipped,
+        ),
+      );
+    }
+    return 0;
+  }
+
+  if (action === "stats") {
+    const repo = parseRepoFilter(option(rest, "--repo"));
+    const since = parseSince(option(rest, "--since"));
+    const includeBackfill = flag(rest, "--include-backfill");
+    const json = flag(rest, "--json");
+    assert(rest.length === 0, `Unexpected reviews stats argument '${rest[0]}'.`);
+    const filters: ReviewFilters = {
+      ...(repo ? { repo } : {}),
+      ...(since ? { since } : {}),
+    };
+    const snapshot = readReviewLedger();
+    const reviews = filterReviews(snapshot.reviews, filters);
+    const carried = filterCarried(snapshot.carried, filters);
+    const stats = computeReviewStats(reviews, carried, {
+      includeBackfillDurations: includeBackfill,
+    });
+    if (json) {
+      output({ dir: snapshot.dir, ...stats, skipped: snapshot.skipped });
+    } else {
+      writeSync(1, formatStatsText(snapshot.dir, stats, snapshot.skipped));
+    }
+    return 0;
+  }
+
+  throw new Error("Usage: agent-tool reviews <list|stats> [options]");
+}

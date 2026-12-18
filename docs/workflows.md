@@ -1100,6 +1100,45 @@ process exit alone does not establish that every expected task ran. Reports
 and private logs have no automatic pruning; remove inspected local artifacts
 when no longer needed.
 
+## Reviews
+
+`reviews` reads the local review ledger without requiring a Git checkout:
+
+```sh
+agent-tool reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
+agent-tool reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
+```
+
+The ledger stores immutable, write-once JSON files under
+`${AGENT_TOOL_REVIEWS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-tool/reviews}/v1/<YYYY-MM-DD>/<id>.<event>.json`
+(`schemaVersion: 1`, `source: "live" | "backfill"`):
+
+- **`started`**: written once the review input is pinned (`id`, `at`, `repo`,
+  `branch`, `prNumber`, `reviewer`, `requestedModel`, `effort`, `effortSource`,
+  `baseCommit`, `headCommit`, `diffBytes`, `changedFiles`, `timeoutMs`,
+  `maxAttempts`, `requestedBy`, `agentToolVersion`, `machineId`; optional
+  metadata fields may be `null` on `backfill` events).
+- **`finished`**: written when the review completes, fails, or is interrupted
+  (`id`, `at`, `durationMs`, `attempts`, `actualModel`, `outcome`, optional
+  `usage` and `costUsd`).
+- **`carried`**: written when `review carry` returns `ok: true` (`id`, `at`,
+  `repo`, `branch`, `reviewedHead`, `head`, `baseCommit`).
+
+Reading pairs each `started` event with its matching `finished` event. An
+unpaired `started` event is derived as `abandoned` once
+`timeoutMs * maxAttempts + 60s` has elapsed, and `in-progress` before that.
+Malformed, oversized, duplicate, orphan, or symlinked files are reported under
+`skipped` rather than failing the command.
+
+`reviews stats` groups runs by `(reviewer, actualModel, effort)` (keeping
+unverified or unknown `actualModel` values separate as `null` / `unknown`),
+reports blocking rates (`BLOCKER` or `MAJOR` over reviewed runs), failure
+counts by closed `reason`, duration percentiles (`p50`, `p90`, `max` — excluding
+`backfill` runs by default until `--include-backfill` is passed), and rounds
+per branch (distinct reviewed `headCommit`s ordered by earliest `startedAt`,
+tie-broken by `id`; failed runs, extra reviewers on the same head, and
+`carried` heads do not add rounds).
+
 ## Diagnostics
 
 `toolchain check` compares simple numeric `.mise.toml` pins with executables
