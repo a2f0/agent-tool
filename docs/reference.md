@@ -130,7 +130,7 @@ For repository workflow commands added alongside these interfaces, see
 | `proc list` / `proc stop <id...>\|--all [--grace-ms N]` | Show recorded processes with their members and ports; stop them, SIGKILL after the grace period |
 | `teardown [--apply]` | Report what the checkout still runs or holds, and list the agent session's background `-c` shells by pid, age and name, never their arguments (`sessionShells`, never failing or stopped); `--apply` stops recorded processes not started with `--keep` |
 | `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables |
-| `review carry <reviewed-head> <new-head> [--base ref]` | Read-only: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not |
+| `review carry <reviewed-head> <new-head> [--base ref]` | Read-only against the repository and GitHub: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not, and records a non-fatal local `carried` ledger event when `ok: true` |
 | `pr open [title] [--body-file file]` | Open a same-repository PR; body from the file or stdin; branch already pushed |
 | `pr checks [--wait] [--head oid] [--allow-behind] [--timeout seconds] [--interval seconds]` | Report or wait for the PR head's checks and whether the head is behind its live base; stop for that only under `merge.requireStrictBaseFreshness` |
 | `pr cancel-runs --head <oid>` | Cancel the unfinished GitHub Actions runs of a superseded PR head |
@@ -189,11 +189,28 @@ its manual form skipped the preflight gates; it exits non-zero and names
 A successful review exit means a complete review was returned, ending in a
 standalone `VERDICT:` line (optional inline bold/italic/backtick wrapping and a
 trailing period are tolerated). BLOCKER or MAJOR findings still require action.
-Stdout contains only the reviewer's text; after a review finishes without HEAD
-drift or signal interruption, stderr receives a compact JSON receipt
-`{ event: "review-receipt", reviewer, model, effort, baseCommit, headCommit, verdict }`
-(with `verdict: null` on failure). The review command does not repair, push, or
+Stdout contains only the reviewer's text; after a review finishes (including on
+HEAD drift or signal interruption), stderr receives a compact JSON receipt
+`{ event: "review-receipt", reviewer, model, actualModel, effort, baseCommit, headCommit, verdict, reason, durationMs, attempts }`
+(with `verdict: null` and a closed `reason` on failure, or `reason: null` on a
+valid verdict). Valid failure `reason` values are `timeout`, `quota`, `auth`,
+`service-error`, `invalid-request`, `context-limit`, `output-limit`,
+`reviewer-unavailable`, `degenerate-output`, `interrupted`, `head-moved`,
+`reviewer-exit`, and `internal`. The review command does not repair, push, or
 merge; the shipping skills coordinate that work.
+
+#### Local review ledger
+
+Every `review` invocation (including legacy `solicit*Review` actions) and every
+successful `review carry` appends immutable, write-once JSON event files under
+`${AGENT_TOOL_REVIEWS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-tool/reviews}/v1/<YYYY-MM-DD>/<id>.<event>.json`
+(directories `0700`, files `0600`), alongside a random per-machine UUID in
+`machine-id` (`0600`). Events hold closed enums, numbers, and identifiers only
+(`started`, `finished`, `carried`) — never review text, error text, prompts, or
+local filesystem paths (for `--base` reviews, `repo` resolves to `owner/name`
+from `origin` or `null`). Ledger writes are strictly non-fatal: an unwritable
+directory prints one warning to stderr and never alters review stdout, verdict,
+or exit code. Files are retained locally until pruned or synced by the user.
 
 #### Carrying a review across base integration
 
@@ -1022,8 +1039,10 @@ with Unicode precomposition off; if they differ from the intended set,
 nothing is listed and every change is patched in full. Snapshots are
 cleaned up, output must end in a standalone verdict line (tolerating basic
 Markdown emphasis/code wrapping and a trailing period), an incomplete but
-successful run is retried once, and a structured `review-receipt` JSON line is
-emitted to stderr once the review finishes with HEAD unchanged. Helper Git operations disable hooks and replace objects.
+successful run is retried once, and a structured `review-receipt` JSON line
+(with `actualModel`, `reason`, `durationMs`, and `attempts`) is emitted to
+stderr alongside local ledger `started`/`finished` events on every exit path,
+including HEAD drift and signal interruption. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a
 review is rejected if HEAD moves before it returns. A reviewer past its timeout,
 or one running when the review receives SIGINT, SIGTERM, or SIGHUP, is stopped

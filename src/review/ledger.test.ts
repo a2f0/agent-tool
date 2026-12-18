@@ -18,7 +18,6 @@ import path from "node:path";
 
 import { AGENT_TOOL_VERSION } from "../system/manifestVersion";
 import {
-  createReviewLedgerWriter,
   detectRequestedBy,
   parseRepoSlug,
   type ReviewCarriedEvent,
@@ -187,20 +186,21 @@ describe("review ledger helpers", () => {
     mkdirSync(outside);
     symlinkSync(outside, path.join(setup.ledgerDir, "v1"));
 
-    const writer = createReviewLedgerWriter({ AGENT_TOOL_REVIEWS_DIR: setup.ledgerDir });
-    const ok = writer.write({
-      schemaVersion: 1,
-      id: "run-1",
-      event: "carried",
-      at: "2026-12-18T12:00:00.000Z",
-      source: "live",
-      repo: "a2f0/agent-tool",
-      branch: "feat/ledger",
-      reviewedHead: "a".repeat(40),
-      head: "b".repeat(40),
-      baseCommit: "c".repeat(40),
-    });
-    expect(ok).toBe(false);
+    const modulePath = path.join(import.meta.dir, "ledger.ts");
+    const script = [
+      `import { createReviewLedgerWriter } from ${JSON.stringify(modulePath)};`,
+      `const writer = createReviewLedgerWriter({ AGENT_TOOL_REVIEWS_DIR: ${JSON.stringify(setup.ledgerDir)} });`,
+      `const event = { schemaVersion: 1, id: "run-1", event: "carried", at: "2026-12-18T12:00:00.000Z", source: "live", repo: "a2f0/agent-tool", branch: "feat/ledger", reviewedHead: ${JSON.stringify("a".repeat(40))}, head: ${JSON.stringify("b".repeat(40))}, baseCommit: ${JSON.stringify("c".repeat(40))} };`,
+      `console.log(JSON.stringify([writer.write(event), writer.write({ ...event, id: "run-2" })]));`,
+    ].join("\n");
+    const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 10_000 });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual([false, false]);
+    const warnings = result.stderr
+      .split("\n")
+      .filter((line) => line.startsWith("agent-tool review ledger warning:"));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("symbolic link");
     expect(readdirSync(outside)).toEqual([]);
   });
 });
@@ -449,6 +449,23 @@ describe("review ledger end-to-end recording", () => {
     const killEvents = readLedgerEvents(killLedger).events;
     expect(killEvents.filter((e) => e.event === "started")).toHaveLength(1);
     expect(killEvents.filter((e) => e.event === "finished")).toHaveLength(0);
+
+    // A reviewer that traps SIGTERM and exits 0 without a verdict must not retry and records interrupted.
+    const countFile = path.join(setup.root, "trapped-count");
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ntrap 'printf "partial output\\n"; exit 0' TERM\ncat > /dev/null\necho x >> ${JSON.stringify(countFile)}\necho $$ > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`,
+      { mode: 0o755 },
+    );
+    const trappedLedger = path.join(setup.root, "ledger-trapped");
+    const trappedClosed = await runAndKill("SIGTERM", trappedLedger);
+    expect(trappedClosed.signal).toBe("SIGTERM");
+    expect(readFileSync(countFile, "utf8").trim().split("\n")).toHaveLength(1);
+    const trappedFinished = readLedgerEvents(trappedLedger).events.find(
+      (e): e is ReviewFinishedEvent => e.event === "finished",
+    )!;
+    expect(trappedFinished.outcome).toEqual({ status: "failed", reason: "interrupted" });
+    expect(trappedFinished.attempts).toHaveLength(1);
   }, 45_000);
 
   test("unwritable ledger prints one stderr warning and leaves stdout and exit code identical", () => {

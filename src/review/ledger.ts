@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -202,8 +202,13 @@ function loadOrCreateMachineId(baseDir: string): string {
     throw new Error(`Refusing to use non-regular file ${file}.`);
   }
   const generated = randomUUID();
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  let created = false;
   try {
-    writeFileSync(file, `${generated}\n`, { flag: "wx", mode: 0o600 });
+    writeFileSync(temporary, `${generated}\n`, { flag: "wx", mode: 0o600 });
+    created = true;
+    // Hard-link atomically publishes the complete file without overwriting a concurrent writer.
+    linkSync(temporary, file);
     return generated;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
@@ -213,6 +218,12 @@ function loadOrCreateMachineId(baseDir: string): string {
       }
     }
     throw error;
+  } finally {
+    if (created) {
+      try {
+        rmSync(temporary, { force: true });
+      } catch {}
+    }
   }
 }
 

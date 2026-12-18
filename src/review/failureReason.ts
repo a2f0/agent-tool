@@ -25,8 +25,9 @@ export const REVIEW_FAILURE_REASONS = [
 
 export type ReviewFailureReason = (typeof REVIEW_FAILURE_REASONS)[number];
 
-/** Maximum bytes of captured text inspected by error classifiers. */
-const MAX_CLASSIFY_BYTES = 8192;
+/** Maximum bytes and trailing non-empty lines inspected by error classifiers. */
+const MAX_CLASSIFY_BYTES = 2048;
+const MAX_CLASSIFY_LINES = 20;
 
 interface PatternRule {
   readonly reason: ReviewFailureReason;
@@ -138,8 +139,10 @@ const FAILURE_RULES: readonly PatternRule[] = [
 function boundedTail(text: string): string {
   const cleaned = plainText(text).trim();
   if (cleaned.length === 0) return "";
-  const encoded = Buffer.from(cleaned, "utf8");
-  if (encoded.length <= MAX_CLASSIFY_BYTES) return cleaned;
+  const lines = cleaned.split("\n").filter((line) => line.trim().length > 0);
+  const trailing = lines.slice(-MAX_CLASSIFY_LINES).join("\n");
+  const encoded = Buffer.from(trailing, "utf8");
+  if (encoded.length <= MAX_CLASSIFY_BYTES) return trailing;
   let offset = encoded.length - MAX_CLASSIFY_BYTES;
   while (offset < encoded.length && (encoded[offset]! & 0xc0) === 0x80) offset += 1;
   return encoded.subarray(offset).toString("utf8");

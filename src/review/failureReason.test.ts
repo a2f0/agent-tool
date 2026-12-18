@@ -102,8 +102,17 @@ describe("classifyReviewerFailure", () => {
     expect(
       classifyReviewerFailure("codex", {}, { stderrText: "unexpected panic at worker.rs:42" }),
     ).toBe("reviewer-exit");
-    // A prefix beyond the 8 KiB tail window does not leak into classification.
-    const hugeDiffPrefix = `Credit balance too low\n${"x".repeat(12_000)}\nunexpected crash\n`;
+    // A prefix beyond the trailing error window (such as transcript commentary before an
+    // unrelated crash) must not misclassify the failure as quota or auth.
+    const commentaryThenCrash = [
+      "Discussing plan limit, usage limit, and unauthorized handling in the PR diff.",
+      ...Array.from({ length: 25 }, (_, i) => `step ${i}: reading source file`),
+      "fatal: unexpected worker crash (code 137)",
+    ].join("\n");
+    expect(
+      classifyReviewerFailure("codex", {}, { stderrText: commentaryThenCrash }),
+    ).toBe("reviewer-exit");
+    const hugeDiffPrefix = `Credit balance too low\n${"x".repeat(4096)}\nunexpected crash\n`;
     expect(
       classifyReviewerFailure("codex", {}, { stderrText: hugeDiffPrefix }),
     ).toBe("reviewer-exit");

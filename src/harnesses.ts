@@ -11,6 +11,7 @@ import {
 import {
   createReviewLifecycle,
   lifecycleOutcome,
+  type ReviewLifecycleEvent,
   type ReviewLifecycleState,
   reviewLifecycleTransition,
 } from "./review/lifecycle";
@@ -273,13 +274,15 @@ export async function review(
     }
 
     let capturedOutcome: ReviewOutcome = { status: "failed", reason: "internal" };
-    let headDrifted = false;
-    let code = 1;
-    let thrown: unknown = null;
-    let didThrow = false;
+    type RunResult =
+      | { readonly kind: "completed"; readonly code: number; readonly outcome: ReviewOutcome }
+      | { readonly kind: "head-moved" }
+      | { readonly kind: "interrupted"; readonly code: number }
+      | { readonly kind: "error"; readonly error: unknown };
 
+    let runResult: RunResult;
     try {
-      code = await harness.review(buildReviewPrompt(promptParams), effort, input.snapshotRoot, {
+      const code = await harness.review(buildReviewPrompt(promptParams), effort, input.snapshotRoot, {
         offload,
         model: effectiveModel,
         onAttempt: (attempt, meta) => {
@@ -295,62 +298,48 @@ export async function review(
           capturedOutcome = value;
         },
       });
-      if (currentReviewInterruptSignal() === null) {
-        if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
-          headDrifted = true;
-        }
+      if (currentReviewInterruptSignal() !== null) {
+        runResult = { kind: "interrupted", code };
+      } else if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
+        runResult = { kind: "head-moved" };
+      } else {
+        runResult = { kind: "completed", code, outcome: capturedOutcome };
       }
     } catch (error) {
-      thrown = error;
-      didThrow = true;
-    } finally {
-      const finishedAt = new Date().toISOString();
-      const durationMs = Math.max(0, Math.round(performance.now() - startedMono));
-      if (currentReviewInterruptSignal() !== null) {
-        state = reviewLifecycleTransition(state, {
-          type: "interrupt",
-          at: finishedAt,
-          durationMs,
-        });
-      } else if (didThrow) {
-        state = reviewLifecycleTransition(state, {
-          type: "internalError",
-          at: finishedAt,
-          durationMs,
-        });
-      } else if (headDrifted) {
-        state = reviewLifecycleTransition(state, {
-          type: "headMoved",
-          at: finishedAt,
-          durationMs,
-        });
-      } else {
-        state = reviewLifecycleTransition(state, {
-          type: "complete",
-          at: finishedAt,
-          durationMs,
-          outcome: capturedOutcome,
-        });
-      }
-
-      finalizeReviewRun({
-        ledger,
-        machineId,
-        id,
-        state,
-        reviewer: harness.name,
-        model: effectiveModel,
-        effort,
-        baseCommit: input.baseCommit,
-        headCommit: input.headCommit,
-      });
+      runResult = currentReviewInterruptSignal() !== null
+        ? { kind: "interrupted", code: 1 }
+        : { kind: "error", error };
     }
 
-    if (didThrow) throw thrown;
-    if (headDrifted) {
+    const finishedAt = new Date().toISOString();
+    const durationMs = Math.max(0, Math.round(performance.now() - startedMono));
+    const terminalEvent: ReviewLifecycleEvent =
+      runResult.kind === "interrupted"
+        ? { type: "interrupt", at: finishedAt, durationMs }
+        : runResult.kind === "error"
+          ? { type: "internalError", at: finishedAt, durationMs }
+          : runResult.kind === "head-moved"
+            ? { type: "headMoved", at: finishedAt, durationMs }
+            : { type: "complete", at: finishedAt, durationMs, outcome: runResult.outcome };
+
+    state = reviewLifecycleTransition(state, terminalEvent);
+    finalizeReviewRun({
+      ledger,
+      machineId,
+      id,
+      state,
+      reviewer: harness.name,
+      model: effectiveModel,
+      effort,
+      baseCommit: input.baseCommit,
+      headCommit: input.headCommit,
+    });
+
+    if (runResult.kind === "error") throw runResult.error;
+    if (runResult.kind === "head-moved") {
       throw new Error("HEAD changed during review; review the new commit again.");
     }
-    return code;
+    return runResult.code;
   });
 }
 
