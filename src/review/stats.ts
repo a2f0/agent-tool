@@ -171,7 +171,14 @@ function sortCounts(counts: Map<string, number>): Record<string, number> {
  * tie-broken by `id`. Failed runs, second reviewers on the same head, and
  * `carried` heads do not add rounds.
  */
-export function orderedReviewedHeads(reviews: readonly ReviewRecord[]): string[] {
+export function orderedReviewedHeads(
+  reviews: readonly {
+    readonly status: ReviewRecord["status"];
+    readonly headCommit: string;
+    readonly startedAt: string;
+    readonly id: string;
+  }[],
+): string[] {
   const firstByHead = new Map<string, { ms: number; at: string; id: string }>();
   for (const review of reviews) {
     if (review.status !== "reviewed") continue;

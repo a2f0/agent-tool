@@ -155,6 +155,18 @@ test("upsertPrReviewSummary preserves surrounding bytes verbatim and never shrin
   expect(broken.status).toBe("unchanged");
   expect(broken.body).toBe("Intro\n<!-- agent-tool:reviews v1 {bad-json} -->\nEnd");
   if (broken.status === "unchanged") expect(broken.warning).toContain("Malformed JSON");
+
+  // Tampered visible summary line is rejected by parsePrReviewSummary
+  const forgedLine = `Reviewed by claude (xhigh): 1 round (1 run), final verdict CLEAN on 1111111, 1m00s total.\n<!-- agent-tool:reviews v1 ${serializeCommentJson(machineA)} -->`;
+  const parsedForged = parsePrReviewSummary(forgedLine);
+  expect(parsedForged.status).toBe("invalid");
+
+  // Body near GitHub's 65,536-char limit skips appending with a warning
+  const hugeBody = "x".repeat(65_500);
+  const capped = upsertPrReviewSummary(hugeBody, machineA);
+  expect(capped.status).toBe("unchanged");
+  expect(capped.body).toBe(hugeBody);
+  if (capped.status === "unchanged") expect(capped.warning).toContain("65536");
 });
 
 test("collectBranchReviewSummary isolates by repo and branch commits/mergeBase", () => {
@@ -214,6 +226,10 @@ test("collectBranchReviewSummary isolates by repo and branch commits/mergeBase",
   // Same branch name from an older PR on a different baseCommit must be excluded
   writeEvent(ledgerDir, { ...startBase, id: "stale-pr", baseCommit: "9".repeat(40), headCommit: "8".repeat(40) });
   writeEvent(ledgerDir, { ...finBase, id: "stale-pr" });
+
+  // Stacked parent branch commit reviewed under another branch name must be excluded
+  writeEvent(ledgerDir, { ...startBase, id: "parent-branch", branch: "feat/parent" });
+  writeEvent(ledgerDir, { ...finBase, id: "parent-branch" });
 
   const summary = collectBranchReviewSummary({
     repo: "OWNER/Repo",
@@ -440,6 +456,49 @@ if (args[0] === "repo" && args[1] === "view") {
     expect(parsedAfterMerge.payload.rounds).toBe(1);
     expect(parsedAfterMerge.payload.finalVerdict).toBe("MINOR");
   }
+
+  // Failed gh pr edit after merge must NOT fail pr merge (exits 0 with stderr warning)
+  writeEvent(ledgerDir, {
+    schemaVersion: REVIEW_LEDGER_SCHEMA_VERSION,
+    event: "started",
+    id: "rev-merge-3",
+    at: "2026-12-18T11:08:00.000Z",
+    source: "live",
+    repo: "owner/demo",
+    branch: "feat/demo",
+    prNumber: 7,
+    reviewer: "claude",
+    requestedModel: null,
+    effort: "xhigh",
+    effortSource: "default",
+    baseCommit: baseOid,
+    headCommit: headOid,
+    diffBytes: 120,
+    changedFiles: 1,
+    timeoutMs: 600_000,
+    maxAttempts: 2,
+    requestedBy: "agy",
+    agentToolVersion: "0.1.103",
+    machineId: "00000000-0000-4000-8000-000000000001",
+  });
+  writeEvent(ledgerDir, {
+    schemaVersion: REVIEW_LEDGER_SCHEMA_VERSION,
+    event: "finished",
+    id: "rev-merge-3",
+    at: "2026-12-18T11:09:00.000Z",
+    source: "live",
+    durationMs: 60_000,
+    attempts: [{ durationMs: 60_000, outcome: { status: "reviewed", verdict: "CLEAN" } }],
+    actualModel: "claude-opus-5-5",
+    outcome: { status: "reviewed", verdict: "CLEAN" },
+  });
+  const mergedWithEditFail = spawnSync(
+    process.execPath,
+    [CLI, "pr", "merge", "", headOid, "main"],
+    { cwd: repoDir, env: { ...env, STUB_EDIT_FAIL: "1" }, encoding: "utf8" },
+  );
+  expect(mergedWithEditFail.status).toBe(0);
+  expect(mergedWithEditFail.stderr).toContain("pr merge review summary warning");
 
   // Corrupting the PR body causes pr reviews check to fail
   writeFileSync(capturedBodyFile, "Broken\n<!-- agent-tool:reviews v1 {bad} -->\n");

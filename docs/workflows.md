@@ -1136,7 +1136,8 @@ reports blocking rates (`BLOCKER` or `MAJOR` over reviewed runs), failure
 counts by closed `reason`, duration percentiles (`p50`, `p90`, `max` — excluding
 `backfill` runs by default until `--include-backfill` is passed), and rounds
 per branch (distinct reviewed `headCommit`s ordered by earliest `startedAt`,
-tie-broken by `id`; failed runs, extra reviewers on the same head, and
+tie-broken by `id`, taking the most severe verdict when multiple reviewers
+review the final head; failed runs, extra reviewers on the same head, and
 `carried` heads do not add rounds).
 
 ### Structured PR review summary blocks

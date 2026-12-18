@@ -10,9 +10,10 @@ import {
 } from "./readLedger";
 import { REVIEW_EFFORT_LEVELS, type ReviewEffort } from "./reviewEffort";
 import { REVIEW_VERDICTS, type ReviewVerdict } from "./reviewOutput";
-import { formatReviewDuration, mostSevereVerdict } from "./stats";
+import { formatReviewDuration, mostSevereVerdict, orderedReviewedHeads } from "./stats";
 
 export const PR_REVIEW_SUMMARY_SCHEMA_VERSION = 1 as const;
+const MAX_PR_BODY_CHARS = 65_536;
 const MARKER_PREFIX = "<!-- agent-tool:reviews ";
 const MARKER_V1_PREFIX = "<!-- agent-tool:reviews v1 ";
 const MARKER_SUFFIX = " -->";
@@ -108,31 +109,6 @@ export function serializeCommentJson(payload: PrReviewSummaryPayload): string {
     .replace(/--/g, "\\u002d\\u002d");
 }
 
-function orderedReviewedEntryHeads(entries: readonly PrReviewSummaryRun[]): string[] {
-  const firstByHead = new Map<string, { ms: number; at: string; id: string }>();
-  for (const entry of entries) {
-    if (entry.status !== "reviewed") continue;
-    const ms = Date.parse(entry.startedAt);
-    const prev = firstByHead.get(entry.headCommit);
-    if (
-      prev === undefined ||
-      ms < prev.ms ||
-      (ms === prev.ms && entry.startedAt < prev.at) ||
-      (ms === prev.ms && entry.startedAt === prev.at && entry.id < prev.id)
-    ) {
-      firstByHead.set(entry.headCommit, { ms, at: entry.startedAt, id: entry.id });
-    }
-  }
-  return [...firstByHead.entries()]
-    .sort(
-      (a, b) =>
-        a[1].ms - b[1].ms ||
-        a[1].at.localeCompare(b[1].at) ||
-        a[1].id.localeCompare(b[1].id),
-    )
-    .map(([head]) => head);
-}
-
 /** Build a canonical validated payload from review runs and carried head commits. */
 export function buildPrReviewSummaryPayload(
   entries: readonly PrReviewSummaryRun[],
@@ -148,7 +124,7 @@ export function buildPrReviewSummaryPayload(
     ...new Set(carriedHeads.map((head) => head.toLowerCase())),
   ].sort();
 
-  const reviewedHeads = orderedReviewedEntryHeads(sortedEntries);
+  const reviewedHeads = orderedReviewedHeads(sortedEntries);
   const finalHead = reviewedHeads.at(-1) ?? null;
   const finalVerdicts = finalHead
     ? sortedEntries
@@ -263,11 +239,14 @@ function validateSummaryRun(raw: unknown, index: number): PrReviewSummaryRun {
   if (raw.reason !== null && !isOneOf(REVIEW_FAILURE_REASONS, raw.reason)) {
     throw new Error(`Invalid entries[${index}].reason.`);
   }
-  if (raw.status === "reviewed" && raw.verdict === null) {
-    throw new Error(`Invalid entries[${index}]: reviewed entry requires a verdict.`);
+  if (raw.status === "reviewed" && (raw.verdict === null || raw.reason !== null)) {
+    throw new Error(`Invalid entries[${index}]: reviewed entry requires verdict and null reason.`);
   }
-  if (raw.status === "failed" && raw.reason === null) {
-    throw new Error(`Invalid entries[${index}]: failed entry requires a reason.`);
+  if (raw.status === "failed" && (raw.reason === null || raw.verdict !== null)) {
+    throw new Error(`Invalid entries[${index}]: failed entry requires reason and null verdict.`);
+  }
+  if ((raw.status === "abandoned" || raw.status === "in-progress") && (raw.verdict !== null || raw.reason !== null)) {
+    throw new Error(`Invalid entries[${index}]: unfinished entry must have null verdict and reason.`);
   }
   const durationMs =
     raw.durationMs === null ? null : nonNegativeInt(raw.durationMs);
@@ -327,9 +306,15 @@ export function validatePrReviewSummaryPayload(raw: unknown): PrReviewSummaryPay
   if (
     rounds !== canonical.rounds ||
     runs !== canonical.runs ||
-    carried !== canonical.carried
+    carried !== canonical.carried ||
+    totalDurationMs !== canonical.totalDurationMs ||
+    raw.reviewedRuns !== canonical.reviewedRuns ||
+    raw.failedRuns !== canonical.failedRuns ||
+    raw.abandonedRuns !== canonical.abandonedRuns ||
+    (raw.finalHead ?? null) !== canonical.finalHead ||
+    (raw.finalVerdict ?? null) !== canonical.finalVerdict
   ) {
-    throw new Error("Review summary counts do not match its entries.");
+    throw new Error("Review summary derived fields do not match its entries.");
   }
   return canonical;
 }
@@ -409,6 +394,15 @@ export function parsePrReviewSummary(body: string): ParsedPrReviewSummary {
   }
   try {
     const payload = validatePrReviewSummaryPayload(raw);
+    const expectedLine = formatPrReviewSummaryLine(payload);
+    if (summaryLine !== null && summaryLine !== expectedLine) {
+      return {
+        status: "invalid",
+        error: "Visible summary line does not match embedded review summary payload.",
+        blockStart,
+        blockEnd: commentEnd,
+      };
+    }
     return { status: "valid", payload, summaryLine, blockStart, blockEnd: commentEnd };
   } catch (error) {
     return {
@@ -472,20 +466,25 @@ export function upsertPrReviewSummary(
     }
     const newline = body.includes("\r\n") ? "\r\n" : "\n";
     const block = formatPrReviewSummaryBlock(incoming, newline);
-    if (body.length === 0) {
-      return { status: "updated", body: `${block}${newline}`, changed: true, payload: incoming };
-    }
     const separator = body.endsWith(`${newline}${newline}`)
       ? ""
       : body.endsWith(newline)
         ? newline
         : `${newline}${newline}`;
-    return {
-      status: "updated",
-      body: `${body}${separator}${block}${newline}`,
-      changed: true,
-      payload: incoming,
-    };
+    const updated =
+      body.length === 0
+        ? `${block}${newline}`
+        : `${body}${separator}${block}${newline}`;
+    if (updated.length > MAX_PR_BODY_CHARS) {
+      return {
+        status: "unchanged",
+        body,
+        changed: false,
+        payload: null,
+        warning: `Appending review summary block would exceed GitHub's ${MAX_PR_BODY_CHARS}-character PR body limit; leaving PR body unchanged.`,
+      };
+    }
+    return { status: "updated", body: updated, changed: true, payload: incoming };
   }
 
   const merged = incoming
@@ -498,6 +497,15 @@ export function upsertPrReviewSummary(
     return { status: "unchanged", body, changed: false, payload: merged };
   }
   const updated = `${body.slice(0, parsed.blockStart)}${replacement}${body.slice(parsed.blockEnd)}`;
+  if (updated.length > MAX_PR_BODY_CHARS) {
+    return {
+      status: "unchanged",
+      body,
+      changed: false,
+      payload: parsed.payload,
+      warning: `Updating review summary block would exceed GitHub's ${MAX_PR_BODY_CHARS}-character PR body limit; leaving PR body unchanged.`,
+    };
+  }
   return { status: "updated", body: updated, changed: true, payload: merged };
 }
 
@@ -558,8 +566,10 @@ export function collectBranchReviewSummary(options: {
 
   const matchedReviews = snapshot.reviews.filter((record) => {
     if (record.repo !== null && record.repo.toLowerCase() !== repoLower) return false;
-    if (options.commits.has(record.headCommit.toLowerCase())) return true;
     if (options.prNumber && record.prNumber === options.prNumber) return true;
+    // On stacked branches, avoid attributing commits originally reviewed on a different branch.
+    if (record.branch !== null && record.branch !== options.branch) return false;
+    if (options.commits.has(record.headCommit.toLowerCase())) return true;
     if (
       mergeBaseLower &&
       record.branch === options.branch &&
@@ -572,6 +582,7 @@ export function collectBranchReviewSummary(options: {
 
   const matchedCarried: ReviewCarriedEvent[] = snapshot.carried.filter((entry) => {
     if (entry.repo !== null && entry.repo.toLowerCase() !== repoLower) return false;
+    if (entry.branch !== null && entry.branch !== options.branch) return false;
     return (
       options.commits.has(entry.head.toLowerCase()) ||
       options.commits.has(entry.reviewedHead.toLowerCase())
