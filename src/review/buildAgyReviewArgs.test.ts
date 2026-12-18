@@ -130,6 +130,12 @@ describe("extractAgyStreamResult", () => {
       }),
     ].join("\n");
     expect(extractAgyStreamResult(fromResult).actualModel).toBe("gemini-4-neon");
+
+    const invalidModel = JSON.stringify({
+      event: "result",
+      result: { status: "SUCCESS", response: "VERDICT: CLEAN\n", model: "not a valid model id" },
+    });
+    expect(extractAgyStreamResult(invalidModel).actualModel).toBeNull();
   });
 
   test("drops response and captures error when status is not SUCCESS", () => {

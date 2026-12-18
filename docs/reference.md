@@ -201,8 +201,11 @@ merge; the shipping skills coordinate that work.
 
 #### Local review ledger
 
-Every `review` invocation (including legacy `solicit*Review` actions) and every
-successful `review carry` appends immutable, write-once JSON event files under
+Once a `review` invocation (including legacy `solicit*Review` actions) pins its
+review input (so pre-flight rejections like a disabled reviewer, invalid
+`--model`, unresolved base, or empty diff record nothing), and whenever
+`review carry` returns `ok: true`, agent-tool appends immutable, write-once JSON
+event files under
 `${AGENT_TOOL_REVIEWS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-tool/reviews}/v1/<YYYY-MM-DD>/<id>.<event>.json`
 (directories `0700`, files `0600`), alongside a random per-machine UUID in
 `machine-id` (`0600`). Events hold closed enums, numbers, and identifiers only
@@ -1039,10 +1042,10 @@ with Unicode precomposition off; if they differ from the intended set,
 nothing is listed and every change is patched in full. Snapshots are
 cleaned up, output must end in a standalone verdict line (tolerating basic
 Markdown emphasis/code wrapping and a trailing period), an incomplete but
-successful run is retried once, and a structured `review-receipt` JSON line
-(with `actualModel`, `reason`, `durationMs`, and `attempts`) is emitted to
-stderr alongside local ledger `started`/`finished` events on every exit path,
-including HEAD drift and signal interruption. Helper Git operations disable hooks and replace objects.
+successful run is retried once, and once the review input is pinned a structured
+`review-receipt` JSON line (with `actualModel`, `reason`, `durationMs`, and
+`attempts`) is emitted to stderr alongside local ledger `started`/`finished`
+events on every exit path, including HEAD drift and signal interruption. Helper Git operations disable hooks and replace objects.
 Reviewer executables must resolve outside the project, reviews time out, and a
 review is rejected if HEAD moves before it returns. A reviewer past its timeout,
 or one running when the review receives SIGINT, SIGTERM, or SIGHUP, is stopped

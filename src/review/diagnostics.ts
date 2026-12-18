@@ -17,7 +17,11 @@ export async function withReviewDiagnostics<T extends { status: number | null; e
     if (outputBytes > 0) {
       writeSync(2, `${JSON.stringify({ reviewer, outputBytes, log })}\n`);
       if (result.status !== 0 || result.error) printLogTail(log, DEFAULT_LIMITS, 2);
-      stderrTail = logTail(log, CLASSIFIER_LIMITS).text;
+      try {
+        stderrTail = logTail(log, CLASSIFIER_LIMITS).text;
+      } catch {
+        stderrTail = "";
+      }
     }
     return { ...result, stderrTail };
   } finally {

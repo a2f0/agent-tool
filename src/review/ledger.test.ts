@@ -283,10 +283,26 @@ describe("review ledger end-to-end recording", () => {
     expect(allStarted).toHaveLength(2);
     expect(allStarted[0]!.machineId).toBe(allStarted[1]!.machineId);
     expect(allStarted.map((e) => e.effortSource).sort()).toEqual(["cli", "default"]);
+
+    // A relative AGENT_TOOL_REVIEWS_DIR resolves against the invoking subdirectory, not the repo root.
+    const nested = path.join(setup.repo, "nested");
+    mkdirSync(nested);
+    const relativeRun = spawnSync(
+      process.execPath,
+      [cli, "review", "agy", "--base", "main"],
+      {
+        cwd: nested,
+        env: { ...setup.env, AGENT_TOOL_REVIEWS_DIR: "rel-ledger" },
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    expect(relativeRun.status).toBe(0);
+    expect(readLedgerEvents(path.join(nested, "rel-ledger")).events).toHaveLength(2);
   }, 30_000);
 
   test("records retry-then-success, degenerate-output, missing CLI, nonzero classified exits, and timeout", () => {
-    const setup = createFixture({ config: { schemaVersion: 1, review: { timeoutMs: 1000 } } });
+    const setup = createFixture();
     const marker = path.join(setup.root, "flaked");
 
     // 1. Retry then success.
@@ -314,11 +330,16 @@ describe("review ledger end-to-end recording", () => {
     )!;
     expect(started.repo).toBeNull();
 
-    // 2. Missing CLI (codex not installed in setup.bin).
+    // 2. Missing CLI (codex not installed in setup.bin) records reviewer-unavailable with 0 attempts.
     const missing = spawnSync(process.execPath, [cli, "review", "codex", "--base", "main"], {
       cwd: setup.repo, env: setup.env, encoding: "utf8", timeout: 15_000,
     });
     expect(missing.status).toBe(1);
+    const missingFinished = readLedgerEvents(setup.ledgerDir).events.find(
+      (e): e is ReviewFinishedEvent =>
+        e.event === "finished" && e.outcome.status === "failed" && e.outcome.reason === "reviewer-unavailable",
+    )!;
+    expect(missingFinished.attempts).toEqual([]);
 
     // 3. Nonzero exit classified as quota (exit code 2 preserved) and unknown reviewer-exit (exit code 7 preserved).
     writeFileSync(
@@ -352,14 +373,19 @@ describe("review ledger end-to-end recording", () => {
     });
     expect(degenerate.status).toBe(1);
 
-    // 5. Timeout.
+    // 5. Timeout (apply short timeoutMs only for this scenario so loaded CI hosts never flake above).
+    const timeoutConfig = path.join(setup.root, "timeout-config.json");
+    writeFileSync(timeoutConfig, JSON.stringify({ schemaVersion: 1, review: { timeoutMs: 1000 } }));
     writeFileSync(
       path.join(setup.bin, "claude"),
       "#!/bin/sh\ncat > /dev/null\nexec sleep 30\n",
       { mode: 0o755 },
     );
     const timedOut = spawnSync(process.execPath, [cli, "review", "claude", "--base", "main"], {
-      cwd: setup.repo, env: setup.env, encoding: "utf8", timeout: 20_000,
+      cwd: setup.repo,
+      env: { ...setup.env, AGENT_TOOL_CONFIG: timeoutConfig },
+      encoding: "utf8",
+      timeout: 20_000,
     });
     expect(timedOut.status).toBe(1);
 

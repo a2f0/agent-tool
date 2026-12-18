@@ -81,11 +81,24 @@ describe("classifyReviewerFailure", () => {
       classifyReviewerFailure("claude", {}, { stderrText: "HTTP 529 overloaded_error: Overloaded" }),
     ).toBe("service-error");
     expect(
-      classifyReviewerFailure("codex", {}, { stderrText: "HTTP 429 Too Many Requests: rate_limit_exceeded" }),
+      classifyReviewerFailure("codex", {}, { stderrText: "rate_limit_exceeded" }),
+    ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("claude", {}, { stderrText: "rate_limit_error" }),
+    ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("agy", {}, { stderrText: "service_unavailable" }),
+    ).toBe("service-error");
+    expect(
+      classifyReviewerFailure("opencode", {}, { stderrText: "internal_server_error" }),
     ).toBe("service-error");
     expect(
       classifyReviewerFailure("opencode", {}, { stderrText: "fetch failed: ECONNRESET" }),
     ).toBe("service-error");
+    // Bare mentions of "usage limit" or "plan limit" without reached/exceeded stay reviewer-exit.
+    expect(
+      classifyReviewerFailure("codex", {}, { stderrText: "Note: check usage limit docs\nfatal crash" }),
+    ).toBe("reviewer-exit");
   });
 
   test("prefers structuredError over stderr and stdout, strips ANSI codes, and falls back to reviewer-exit", () => {

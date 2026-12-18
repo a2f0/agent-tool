@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { linkSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { linkSync, mkdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -231,27 +231,21 @@ function writeImmutableEventFile(baseDir: string, event: ReviewLedgerEvent): str
   const target = reviewEventPath(baseDir, event.at, event.id, event.event);
   ensurePrivateDir(baseDir, path.dirname(target));
   assertNoLinks(baseDir, target);
-  try {
-    lstatSync(target);
-    throw new Error(`Review ledger event already exists: ${path.basename(target)}.`);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
   const temporary = `${target}.${randomUUID()}.tmp`;
   const payload = `${JSON.stringify(event)}\n`;
   let created = false;
   try {
     writeFileSync(temporary, payload, { flag: "wx", mode: 0o600 });
     created = true;
-    renameSync(temporary, target);
+    // Hard-link atomically publishes the write-once file and fails with EEXIST instead of overwriting.
+    linkSync(temporary, target);
     return target;
-  } catch (error) {
+  } finally {
     if (created) {
       try {
         rmSync(temporary, { force: true });
       } catch {}
     }
-    throw error;
   }
 }
 

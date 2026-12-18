@@ -32,6 +32,8 @@ describe("reviewLifecycleTransition", () => {
     const afterRetry = reviewLifecycleTransition(running, {
       type: "attemptFinished",
       attempt: { durationMs: 1200, outcome: { status: "failed", reason: "degenerate-output" } },
+      usage: { inputTokens: 400, outputTokens: 50 },
+      costUsd: 0.01,
     });
     const afterSuccess = reviewLifecycleTransition(afterRetry, {
       type: "attemptFinished",
@@ -59,8 +61,8 @@ describe("reviewLifecycleTransition", () => {
       ],
       actualModel: "gemini-4-neon",
       verdict: "MINOR",
-      usage: { inputTokens: 1000, outputTokens: 200 },
-      costUsd: 0.02,
+      usage: { inputTokens: 1400, outputTokens: 250 },
+      costUsd: 0.03,
     });
     expect(lifecycleOutcome(finished)).toEqual({ status: "reviewed", verdict: "MINOR" });
 

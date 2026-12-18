@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { loadConfig } from "../config";
+import { isValidReviewModel, loadConfig } from "../config";
 import { classifyReviewerFailure } from "./failureReason";
 import type { ReviewEffort } from "./reviewEffort";
 import {
@@ -108,8 +108,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+const MAX_MODEL_ID_LENGTH = 128;
+
+function validModelId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_MODEL_ID_LENGTH) return null;
+  return isValidReviewModel("agy", trimmed) ? trimmed : null;
 }
 
 /**
@@ -146,7 +151,7 @@ export function extractAgyStreamResult(stdout: string): {
     }
     if (!isRecord(parsed)) continue;
     if (parsed.event === "init") {
-      const initModel = nonEmptyString(parsed.model);
+      const initModel = validModelId(parsed.model);
       if (initModel !== null) found = { ...found, actualModel: initModel };
       continue;
     }
@@ -156,7 +161,7 @@ export function extractAgyStreamResult(stdout: string): {
     const status = typeof result.status === "string" ? result.status : null;
     const response = typeof result.response === "string" ? result.response : "";
     const error = typeof result.error === "string" ? result.error : null;
-    const model = nonEmptyString(result.model) ?? nonEmptyString(parsed.model) ?? found.actualModel;
+    const model = validModelId(result.model) ?? validModelId(parsed.model) ?? found.actualModel;
     found = { status, review: status === "SUCCESS" ? response : "", error, actualModel: model };
   }
   return found;

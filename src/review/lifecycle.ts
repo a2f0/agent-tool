@@ -96,6 +96,30 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled review lifecycle event: ${JSON.stringify(value)}`);
 }
 
+function sumOptional(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a + b;
+}
+
+function mergeUsage(
+  current: ReviewUsage | undefined,
+  next: ReviewUsage | undefined,
+): ReviewUsage | undefined {
+  if (current === undefined) return next;
+  if (next === undefined) return current;
+  const inputTokens = sumOptional(current.inputTokens, next.inputTokens);
+  const outputTokens = sumOptional(current.outputTokens, next.outputTokens);
+  const cacheReadTokens = sumOptional(current.cacheReadTokens, next.cacheReadTokens);
+  const cacheCreationTokens = sumOptional(current.cacheCreationTokens, next.cacheCreationTokens);
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+  };
+}
+
 function optionalUsageFields(
   usage: ReviewUsage | undefined,
   costUsd: number | undefined,
@@ -130,8 +154,8 @@ export function reviewLifecycleTransition(
     case "attemptFinished": {
       if (state.status !== "running") return state;
       const actualModel = event.actualModel ?? state.actualModel;
-      const usage = event.usage ?? state.usage;
-      const costUsd = event.costUsd ?? state.costUsd;
+      const usage = mergeUsage(state.usage, event.usage);
+      const costUsd = sumOptional(state.costUsd, event.costUsd);
       return {
         status: "running",
         id: state.id,
@@ -144,8 +168,8 @@ export function reviewLifecycleTransition(
     case "complete": {
       if (state.status !== "running") return state;
       const actualModel = event.actualModel ?? state.actualModel;
-      const usage = event.usage ?? state.usage;
-      const costUsd = event.costUsd ?? state.costUsd;
+      const usage = mergeUsage(state.usage, event.usage);
+      const costUsd = sumOptional(state.costUsd, event.costUsd);
       const durationMs = Math.max(0, Math.round(event.durationMs));
       if (event.outcome.status === "reviewed") {
         return {

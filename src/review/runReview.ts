@@ -78,9 +78,7 @@ export function writeReviewReceipt(receipt: ReviewReceipt): void {
 
 /** Report a missing/unusable reviewer executable before any attempt starts. */
 export function reportUnavailableReviewer(options?: ReviewSpawnOptions): void {
-  const outcome: ReviewOutcome = { status: "failed", reason: "reviewer-unavailable" };
-  options?.onAttempt?.({ durationMs: 0, outcome }, { actualModel: null });
-  options?.onOutcome?.(outcome);
+  options?.onOutcome?.({ status: "failed", reason: "reviewer-unavailable" });
 }
 
 /** Resolve a reviewer executable outside the repository, or report `reviewer-unavailable`. */
