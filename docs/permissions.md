@@ -27,7 +27,7 @@ out of agent sessions where that matters.
 | --- | --- | --- |
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, and `screenshots status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
-| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
+| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply`, `reviews sync` (destination locked to user `telemetry.json`, closed-enum events only; no-op when disabled) |
 | `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
 | `policy` | ask | `permissions install --apply` |

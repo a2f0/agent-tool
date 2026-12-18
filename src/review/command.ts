@@ -15,11 +15,13 @@ import {
   type ReviewFilters,
   type ReviewStatsReport,
 } from "./stats";
+import { syncReviews, type SyncReviewsResult } from "./sync";
 
-const REVIEWS_HELP = `Usage: agent-tool reviews <list|stats> [options]
+const REVIEWS_HELP = `Usage: agent-tool reviews <list|stats|sync> [options]
 
   reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
+  reviews sync [--full] [--dry-run] [--timeout ms] [--json]
 `;
 
 export const formatDuration = formatReviewDuration;
@@ -139,8 +141,44 @@ function parseRepoFilter(raw: string | undefined): string | undefined {
   return slug!;
 }
 
-/** Dispatch `agent-tool reviews <list|stats>`. Runs without requiring a Git checkout. */
-export function reviewsCommand(args: string[]): number {
+function formatSyncText(result: SyncReviewsResult): string {
+  if (result.status === "disabled") {
+    return `Review sync disabled (${safeInline(result.reason)}).\n`;
+  }
+  const mode = [result.dryRun ? "dry-run" : null, result.full ? "full" : null]
+    .filter(Boolean)
+    .join(", ");
+  const suffix = mode ? ` (${mode})` : "";
+  const lines: string[] = [
+    `Review sync${suffix}: ${result.bucket}${result.prefix ? `/${result.prefix}` : ""}`,
+    `Local events: ${result.totalLocal} total, ${result.alreadySynced} already synced, ${result.pending} pending`,
+  ];
+  if (!result.dryRun) {
+    lines.push(
+      `Result: ${result.uploaded} uploaded, ${result.failed} failed${result.timedOut ? " (timed out)" : ""}`,
+    );
+  }
+  if (result.skipped.length > 0) {
+    lines.push(`Skipped local files (${result.skipped.length}):`);
+    for (const item of result.skipped) {
+      lines.push(`  ${safeInline(item.file)}: ${safeInline(item.reason)}`);
+    }
+  }
+  if (result.errors.length > 0) {
+    lines.push(`Upload errors (${result.errors.length}):`);
+    for (const err of result.errors) lines.push(`  ${safeInline(err)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function parseTimeoutMs(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  assert(/^\d+$/.test(raw) && Number(raw) >= 1, `Invalid --timeout '${raw}'; expected positive milliseconds.`);
+  return Number(raw);
+}
+
+/** Dispatch `agent-tool reviews <list|stats|sync>`. Runs without requiring a Git checkout. */
+export function reviewsCommand(args: string[]): number | Promise<number> {
   const rest = [...args];
   if (rest.length === 0 || rest[0] === "--help" || rest[0] === "-h") {
     assert(rest.length <= 1, "Unexpected arguments after --help.");
@@ -212,5 +250,22 @@ export function reviewsCommand(args: string[]): number {
     return 0;
   }
 
-  throw new Error("Usage: agent-tool reviews <list|stats> [options]");
+  if (action === "sync") {
+    const full = flag(rest, "--full");
+    const dryRun = flag(rest, "--dry-run");
+    const json = flag(rest, "--json");
+    const timeoutMs = parseTimeoutMs(option(rest, "--timeout"));
+    assert(rest.length === 0, `Unexpected reviews sync argument '${rest[0]}'.`);
+    return syncReviews({
+      full,
+      dryRun,
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    }).then((result) => {
+      if (json) output(result);
+      else writeSync(1, formatSyncText(result));
+      return result.status === "partial" ? 1 : 0;
+    });
+  }
+
+  throw new Error("Usage: agent-tool reviews <list|stats|sync> [options]");
 }

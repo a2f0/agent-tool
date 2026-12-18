@@ -29,7 +29,8 @@ export const CATALOG: CatalogEntry[] = [
   // `deslop --baseline <file> --apply` records the duplication ratchet in this checkout.
   { command: "deslop", class: "read", applyClass: "local" },
   { command: "permissions install", class: "read", applyClass: "policy" },
-  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve"].map(command => ({ command, class: "share" as const })),
+  // `reviews sync` uploads closed-enum ledger events only to the bucket the user explicitly configured in telemetry.json (no-op when disabled).
+  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve", "reviews sync"].map(command => ({ command, class: "share" as const })),
   { command: "pr merge", class: "release" },
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
