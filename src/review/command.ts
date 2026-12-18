@@ -189,7 +189,7 @@ function parseTimeoutMs(raw: string | undefined): number | undefined {
 }
 
 /** Dispatch `agent-tool reviews <list|stats|sync>`. Runs without requiring a Git checkout. */
-export function reviewsCommand(args: string[]): number | Promise<number> {
+export function reviewsCommand(args: string[], invokedDir: string = process.cwd()): number | Promise<number> {
   const rest = [...args];
   if (rest.length === 0 || rest[0] === "--help" || rest[0] === "-h") {
     assert(rest.length <= 1, "Unexpected arguments after --help.");
@@ -270,6 +270,7 @@ export function reviewsCommand(args: string[]): number | Promise<number> {
     return syncReviews({
       full,
       dryRun,
+      invokedDir,
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     }).then((result) => {
       if (json) output(result);

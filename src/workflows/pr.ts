@@ -191,7 +191,13 @@ function refreshPrReviewSummaryAfterMerge(
  * leads to a merge. The reviewed HEAD and base branch are required, so no
  * merge path skips preflight.
  */
-export async function mergeReviewedHead(rootDir: string, subject: string | undefined, expectedHead: string, baseBranch: string): Promise<number> {
+export async function mergeReviewedHead(
+  rootDir: string,
+  subject: string | undefined,
+  expectedHead: string,
+  baseBranch: string,
+  invokedDir?: string,
+): Promise<number> {
   assert(!!expectedHead && !!baseBranch, "Merge requires a reviewed HEAD and a base branch.");
   const identity = resolvePr();
   const baseOid = resolveFreshBaseRef(identity.repo, baseBranch);
@@ -203,7 +209,7 @@ export async function mergeReviewedHead(rootDir: string, subject: string | undef
   const status = squashMerge(rootDir, subject, expectedHead, baseBranch);
   if (status === 0) {
     refreshPrReviewSummaryAfterMerge(rootDir, identity, baseOid, expectedHead);
-    await syncReviewsBestEffort({ checkoutDir: rootDir });
+    await syncReviewsBestEffort({ checkoutDirs: [rootDir], invokedDir });
   }
   return status;
 }

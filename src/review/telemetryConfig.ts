@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -218,36 +218,67 @@ function readFollowLinksFile(
   };
 }
 
-function assertOutsideCheckout(realFilePath: string, checkoutDir: string | undefined, label: string): void {
-  if (!checkoutDir) return;
-  let realCheckout: string;
+/**
+ * Locate the enclosing Git checkout by walking up the filesystem for `.git`
+ * without invoking `git` (so ambient `GIT_DIR` / `GIT_CEILING_DIRECTORIES`
+ * from a checkout's `.env` cannot hide the repository boundary).
+ */
+export function findGitCheckoutDir(startDir: string): string | undefined {
+  let current: string;
   try {
-    realCheckout = realpathSync(checkoutDir);
+    current = realpathSync(startDir);
   } catch {
-    realCheckout = path.resolve(checkoutDir);
+    current = path.resolve(startDir);
   }
-  const rel = path.relative(realCheckout, realFilePath);
-  if (
-    rel === "" ||
-    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
-  ) {
-    throw new Error(
-      `Refusing ${label} inside the repository checkout ('${realFilePath}'); telemetry configuration must live outside the repository.`,
-    );
+  while (true) {
+    if (existsSync(path.join(current, ".git"))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
   }
+}
+
+function assertOutsideCheckouts(
+  realFilePath: string,
+  checkoutDirs: readonly string[] | undefined,
+  label: string,
+): void {
+  if (!checkoutDirs?.length) return;
+  for (const checkoutDir of checkoutDirs) {
+    let realCheckout: string;
+    try {
+      realCheckout = realpathSync(checkoutDir);
+    } catch {
+      realCheckout = path.resolve(checkoutDir);
+    }
+    const rel = path.relative(realCheckout, realFilePath);
+    if (
+      rel === "" ||
+      (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+    ) {
+      throw new Error(
+        `Refusing ${label} inside the repository checkout ('${realFilePath}'); telemetry configuration must live outside the repository.`,
+      );
+    }
+  }
+}
+
+function normalizeCheckoutDirs(dirs: string | readonly string[] | undefined): readonly string[] | undefined {
+  if (!dirs) return undefined;
+  return typeof dirs === "string" ? [dirs] : dirs;
 }
 
 /** Parse and validate `telemetry.json` from `configPath`. */
 export function loadTelemetryConfig(
   configPath: string = telemetryConfigPath(),
   env: NodeJS.ProcessEnv = process.env,
-  checkoutDir?: string,
+  checkoutDirs?: string | readonly string[],
 ): TelemetryConfigResult {
   const read = readFollowLinksFile(configPath, "Telemetry config");
   if (read.status === "missing") {
     return { status: "disabled", path: configPath, reason: "Telemetry config file not found." };
   }
-  assertOutsideCheckout(read.realPath, checkoutDir, "telemetry config");
+  assertOutsideCheckouts(read.realPath, normalizeCheckoutDirs(checkoutDirs), "telemetry config");
   let raw: unknown;
   try {
     raw = JSON.parse(read.contents);
@@ -348,13 +379,13 @@ export function parseEnvFile(source: string): Record<string, string> {
 export function resolveSyncCredentials(
   spec: ReviewsSyncCredentialsSpec,
   env: NodeJS.ProcessEnv = process.env,
-  checkoutDir?: string,
+  checkoutDirs?: string | readonly string[],
 ): { readonly accessKeyId: string; readonly secretAccessKey: string } {
   let fileValues: Record<string, string> = {};
   if (spec.envFile) {
     const read = readFollowLinksFile(spec.envFile, "Telemetry credentials file");
     if (read.status === "file") {
-      assertOutsideCheckout(read.realPath, checkoutDir, "telemetry credentials file");
+      assertOutsideCheckouts(read.realPath, normalizeCheckoutDirs(checkoutDirs), "telemetry credentials file");
       fileValues = parseEnvFile(read.contents);
     } else if (!env[spec.accessKeyIdEnv]?.trim() || !env[spec.secretAccessKeyEnv]?.trim()) {
       throw new Error(`Telemetry credentials file '${spec.envFile}' could not be read.`);

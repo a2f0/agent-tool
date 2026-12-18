@@ -227,7 +227,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "seo") return seoCommand(args);
   if (command === "space") return spaceCommand(args);
   if (command === "perf") return perfCommand(args);
-  if (command === "reviews") return reviewsCommand(args);
+  if (command === "reviews") return reviewsCommand(args, invoked);
   if (command === "skills") {
     const action = args.shift();
     if (action === "list") { usage(args.length === 0, "Usage: agent-tool skills list"); output(Object.keys(BUNDLED_SKILLS)); return 0; }
@@ -297,7 +297,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     }
     usage(action === "merge" && args.length === 3, "Usage: agent-tool pr merge <subject-or-empty> <reviewed-head-oid> <base-branch>");
     usage(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(args[1]!), "Merge requires a full reviewed HEAD OID.");
-    return mergeReviewedHead(root, args[0], args[1], args[2]);
+    return mergeReviewedHead(root, args[0], args[1], args[2], invoked);
   }
   if (command === "versions") {
     const action = args.shift();

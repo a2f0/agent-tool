@@ -49,10 +49,14 @@ function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
   return { amzDate: iso, dateStamp: iso.slice(0, 8) };
 }
 
+function compareBytes(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function buildCanonicalQuery(params: ReadonlyArray<readonly [string, string]>): string {
   return [...params]
     .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
-    .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+    .sort((a, b) => compareBytes(a[0], b[0]) || compareBytes(a[1], b[1]))
     .map(([k, v]) => `${k}=${v}`)
     .join("&");
 }
@@ -68,9 +72,9 @@ export function buildSignedRequest(
   now: Date = new Date(),
 ): { readonly url: string; readonly headers: Record<string, string> } {
   const base = new URL(config.endpoint);
-  const basePath = base.pathname.replace(/\/+$/, "");
+  const decodedBasePath = decodeURIComponent(base.pathname).replace(/\/+$/, "");
   const suffix = objectKey ? `/${config.bucket}/${objectKey}` : `/${config.bucket}`;
-  const canonicalUri = encodePathSegments(`${basePath}${suffix}`);
+  const canonicalUri = encodePathSegments(`${decodedBasePath}${suffix}`);
   const canonicalQuery = buildCanonicalQuery(queryParams);
   const { amzDate, dateStamp } = formatAmzDate(now);
   const payloadHash = sha256Hex(body);
@@ -81,7 +85,7 @@ export function buildSignedRequest(
     ["x-amz-content-sha256", payloadHash],
     ["x-amz-date", amzDate],
   ];
-  signedEntries.sort((a, b) => a[0].localeCompare(b[0]));
+  signedEntries.sort((a, b) => compareBytes(a[0], b[0]));
 
   const canonicalHeaders = signedEntries.map(([k, v]) => `${k}:${v}\n`).join("");
   const signedHeaders = signedEntries.map(([k]) => k).join(";");
@@ -161,8 +165,9 @@ export async function s3PutObject(
     headers,
     body,
     redirect: "error",
+    tls: { rejectUnauthorized: true },
     signal,
-  });
+  } as RequestInit);
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
     throw new S3HttpError(response.status, detail);
@@ -186,8 +191,9 @@ export async function s3ListObjectsV2(
     method: "GET",
     headers,
     redirect: "error",
+    tls: { rejectUnauthorized: true },
     signal,
-  });
+  } as RequestInit);
   if (!response.ok) {
     const detail = (await response.text().catch(() => "")).trim().slice(0, 160);
     throw new S3HttpError(response.status, detail);

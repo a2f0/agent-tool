@@ -11,13 +11,13 @@ import {
 import path from "node:path";
 
 import { plainText } from "../commands/output";
-import { checkoutRoot } from "../workflows/core";
 import { assertNoLinks, readRegularFile } from "../system/files";
 import { reviewLedgerDir } from "./ledger";
 import { isRecord } from "./modelMetadata";
 import { type SkippedLedgerFile, walkReviewLedgerFiles } from "./readLedger";
 import { S3HttpError, s3ListObjectsV2, s3PutObject, type S3RequestConfig } from "./s3SigV4";
 import {
+  findGitCheckoutDir,
   loadTelemetryConfig,
   resolveSyncCredentials,
   telemetryConfigPath,
@@ -28,6 +28,8 @@ export const SYNC_INDEX_SCHEMA_VERSION = 1 as const;
 const SYNC_INDEX_FILE = "synced.json";
 const UPLOAD_CONCURRENCY = 8;
 const MAX_REPORTED_ERRORS = 20;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const CHECKPOINT_EVERY_UPLOADS = 50;
 
 class SyncTimeoutError extends Error {
   constructor() {
@@ -94,7 +96,6 @@ export type SyncReviewsResult =
       readonly uploaded: number;
       readonly failed: number;
       readonly stopReason: SyncStopReason;
-      readonly timedOut: boolean;
       readonly errors: readonly string[];
     });
 
@@ -104,19 +105,28 @@ export interface SyncReviewsOptions {
   readonly timeoutMs?: number;
   readonly ledgerDir?: string;
   readonly configPath?: string;
-  readonly checkoutDir?: string;
+  readonly checkoutDirs?: readonly string[];
+  readonly invokedDir?: string;
   readonly env?: NodeJS.ProcessEnv;
 }
 
-function detectCheckoutDir(explicit?: string): string | undefined {
-  if (explicit) return explicit;
-  try {
-    return checkoutRoot();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/not a git repository/i.test(message)) return undefined;
-    throw error;
+function collectBlockedCheckoutDirs(options: {
+  readonly checkoutDirs?: readonly string[];
+  readonly invokedDir?: string;
+}): string[] {
+  const dirs = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    if (!candidate) return;
+    const found = findGitCheckoutDir(candidate);
+    if (found) dirs.add(found);
+  };
+  for (const dir of options.checkoutDirs ?? []) {
+    dirs.add(dir);
+    add(dir);
   }
+  add(options.invokedDir);
+  add(process.cwd());
+  return [...dirs];
 }
 
 function remoteKeyFor(prefix: string, dateName: string, fileName: string): string {
@@ -217,20 +227,20 @@ async function runWithDeadline<T>(
   action: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const controller = new AbortController();
-  const remaining = deadlineMs - Date.now();
-  if (Number.isFinite(deadlineMs) && remaining <= 0) {
+  const remaining = Number.isFinite(deadlineMs)
+    ? Math.min(deadlineMs - Date.now(), DEFAULT_REQUEST_TIMEOUT_MS)
+    : DEFAULT_REQUEST_TIMEOUT_MS;
+  if (remaining <= 0) {
     throw new SyncTimeoutError();
   }
-  const timer = Number.isFinite(deadlineMs)
-    ? setTimeout(() => controller.abort(new SyncTimeoutError()), remaining)
-    : undefined;
+  const timer = setTimeout(() => controller.abort(new SyncTimeoutError()), remaining);
   try {
     return await action(controller.signal);
   } catch (error) {
     if (controller.signal.aborted) throw new SyncTimeoutError();
     throw error;
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
@@ -258,9 +268,9 @@ function isAuthError(error: unknown): boolean {
 /** Upload pending local v1 review ledger events to the configured private R2 bucket. */
 export async function syncReviews(options: SyncReviewsOptions = {}): Promise<SyncReviewsResult> {
   const env = options.env ?? process.env;
-  const checkoutDir = detectCheckoutDir(options.checkoutDir);
+  const blockedCheckoutDirs = collectBlockedCheckoutDirs(options);
   const configPath = options.configPath ?? telemetryConfigPath(env);
-  const loaded = loadTelemetryConfig(configPath, env, checkoutDir);
+  const loaded = loadTelemetryConfig(configPath, env, blockedCheckoutDirs);
   if (loaded.status === "disabled") {
     return { status: "disabled", configPath: loaded.path, reason: loaded.reason };
   }
@@ -278,7 +288,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
 
   let client: S3RequestConfig | null = null;
   if (needsClient) {
-    const creds = resolveSyncCredentials(config.credentials, env, checkoutDir);
+    const creds = resolveSyncCredentials(config.credentials, env, blockedCheckoutDirs);
     client = {
       bucket: config.bucket,
       endpoint: config.endpoint,
@@ -310,7 +320,6 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
           uploaded: 0,
           failed: stopReason === "auth" ? 1 : 0,
           stopReason,
-          timedOut: stopReason === "timeout",
           skipped,
           errors:
             stopReason === "auth"
@@ -352,6 +361,16 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     nextKeys[rel] = index.keys[rel] ?? nowIso;
   }
 
+  const persistIndex = () =>
+    writeSyncIndex(ledgerDir, {
+      schemaVersion: SYNC_INDEX_SCHEMA_VERSION,
+      bucket: config.bucket,
+      endpoint: config.endpoint,
+      prefix: config.prefix,
+      lastSyncedAt: new Date().toISOString(),
+      keys: nextKeys,
+    });
+
   let uploaded = 0;
   let failed = 0;
   const runState: { stopReason: SyncStopReason } = { stopReason: "none" };
@@ -369,6 +388,11 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
         );
         nextKeys[file.relPath] = new Date().toISOString();
         uploaded += 1;
+        if (uploaded % CHECKPOINT_EVERY_UPLOADS === 0) {
+          try {
+            persistIndex();
+          } catch {}
+        }
       } catch (error) {
         if (error instanceof SyncTimeoutError) {
           runState.stopReason = nextSyncStopReason(runState.stopReason, "timeout");
@@ -389,16 +413,7 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingFiles.length);
   await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
 
-  if (uploaded > 0 || full) {
-    writeSyncIndex(ledgerDir, {
-      schemaVersion: SYNC_INDEX_SCHEMA_VERSION,
-      bucket: config.bucket,
-      endpoint: config.endpoint,
-      prefix: config.prefix,
-      lastSyncedAt: new Date().toISOString(),
-      keys: nextKeys,
-    });
-  }
+  if (uploaded > 0 || full) persistIndex();
 
   if (failed === 0 && runState.stopReason === "none") {
     return { ...summaryBase, status: "synced", dryRun: false, uploaded };
@@ -410,7 +425,6 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
     uploaded,
     failed,
     stopReason: runState.stopReason,
-    timedOut: runState.stopReason === "timeout",
     errors,
   };
 }
@@ -427,20 +441,21 @@ export async function syncReviewsBestEffort(
   options: {
     readonly ledgerDir?: string;
     readonly configPath?: string;
-    readonly checkoutDir?: string;
+    readonly checkoutDirs?: readonly string[];
+    readonly invokedDir?: string;
     readonly env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<void> {
   try {
     const env = options.env ?? process.env;
-    const checkoutDir = detectCheckoutDir(options.checkoutDir);
+    const blockedCheckoutDirs = collectBlockedCheckoutDirs(options);
     const configPath = options.configPath ?? telemetryConfigPath(env);
-    const loaded = loadTelemetryConfig(configPath, env, checkoutDir);
+    const loaded = loadTelemetryConfig(configPath, env, blockedCheckoutDirs);
     if (loaded.status === "disabled") return;
     const result = await syncReviews({
       ...options,
       configPath,
-      checkoutDir,
+      checkoutDirs: blockedCheckoutDirs,
       timeoutMs: loaded.reviews.postMergeTimeoutMs,
     });
     if (result.status === "partial") {

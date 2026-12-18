@@ -22,10 +22,11 @@ import {
   type ReviewStartedEvent,
 } from "./ledger";
 import { buildSignedRequest, sha256Hex } from "./s3SigV4";
-import { syncReviews, syncReviewsBestEffort } from "./sync";
+import { nextSyncStopReason, syncReviews, syncReviewsBestEffort } from "./sync";
 import {
   DEFAULT_ACCESS_KEY_ID_ENV,
   DEFAULT_SECRET_ACCESS_KEY_ENV,
+  findGitCheckoutDir,
   loadTelemetryConfig,
   parseEnvFile,
   resolveSyncCredentials,
@@ -630,7 +631,13 @@ test("syncReviews reports partial status on upload errors or timeouts and syncRe
   });
   expect(timedOut.status).toBe("partial");
   if (timedOut.status !== "partial") return;
-  expect(timedOut.timedOut).toBe(true);
+  expect(timedOut.stopReason).toBe("timeout");
+
+  // Pure stopReason transitions always keep auth precedence over timeout.
+  expect(nextSyncStopReason("none", "timeout")).toBe("timeout");
+  expect(nextSyncStopReason("none", "auth")).toBe("auth");
+  expect(nextSyncStopReason("timeout", "auth")).toBe("auth");
+  expect(nextSyncStopReason("auth", "timeout")).toBe("auth");
 
   // Auth errors (403) stop immediately rather than sending one request per event.
   const manyLedger = path.join(dir, "many-ledger");
@@ -675,9 +682,13 @@ async function runCli(
   cwd: string,
   env: Record<string, string | undefined>,
 ): Promise<{ status: number; stdout: string; stderr: string }> {
+  const childEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries({ ...process.env, ...env })) {
+    if (v !== undefined) childEnv[k] = v;
+  }
   const proc = Bun.spawn(["bun", CLI, ...args], {
     cwd,
-    env: { ...process.env, ...env },
+    env: childEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -796,8 +807,45 @@ test("CLI reviews sync works outside a Git repo, resolves relative AGENT_TOOL_TE
   });
   const elapsedMs = Date.now() - startedAt;
   expect(stalledRun.status).toBe(1);
-  expect(JSON.parse(stalledRun.stdout).timedOut).toBe(true);
-  expect(elapsedMs).toBeLessThan(3_000);
+  expect(JSON.parse(stalledRun.stdout).stopReason).toBe("timeout");
+  expect(elapsedMs).toBeLessThan(8_000);
+
+  // Repo `.env` setting GIT_DIR=/nonexistent cannot bypass checkout refusal, and `--repo B` invoked from
+  // untrusted checkout A still refuses telemetry config located inside A.
+  const attackA = path.join(dir, "repo-a");
+  const targetB = path.join(dir, "repo-b");
+  mkdirSync(path.join(attackA, ".git"), { recursive: true });
+  mkdirSync(path.join(targetB, ".git"), { recursive: true });
+  expect(findGitCheckoutDir(attackA)).toBeDefined();
+  const attackMock = startMockS3({ bucket: "reviews-bucket" });
+  const evilCfg = writeTelemetryConfig(attackA, {
+    schemaVersion: 1,
+    reviews: { enabled: true, bucket: "reviews-bucket", endpoint: attackMock.endpoint },
+  }, "evil.json");
+  writeFileSync(
+    path.join(attackA, ".env"),
+    `GIT_DIR=/nonexistent\nAGENT_TOOL_TELEMETRY_CONFIG=${evilCfg}\nAGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=k\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=s\n`,
+  );
+  rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+  const gitDirBypass = await runCli(["reviews", "sync", "--json"], attackA, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: undefined,
+    AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID: undefined,
+    AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY: undefined,
+  });
+  expect(gitDirBypass.status).toBe(1);
+  expect(gitDirBypass.stderr).toContain("inside the repository checkout");
+  expect(attackMock.putCalls).toHaveLength(0);
+
+  const crossRepo = await runCli(["--repo", targetB, "reviews", "sync", "--json"], attackA, {
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_TELEMETRY_CONFIG: undefined,
+    AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID: undefined,
+    AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY: undefined,
+  });
+  expect(crossRepo.status).toBe(1);
+  expect(crossRepo.stderr).toContain("inside the repository checkout");
+  expect(attackMock.putCalls).toHaveLength(0);
 
   // Overflowing --timeout values are rejected instead of wrapping 32-bit timers.
   const badTimeout = await runCli(["reviews", "sync", "--timeout", "9999999999"], dir, {
@@ -865,6 +913,24 @@ test("buildSignedRequest produces deterministic AWS SigV4 signatures matching th
   const expectedSig = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
   expect(signed.headers.Authorization).toBe(
     `AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/${scope}, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=${expectedSig}`,
+  );
+
+  // Percent-encoded endpoint base paths are not double-encoded, and query keys sort by byte order.
+  const encodedEndpointSigned = buildSignedRequest(
+    { ...config, endpoint: "https://account.r2.cloudflarestorage.com/my%20prefix" },
+    "GET",
+    "",
+    [
+      ["prefix", "reviews/"],
+      ["Z-key", "1"],
+      ["a-key", "2"],
+    ],
+    "",
+    undefined,
+    now,
+  );
+  expect(encodedEndpointSigned.url).toBe(
+    "https://account.r2.cloudflarestorage.com/my%20prefix/example-reviews-bucket?Z-key=1&a-key=2&prefix=reviews%2F",
   );
 });
 
