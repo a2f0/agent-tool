@@ -40,16 +40,16 @@ export interface ReviewStartedEvent extends ReviewEventBase {
   readonly reviewer: ReviewerName;
   readonly requestedModel: string | null;
   readonly effort: ReviewEffort;
-  readonly effortSource: ReviewEffortSource;
+  readonly effortSource: ReviewEffortSource | null;
   readonly baseCommit: string;
   readonly headCommit: string;
-  readonly diffBytes: number;
-  readonly changedFiles: number;
-  readonly timeoutMs: number;
-  readonly maxAttempts: number;
+  readonly diffBytes: number | null;
+  readonly changedFiles: number | null;
+  readonly timeoutMs: number | null;
+  readonly maxAttempts: number | null;
   readonly requestedBy: ReviewCaller | null;
-  readonly agentToolVersion: string;
-  readonly machineId: string;
+  readonly agentToolVersion: string | null;
+  readonly machineId: string | null;
 }
 
 export interface ReviewFinishedEvent extends ReviewEventBase {

@@ -15,6 +15,7 @@ import { perfCommand } from "./perf/command";
 import { ciTimingsCommand } from "./ci/command";
 import { parseReviewArgs, review } from "./harnesses";
 import { carryReviewCommand } from "./review/carry";
+import { reviewsCommand } from "./review/command";
 import { runAgentToolAction } from "./runAgentToolAction";
 import { BUNDLED_SKILLS } from "./skills/bundled";
 import { checkSkills, installSkills } from "./skills/install";
@@ -70,6 +71,8 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   logs <file> [--max-bytes N] [--tail-lines N]  Bounded local log tail
   review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>]  Refuses a reviewer the user config disables
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
+  reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
+  reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
   pr open [title] [--body-file file]    Body from the file or stdin; branch already pushed
   pr merge <subject-or-empty> <head-oid> <base-branch>
   pr context | checks [--wait] [--head oid] [--allow-behind] [--timeout seconds]
@@ -221,6 +224,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "seo") return seoCommand(args);
   if (command === "space") return spaceCommand(args);
   if (command === "perf") return perfCommand(args);
+  if (command === "reviews") return reviewsCommand(args);
   if (command === "skills") {
     const action = args.shift();
     if (action === "list") { usage(args.length === 0, "Usage: agent-tool skills list"); output(Object.keys(BUNDLED_SKILLS)); return 0; }
