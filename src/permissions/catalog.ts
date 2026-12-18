@@ -53,6 +53,9 @@ export const CATALOG: CatalogEntry[] = [
 // checkouts and developer caches across the machine, with --include-busy even where other sessions work.
 // `screenshots link` and `screenshots capture` keep it as well: --apply links every clone on the machine with
 // --all and writes the shared store outside the checkout, and capture runs the repository's `screenshots` script.
+// `reviews sync` stays unclassified too: even with Git checkout paths refused, Bun still loads `.env` from
+// non-Git directories or can point `AGENT_TOOL_TELEMETRY_CONFIG` at a file outside the checkout, so an allow
+// rule would still let an untrusted directory trigger outbound uploads without a prompt.
 // `bun x` runs only executables that `permissions.executables` classifies; project.ts adds those.
 // Package scripts are not classified, so `bun run` keeps the harness default.
 

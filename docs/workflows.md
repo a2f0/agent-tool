@@ -1107,6 +1107,7 @@ when no longer needed.
 ```sh
 agent-tool reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
 agent-tool reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
+agent-tool reviews sync [--full] [--dry-run] [--timeout ms] [--json]
 ```
 
 The ledger stores immutable, write-once JSON files under
@@ -1160,6 +1161,59 @@ existing block. `pr merge` sends `commitBody=""`, so the block stays out of Git
 history. `agent-tool pr reviews check [--require]` validates any summary block
 in the current PR's body and lists any local ledger runs not yet reflected in
 it.
+
+### Syncing to private R2
+
+`agent-tool reviews sync` uploads immutable v1 ledger events from the local
+ledger to a private S3-compatible bucket (such as Cloudflare R2) under
+`<prefix>/v1/events/<YYYY-MM-DD>/<file>.json`. Configuration lives in a separate
+optional file, `${AGENT_TOOL_TELEMETRY_CONFIG:-${XDG_CONFIG_HOME:-~/.config}/agent-tool/telemetry.json}`
+(never `config.json`, which rejects unknown keys on older pins):
+
+```json
+{
+  "schemaVersion": 1,
+  "reviews": {
+    "enabled": true,
+    "bucket": "example-reviews-bucket",
+    "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+    "region": "auto",
+    "prefix": "reviews",
+    "credentials": {
+      "envFile": "/path/to/reviews-uploader.env",
+      "accessKeyIdEnv": "AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID",
+      "secretAccessKeyEnv": "AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY"
+    },
+    "postMergeTimeoutMs": 5000
+  }
+}
+```
+
+Raw credentials in `telemetry.json`, non-HTTPS endpoints (outside loopback test
+endpoints), credential env var names outside the `AGENT_TOOL_REVIEWS_*` prefix,
+and telemetry configs, credential env files, or ledger directories resolving
+inside any enclosing Git checkout (invoking directory, `--repo` target, parent
+checkouts of nested/sibling worktrees and submodules, or a `$HOME` initialized
+as a Git repository) are rejected. Credentials resolve
+from environment variables first, then `credentials.envFile` (plain `KEY=VALUE`
+lines parsed without a shell). When `telemetry.json` is absent or
+`reviews.enabled` is `false`, `reviews sync` is a zero-exit no-op. Each upload
+serializes the validated event record (dropping unknown fields) with
+`If-None-Match: *` write-once semantics (HTTP 412 is recorded as already synced
+without overwriting remote objects) using cancellable SigV4 `fetch` requests
+(capped at 30 seconds per request), unaffected by ambient `AWS_SESSION_TOKEN` or
+`S3_SESSION_TOKEN` variables.
+
+Incremental sync tracks uploaded event paths in `<ledgerDir>/synced.json`
+(`0600`), keyed to the active `(bucket, endpoint, prefix)`, so steady-state
+syncs upload only new events without listing remote keys. Pass `--full` to
+reconcile against the bucket's remote listing and rebuild `synced.json`,
+`--dry-run` to preview pending uploads (`status: "preview"`) without writing,
+and `--timeout <ms>` (up to 3,600,000ms) to abort slow requests and exit 1 with
+`status: "partial"` while persisting keys uploaded before stopping. After `pr
+merge` confirms `MERGED`, agent-tool runs a best-effort sync bounded by
+`postMergeTimeoutMs` (default 5000ms), logging at most one stderr warning on
+failure without changing the merge exit status.
 
 ## Diagnostics
 

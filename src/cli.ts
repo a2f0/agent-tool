@@ -73,6 +73,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
   reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
+  reviews sync [--full] [--dry-run] [--timeout ms] [--json]  Upload local ledger events to configured R2 bucket
   pr open [title] [--body-file file]    Body from the file or stdin; branch already pushed
   pr merge <subject-or-empty> <head-oid> <base-branch>
   pr context | checks [--wait] [--head oid] [--allow-behind] [--timeout seconds]
@@ -136,6 +137,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   const invoked = process.cwd();
   if (process.env.AGENT_TOOL_USER_CONFIG) process.env.AGENT_TOOL_USER_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_USER_CONFIG);
   if (process.env.AGENT_TOOL_REVIEWS_DIR?.trim()) process.env.AGENT_TOOL_REVIEWS_DIR = path.resolve(invoked, process.env.AGENT_TOOL_REVIEWS_DIR.trim());
+  if (process.env.AGENT_TOOL_TELEMETRY_CONFIG?.trim()) process.env.AGENT_TOOL_TELEMETRY_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_TELEMETRY_CONFIG.trim());
   while (args[0] === "--repo" || args[0] === "--config") {
     const flag = args.shift()!;
     const value = args.shift();
@@ -225,7 +227,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "seo") return seoCommand(args);
   if (command === "space") return spaceCommand(args);
   if (command === "perf") return perfCommand(args);
-  if (command === "reviews") return reviewsCommand(args);
+  if (command === "reviews") return reviewsCommand(args, invoked);
   if (command === "skills") {
     const action = args.shift();
     if (action === "list") { usage(args.length === 0, "Usage: agent-tool skills list"); output(Object.keys(BUNDLED_SKILLS)); return 0; }
@@ -295,7 +297,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     }
     usage(action === "merge" && args.length === 3, "Usage: agent-tool pr merge <subject-or-empty> <reviewed-head-oid> <base-branch>");
     usage(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(args[1]!), "Merge requires a full reviewed HEAD OID.");
-    return mergeReviewedHead(root, args[0], args[1], args[2]);
+    return mergeReviewedHead(root, args[0], args[1], args[2], invoked);
   }
   if (command === "versions") {
     const action = args.shift();

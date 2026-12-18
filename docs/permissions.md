@@ -52,8 +52,12 @@ prefix rule cannot tell the two apart. `screenshots link` and
 `screenshots capture` keep it too: with `--apply`, `link --all` links every
 clone on the machine and both write the shared store outside the checkout,
 and `capture` runs the repository's `screenshots` package script, as `bun run`
-would. `src/permissions/catalog.ts` holds the
-table; a test checks that every entry names a command the CLI accepts.
+would. `reviews sync` keeps the default too: even though configs, env files, and
+ledgers inside a Git checkout are refused, Bun still loads `.env` from a
+non-Git directory or lets `.env` point `AGENT_TOOL_TELEMETRY_CONFIG` at another
+file outside the checkout, so an allow rule would still let an untrusted
+directory trigger network uploads without a prompt. `src/permissions/catalog.ts` holds
+the table; a test checks that every entry names a command the CLI accepts.
 
 Direct package-manager and `gh` spellings receive no generated rules either.
 Both raw and wrapped consequential commands keep the harness default. Explicit

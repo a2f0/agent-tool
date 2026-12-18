@@ -339,42 +339,37 @@ function buildRecord(
   };
 }
 
-/**
- * Read and pair every v1 event file under `dir` (defaulting to the active
- * review ledger directory), skipping and reporting malformed or irregular files
- * without failing the read.
- */
-export function readReviewLedger(
-  dir: string = reviewLedgerDir(),
-  nowMs: number = Date.now(),
-): ReviewLedgerSnapshot {
-  const skipped: SkippedLedgerFile[] = [];
-  const startedMap = new Map<string, { event: ReviewStartedEvent; file: string }>();
-  const finishedMap = new Map<string, { event: ReviewFinishedEvent; file: string }>();
-  const carriedIds = new Set<string>();
-  const carried: ReviewCarriedEvent[] = [];
+export interface WalkedLedgerEvent {
+  readonly relPath: string;
+  readonly dateName: string;
+  readonly fileName: string;
+  readonly event: ReviewLedgerEvent;
+}
 
+/**
+ * Walk every valid v1 event file under `dir/v1/<YYYY-MM-DD>/*.json` with
+ * symlink, regular-file, size, and schema guards, returning parsed events and
+ * skipped irregular/malformed entries.
+ */
+export function walkReviewLedgerFiles(dir: string): {
+  readonly entries: readonly WalkedLedgerEvent[];
+  readonly skipped: readonly SkippedLedgerFile[];
+} {
+  const entries: WalkedLedgerEvent[] = [];
+  const skipped: SkippedLedgerFile[] = [];
   const v1 = path.join(dir, "v1");
-  if (!existsSync(v1)) {
-    return { dir, reviews: [], carried: [], skipped: [] };
-  }
+  if (!existsSync(v1)) return { entries, skipped };
+
   let dateEntries: string[];
   try {
     assertNoLinks(dir, v1);
     if (!lstatSync(v1).isDirectory()) {
-      return {
-        dir,
-        reviews: [],
-        carried: [],
-        skipped: [{ file: "v1", reason: "Not a directory." }],
-      };
+      return { entries, skipped: [{ file: "v1", reason: "Not a directory." }] };
     }
     dateEntries = readdirSync(v1).sort();
   } catch (error) {
     return {
-      dir,
-      reviews: [],
-      carried: [],
+      entries,
       skipped: [{ file: "v1", reason: error instanceof Error ? error.message : String(error) }],
     };
   }
@@ -421,27 +416,49 @@ export function readReviewLedger(
           continue;
         }
         const parsed = parseReviewEvent(read.contents);
-        if (parsed.event === "started") {
-          if (startedMap.has(parsed.id)) {
-            skipped.push({ file: rel, reason: `Duplicate started event for id '${parsed.id}'.` });
-          } else {
-            startedMap.set(parsed.id, { event: parsed, file: rel });
-          }
-        } else if (parsed.event === "finished") {
-          if (finishedMap.has(parsed.id)) {
-            skipped.push({ file: rel, reason: `Duplicate finished event for id '${parsed.id}'.` });
-          } else {
-            finishedMap.set(parsed.id, { event: parsed, file: rel });
-          }
-        } else if (carriedIds.has(parsed.id)) {
-          skipped.push({ file: rel, reason: `Duplicate carried event for id '${parsed.id}'.` });
-        } else {
-          carriedIds.add(parsed.id);
-          carried.push(parsed);
-        }
+        entries.push({ relPath: rel, dateName, fileName, event: parsed });
       } catch (error) {
         skipped.push({ file: rel, reason: error instanceof Error ? error.message : String(error) });
       }
+    }
+  }
+  return { entries, skipped };
+}
+
+/**
+ * Read and pair every v1 event file under `dir` (defaulting to the active
+ * review ledger directory), skipping and reporting malformed or irregular files
+ * without failing the read.
+ */
+export function readReviewLedger(
+  dir: string = reviewLedgerDir(),
+  nowMs: number = Date.now(),
+): ReviewLedgerSnapshot {
+  const walked = walkReviewLedgerFiles(dir);
+  const skipped: SkippedLedgerFile[] = [...walked.skipped];
+  const startedMap = new Map<string, { event: ReviewStartedEvent; file: string }>();
+  const finishedMap = new Map<string, { event: ReviewFinishedEvent; file: string }>();
+  const carriedIds = new Set<string>();
+  const carried: ReviewCarriedEvent[] = [];
+
+  for (const { relPath: rel, event: parsed } of walked.entries) {
+    if (parsed.event === "started") {
+      if (startedMap.has(parsed.id)) {
+        skipped.push({ file: rel, reason: `Duplicate started event for id '${parsed.id}'.` });
+      } else {
+        startedMap.set(parsed.id, { event: parsed, file: rel });
+      }
+    } else if (parsed.event === "finished") {
+      if (finishedMap.has(parsed.id)) {
+        skipped.push({ file: rel, reason: `Duplicate finished event for id '${parsed.id}'.` });
+      } else {
+        finishedMap.set(parsed.id, { event: parsed, file: rel });
+      }
+    } else if (carriedIds.has(parsed.id)) {
+      skipped.push({ file: rel, reason: `Duplicate carried event for id '${parsed.id}'.` });
+    } else {
+      carriedIds.add(parsed.id);
+      carried.push(parsed);
     }
   }
 

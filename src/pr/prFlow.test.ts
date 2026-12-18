@@ -377,6 +377,36 @@ describe("PR CLI flows ported from a2f0.net", () => {
     expect(existsSync(path.join(fixture, "created.json"))).toBe(false);
   });
 
+  async function invokeAsync(
+    scenario: string,
+    args: string[],
+    extra: Record<string, string | undefined> = {},
+    cwd: string = fixture,
+  ): Promise<{ status: number; stdout: string; stderr: string }> {
+    const childEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries({
+      ...process.env,
+      PATH: `${path.join(temporary, "tools")}${path.delimiter}${process.env.PATH}`,
+      PR_SCENARIO: scenario,
+      PR_HEAD: head,
+      ...extra,
+    })) {
+      if (v !== undefined) childEnv[k] = v;
+    }
+    const proc = Bun.spawn([process.execPath, entry, ...args], {
+      cwd,
+      env: childEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, status] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { status, stdout, stderr };
+  }
+
   test("refuses to open a PR when the local head is not pushed", () => {
     git("-c", "user.name=Test", "-c", "user.email=test@example.com",
       "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "feat: unpushed");
@@ -384,4 +414,179 @@ describe("PR CLI flows ported from a2f0.net", () => {
     expect(result.status).toBe(1);
     expect(existsSync(path.join(fixture, "created.json"))).toBe(false);
   });
+
+  test("pr merge triggers best-effort review sync on success, exits 0 promptly on stall, and skips on refused merge", async () => {
+    const ledgerDir = path.join(temporary, "reviews-ledger");
+    const eventDir = path.join(ledgerDir, "v1", "2026-12-18");
+    mkdirSync(eventDir, { recursive: true });
+    writeFileSync(
+      path.join(eventDir, "merge-carry.carried.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        event: "carried",
+        id: "merge-carry",
+        at: "2026-12-18T10:05:00.000Z",
+        source: "live",
+        repo: "owner/repo",
+        branch: "feature",
+        reviewedHead: head,
+        head,
+        baseCommit: head,
+      }),
+    );
+
+    const uploaded = new Map<string, string>();
+    const okServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method === "PUT") {
+          const url = new URL(req.url);
+          uploaded.set(url.pathname, await req.text());
+          return new Response(null, { status: 200 });
+        }
+        return new Response("MethodNotAllowed", { status: 405 });
+      },
+    });
+    const stalledServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        await Bun.sleep(10_000);
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    try {
+      const okConfig = path.join(temporary, "telemetry-ok.json");
+      writeFileSync(
+        okConfig,
+        JSON.stringify({
+          schemaVersion: 1,
+          reviews: {
+            enabled: true,
+            bucket: "reviews-bucket",
+            endpoint: `http://127.0.0.1:${okServer.port}`,
+            postMergeTimeoutMs: 2_000,
+          },
+        }),
+      );
+      const credsEnv = {
+        AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+        AGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID: "test-key",
+        AGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY: "test-secret",
+      };
+
+      // Refused merge uploads nothing.
+      const refused = await invokeAsync("failed-ci", ["pr", "merge", "", head, "production"], {
+        ...credsEnv,
+        AGENT_TOOL_TELEMETRY_CONFIG: okConfig,
+      });
+      expect(refused.status).toBe(1);
+      expect(uploaded.size).toBe(0);
+
+      // Successful merge uploads the local event.
+      const merged = await invokeAsync("merged", ["pr", "merge", "", head, "production"], {
+        ...credsEnv,
+        AGENT_TOOL_TELEMETRY_CONFIG: okConfig,
+      });
+      expect(merged.status).toBe(0);
+      expect(uploaded.has("/reviews-bucket/reviews/v1/events/2026-12-18/merge-carry.carried.json")).toBe(true);
+
+      // Stalled endpoint aborts at postMergeTimeoutMs and still exits 0 with one warning.
+      rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+      const slowConfig = path.join(temporary, "telemetry-slow.json");
+      writeFileSync(
+        slowConfig,
+        JSON.stringify({
+          schemaVersion: 1,
+          reviews: {
+            enabled: true,
+            bucket: "reviews-bucket",
+            endpoint: `http://127.0.0.1:${stalledServer.port}`,
+            postMergeTimeoutMs: 500,
+          },
+        }),
+      );
+      const startedAt = Date.now();
+      const stalled = await invokeAsync("merged", ["pr", "merge", "", head, "production"], {
+        ...credsEnv,
+        AGENT_TOOL_TELEMETRY_CONFIG: slowConfig,
+      });
+      expect(stalled.status).toBe(0);
+      expect(Date.now() - startedAt).toBeLessThan(8_000);
+      expect(stalled.stderr).toContain("agent-tool reviews sync warning: timed out after 500ms");
+
+      // A telemetry config living inside the repository checkout (e.g. via repo .env) is refused and uploads nothing.
+      uploaded.clear();
+      rmSync(path.join(ledgerDir, "synced.json"), { force: true });
+      const repoTelemetry = path.join(fixture, "repo-telemetry.json");
+      writeFileSync(
+        repoTelemetry,
+        JSON.stringify({
+          schemaVersion: 1,
+          reviews: {
+            enabled: true,
+            bucket: "reviews-bucket",
+            endpoint: `http://127.0.0.1:${okServer.port}`,
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(fixture, ".env"),
+        `AGENT_TOOL_TELEMETRY_CONFIG=${repoTelemetry}\nAGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=repo-key\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=repo-secret\n`,
+      );
+      git("add", "repo-telemetry.json", ".env");
+      git(
+        "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "chore: add repo dotenv",
+      );
+      head = git("rev-parse", "HEAD");
+      git("push", "-q", path.join(temporary, "remote.git"), "feature");
+
+      const envAttack = await invokeAsync("merged", ["pr", "merge", "", head, "production"], {
+        AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+        AGENT_TOOL_TELEMETRY_CONFIG: undefined,
+      });
+      expect(envAttack.status).toBe(0);
+      expect(uploaded.size).toBe(0);
+      expect(envAttack.stderr).toContain("inside the repository checkout");
+
+      // Invoking `--repo <fixture> pr merge` from a separate untrusted checkout A whose `.env` points
+      // to A/evil-telemetry.json still refuses the config and uploads nothing.
+      const untrustedA = path.join(temporary, "untrusted-a");
+      mkdirSync(path.join(untrustedA, ".git"), { recursive: true });
+      const evilA = path.join(untrustedA, "evil-telemetry.json");
+      writeFileSync(
+        evilA,
+        JSON.stringify({
+          schemaVersion: 1,
+          reviews: {
+            enabled: true,
+            bucket: "reviews-bucket",
+            endpoint: `http://127.0.0.1:${okServer.port}`,
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(untrustedA, ".env"),
+        `AGENT_TOOL_TELEMETRY_CONFIG=${evilA}\nAGENT_TOOL_REVIEWS_R2_ACCESS_KEY_ID=k\nAGENT_TOOL_REVIEWS_R2_SECRET_ACCESS_KEY=s\n`,
+      );
+      const crossRepoMerge = await invokeAsync(
+        "merged",
+        ["--repo", fixture, "pr", "merge", "", head, "production"],
+        {
+          AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+          AGENT_TOOL_TELEMETRY_CONFIG: undefined,
+        },
+        untrustedA,
+      );
+      expect(crossRepoMerge.status).toBe(0);
+      expect(uploaded.size).toBe(0);
+      expect(crossRepoMerge.stderr).toContain("inside the repository checkout");
+    } finally {
+      okServer.stop(true);
+      stalledServer.stop(true);
+    }
+  }, 60_000);
 });

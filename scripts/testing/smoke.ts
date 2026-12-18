@@ -12,7 +12,7 @@ mkdirSync(repository); mkdirSync(tools);
 // XDG_CONFIG_HOME names a directory nothing creates, so the operator's own user config never disables a reviewer here,
 // and AGENT_TOOL_REVIEWS_DIR keeps smoke runs out of the developer's real review ledger.
 const reviewsDir = path.join(temporary, "reviews");
-const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, XDG_CONFIG_HOME: path.join(temporary, "config"), AGENT_TOOL_REVIEWS_DIR: reviewsDir, AGENT_TOOL_USER_CONFIG: undefined, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
+const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, XDG_CONFIG_HOME: path.join(temporary, "config"), AGENT_TOOL_REVIEWS_DIR: reviewsDir, AGENT_TOOL_USER_CONFIG: undefined, AGENT_TOOL_TELEMETRY_CONFIG: undefined, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
 function git(...args: string[]): string {
   return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], { cwd: repository, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }

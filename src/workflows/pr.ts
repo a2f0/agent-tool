@@ -13,6 +13,7 @@ import {
   resolveBranchCommits,
   upsertPrReviewSummary,
 } from "../review/prSummary";
+import { syncReviewsBestEffort } from "../review/sync";
 import { baseFreshness, behindReason, cancelRuns } from "./prFreshness";
 import { resolvePullRequestMergeTarget, squashMerge } from "../pr/squashMerge";
 import { planVersions } from "../version/bumpVersions";
@@ -190,7 +191,13 @@ function refreshPrReviewSummaryAfterMerge(
  * leads to a merge. The reviewed HEAD and base branch are required, so no
  * merge path skips preflight.
  */
-export function mergeReviewedHead(rootDir: string, subject: string | undefined, expectedHead: string, baseBranch: string): number {
+export async function mergeReviewedHead(
+  rootDir: string,
+  subject: string | undefined,
+  expectedHead: string,
+  baseBranch: string,
+  invokedDir?: string,
+): Promise<number> {
   assert(!!expectedHead && !!baseBranch, "Merge requires a reviewed HEAD and a base branch.");
   const identity = resolvePr();
   const baseOid = resolveFreshBaseRef(identity.repo, baseBranch);
@@ -202,6 +209,7 @@ export function mergeReviewedHead(rootDir: string, subject: string | undefined, 
   const status = squashMerge(rootDir, subject, expectedHead, baseBranch);
   if (status === 0) {
     refreshPrReviewSummaryAfterMerge(rootDir, identity, baseOid, expectedHead);
+    await syncReviewsBestEffort({ checkoutDirs: [rootDir], invokedDir });
   }
   return status;
 }

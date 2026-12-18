@@ -133,12 +133,13 @@ For repository workflow commands added alongside these interfaces, see
 | `review carry <reviewed-head> <new-head> [--base ref]` | Read-only against the repository and GitHub: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not, and records a non-fatal local `carried` ledger event when `ok: true` |
 | `reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]` | Read-only: list paired review runs and carried counts from the local review ledger without requiring a Git checkout ([reviews](workflows.md#reviews)) |
 | `reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]` | Read-only: summarize review runs by `(reviewer, actualModel, effort)`, blocking rates, failure reasons, duration percentiles, and rounds per branch ([reviews](workflows.md#reviews)) |
+| `reviews sync [--full] [--dry-run] [--timeout ms] [--json]` | Upload pending local v1 review ledger events to the private R2 bucket configured in `telemetry.json` (no-op when absent or disabled; [syncing](workflows.md#syncing-to-private-r2)) |
 | `pr open [title] [--body-file file]` | Open a same-repository PR; body from the file or stdin; appends structured review summary block from local ledger when present; branch already pushed |
 | `pr checks [--wait] [--head oid] [--allow-behind] [--timeout seconds] [--interval seconds]` | Report or wait for the PR head's checks and whether the head is behind its live base; stop for that only under `merge.requireStrictBaseFreshness` |
 | `pr cancel-runs --head <oid>` | Cancel the unfinished GitHub Actions runs of a superseded PR head |
 | `pr logs [--head oid] [--max-bytes N] [--tail-lines N]` | Save each failed GitHub Actions job log of the PR head privately and show a bounded tail |
 | `pr reviews check [--require]` | Read-only: validate the `<!-- agent-tool:reviews v1 ... -->` summary block in the current PR's body and report any unreflected local ledger runs |
-| `pr merge <subject-or-empty> <head-oid> <base-branch>` | Run every `pr preflight` gate against the live base, synchronously squash the reviewed HEAD, and non-fatally refresh its PR review summary block in place |
+| `pr merge <subject-or-empty> <head-oid> <base-branch>` | Run every `pr preflight` gate against the live base, synchronously squash the reviewed HEAD, non-fatally refresh its PR review summary block in place, and run a bounded best-effort `reviews sync` when telemetry is enabled |
 | `push-gate hook` | Print the canonical `pre-push` body to commit as `scripts/git/hooks/pre-push` |
 | `push-gate run --pre-push <remote> <url>` | The hook's whole body: built-in trust guards, then the declared `pushGate` steps as a recorded run group, with a budget warning |
 | `push-gate check` | Read-only: the tracked hook is canonical and installed, and no declared step runs tests, builds, or installs without `allowSlow` |
