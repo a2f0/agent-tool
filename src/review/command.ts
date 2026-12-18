@@ -11,6 +11,7 @@ import {
   computeReviewStats,
   filterCarried,
   filterReviews,
+  formatReviewDuration,
   type ReviewFilters,
   type ReviewStatsReport,
 } from "./stats";
@@ -21,16 +22,7 @@ const REVIEWS_HELP = `Usage: agent-tool reviews <list|stats> [options]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
 `;
 
-export function formatDuration(ms: number | null): string {
-  if (ms === null) return "n/a";
-  if (ms < 1000) return `${ms}ms`;
-  const tenths = Math.round(ms / 100);
-  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
-  const totalSeconds = Math.round(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const rem = totalSeconds % 60;
-  return `${minutes}m${String(rem).padStart(2, "0")}s`;
-}
+export const formatDuration = formatReviewDuration;
 
 function formatRate(blocking: number, reviewed: number): string {
   if (reviewed === 0) return "n/a";

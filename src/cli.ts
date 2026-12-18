@@ -79,6 +79,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   pr cancel-runs --head <oid>           Cancel unfinished Actions runs of a superseded head
   pr logs [--head oid] [--max-bytes N] [--tail-lines N]  Failed GitHub Actions job logs
   pr preflight <reviewed-head> <base-branch> <reviewed-base>
+  pr reviews check [--require]           Validate the structured review summary block in the PR body
   pr threads list | reply <comment-id> [--body-file file] | resolve <thread-id>
   versions <plan|bump|check|prepare> <base-oid>
   versions resolve-conflicts
@@ -283,7 +284,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     return review(root, parsed.name, parsed.effort, parsed.base, parsed.model);
   }
   if (command === "pr") {
-    if (["context", "checks", "cancel-runs", "logs", "preflight", "threads"].includes(args[0]!)) return prWorkflowCommand(args);
+    if (["context", "checks", "cancel-runs", "logs", "preflight", "reviews", "threads"].includes(args[0]!)) return prWorkflowCommand(args);
     const action = args.shift();
     if (action === "open") {
       const index = args.indexOf("--body-file");
