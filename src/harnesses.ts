@@ -1,9 +1,38 @@
+import { randomUUID } from "node:crypto";
 import { type AgentToolConfig, isValidReviewModel, loadConfig } from "./config";
 import { type PrContext, resolveReviewContext, run } from "./git/prContext";
+import {
+  createReviewLedgerWriter,
+  detectRequestedBy,
+  REVIEW_LEDGER_SCHEMA_VERSION,
+  type ReviewEffortSource,
+  resolveRepoSlug,
+} from "./review/ledger";
+import {
+  createReviewLifecycle,
+  lifecycleOutcome,
+  type ReviewLifecycleEvent,
+  type ReviewLifecycleState,
+  reviewLifecycleTransition,
+} from "./review/lifecycle";
 import { withPinnedReviewInput } from "./review/pinnedReviewInput";
 import { DEFAULT_AGY_EFFORT, resolveReviewEffort, type ReviewEffort } from "./review/reviewEffort";
-import { AGY_ACCESS_NOTE, buildReviewPrompt, buildUntrustedDiffEnvelope, CLAUDE_ACCESS_NOTE, CODEX_ACCESS_NOTE, OPENCODE_ACCESS_NOTE, type ReviewPromptParams } from "./review/reviewPrompt";
-import { type ReviewOutcome, type ReviewReceipt, type ReviewSpawnOptions, writeReviewReceipt } from "./review/runReview";
+import {
+  AGY_ACCESS_NOTE,
+  buildReviewPrompt,
+  buildUntrustedDiffEnvelope,
+  CLAUDE_ACCESS_NOTE,
+  CODEX_ACCESS_NOTE,
+  OPENCODE_ACCESS_NOTE,
+  type ReviewPromptParams,
+} from "./review/reviewPrompt";
+import { currentReviewInterruptSignal } from "./review/reviewerProcess";
+import {
+  MAX_REVIEW_ATTEMPTS,
+  type ReviewOutcome,
+  type ReviewSpawnOptions,
+  writeReviewReceipt,
+} from "./review/runReview";
 import { type OffloadDiffBuilder, spawnAgyReview } from "./review/solicitAgyReview";
 import { spawnClaudeReview } from "./review/solicitClaudeCodeReview";
 import { spawnCodexReview } from "./review/solicitCodexReview";
@@ -109,6 +138,52 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
   return { name, effort, base, model };
 }
 
+function finalizeReviewRun(params: {
+  readonly ledger: ReturnType<typeof createReviewLedgerWriter>;
+  readonly machineId: string | null;
+  readonly id: string;
+  readonly state: ReviewLifecycleState;
+  readonly reviewer: ReviewerName;
+  readonly model: string | null;
+  readonly effort: ReviewEffort;
+  readonly baseCommit: string;
+  readonly headCommit: string;
+}): void {
+  const { ledger, machineId, id, state, reviewer, model, effort, baseCommit, headCommit } = params;
+  const finalOutcome = lifecycleOutcome(state);
+  if (finalOutcome === null || (state.status !== "reviewed" && state.status !== "failed")) {
+    return;
+  }
+  if (machineId !== null) {
+    ledger.write({
+      schemaVersion: REVIEW_LEDGER_SCHEMA_VERSION,
+      id,
+      event: "finished",
+      at: state.finishedAt,
+      source: "live",
+      durationMs: state.durationMs,
+      attempts: state.attempts,
+      actualModel: state.actualModel,
+      outcome: finalOutcome,
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      ...(state.costUsd !== undefined ? { costUsd: state.costUsd } : {}),
+    });
+  }
+  writeReviewReceipt({
+    event: "review-receipt",
+    reviewer,
+    model,
+    actualModel: state.actualModel,
+    effort,
+    baseCommit,
+    headCommit,
+    verdict: finalOutcome.status === "reviewed" ? finalOutcome.verdict : null,
+    reason: finalOutcome.status === "failed" ? finalOutcome.reason : null,
+    durationMs: state.durationMs,
+    attempts: state.attempts.length,
+  });
+}
+
 /** An explicit local base enables review without GitHub or network access. */
 export async function review(
   rootDir: string,
@@ -119,6 +194,8 @@ export async function review(
 ): Promise<number> {
   const harness = harnessNamed(name);
   assertReviewerEnabled(harness.name);
+  const effortSource: ReviewEffortSource =
+    effortArg !== undefined && effortArg.trim().length > 0 ? "cli" : "default";
   const effort = resolveReviewEffort(effortArg, harness.defaultEffort);
   if (modelOverride !== undefined && !isValidReviewModel(harness.name, modelOverride)) {
     const detail =
@@ -136,8 +213,13 @@ export async function review(
     title: "",
     baseRef: run("git", ["-C", rootDir, "rev-parse", "--verify", "--end-of-options", `${base}^{commit}`]),
   };
-  let receipt: ReviewReceipt | null = null;
-  const exitCode = await withPinnedReviewInput(rootDir, context, async input => {
+  const repoSlug = resolveRepoSlug(rootDir, base === undefined ? context.repo : null);
+  const branch = context.branch && context.branch !== "HEAD" ? context.branch : null;
+  const parsedPr = context.prNumber ? Number.parseInt(context.prNumber, 10) : Number.NaN;
+  const prNumber = Number.isSafeInteger(parsedPr) && parsedPr > 0 ? parsedPr : null;
+  const ledger = createReviewLedgerWriter();
+
+  return await withPinnedReviewInput(rootDir, context, async input => {
     const promptParams: ReviewPromptParams = {
       context,
       diff: input.diff,
@@ -156,26 +238,120 @@ export async function review(
         diffContents,
       };
     };
-    const captured: { outcome: ReviewOutcome } = { outcome: { status: "failed", exitCode: 1 } };
-    const code = await harness.review(buildReviewPrompt(promptParams), effort, input.snapshotRoot, {
-      offload,
-      model: effectiveModel,
-      onOutcome: value => { captured.outcome = value; },
+
+    const id = randomUUID();
+    const startedAt = new Date().toISOString();
+    const startedMono = performance.now();
+    let state = reviewLifecycleTransition(createReviewLifecycle(id), {
+      type: "start",
+      at: startedAt,
     });
-    if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
-      throw new Error("HEAD changed during review; review the new commit again.");
+    const machineId = ledger.machineId();
+    if (machineId !== null) {
+      ledger.write({
+        schemaVersion: REVIEW_LEDGER_SCHEMA_VERSION,
+        id,
+        event: "started",
+        at: startedAt,
+        source: "live",
+        repo: repoSlug,
+        branch,
+        prNumber,
+        reviewer: harness.name,
+        requestedModel: effectiveModel,
+        effort,
+        effortSource,
+        baseCommit: input.baseCommit,
+        headCommit: input.headCommit,
+        diffBytes: Buffer.byteLength(input.diff, "utf8"),
+        changedFiles: input.changedFiles,
+        timeoutMs: reviewConfig.timeoutMs,
+        maxAttempts: MAX_REVIEW_ATTEMPTS,
+        requestedBy: detectRequestedBy(),
+        agentToolVersion: ledger.agentToolVersion,
+        machineId,
+      });
     }
-    receipt = {
-      event: "review-receipt",
+
+    let capturedOutcome: ReviewOutcome = { status: "failed", reason: "internal" };
+    type RunResult =
+      | { readonly kind: "completed"; readonly code: number; readonly outcome: ReviewOutcome }
+      | { readonly kind: "head-moved" }
+      | { readonly kind: "interrupted"; readonly code: number }
+      | { readonly kind: "error"; readonly error: unknown };
+
+    let runResult: RunResult;
+    try {
+      const code = await harness.review(buildReviewPrompt(promptParams), effort, input.snapshotRoot, {
+        offload,
+        model: effectiveModel,
+        onAttempt: (attempt, meta) => {
+          state = reviewLifecycleTransition(state, {
+            type: "attemptFinished",
+            attempt,
+            actualModel: meta.actualModel,
+            usage: meta.usage,
+            costUsd: meta.costUsd,
+          });
+        },
+        onOutcome: value => {
+          capturedOutcome = value;
+        },
+      });
+      if (currentReviewInterruptSignal() !== null) {
+        runResult = { kind: "interrupted", code };
+      } else if (run("git", ["-C", rootDir, "rev-parse", "HEAD"]) !== input.headCommit) {
+        runResult = { kind: "head-moved" };
+      } else {
+        runResult = { kind: "completed", code, outcome: capturedOutcome };
+      }
+    } catch (error) {
+      runResult = currentReviewInterruptSignal() !== null
+        ? { kind: "interrupted", code: 1 }
+        : { kind: "error", error };
+    }
+
+    const finishedAt = new Date().toISOString();
+    const durationMs = Math.max(0, Math.round(performance.now() - startedMono));
+    const terminalEvent: ReviewLifecycleEvent =
+      runResult.kind === "interrupted"
+        ? { type: "interrupt", at: finishedAt, durationMs }
+        : runResult.kind === "error"
+          ? { type: "internalError", at: finishedAt, durationMs }
+          : runResult.kind === "head-moved"
+            ? { type: "headMoved", at: finishedAt, durationMs }
+            : { type: "complete", at: finishedAt, durationMs, outcome: runResult.outcome };
+
+    state = reviewLifecycleTransition(state, terminalEvent);
+    finalizeReviewRun({
+      ledger,
+      machineId,
+      id,
+      state,
       reviewer: harness.name,
       model: effectiveModel,
       effort,
       baseCommit: input.baseCommit,
       headCommit: input.headCommit,
-      verdict: captured.outcome.status === "reviewed" ? captured.outcome.verdict : null,
-    };
-    return code;
+    });
+
+    if (runResult.kind === "error") throw runResult.error;
+    if (runResult.kind === "head-moved") {
+      throw new Error("HEAD changed during review; review the new commit again.");
+    }
+    return runResult.code;
   });
-  if (receipt !== null) writeReviewReceipt(receipt);
-  return exitCode;
+}
+
+/** Legacy action wrappers routed through `review()` so every path records telemetry and receipts. */
+export function solicitClaudeCodeReview(rootDir: string, effortArg?: string): Promise<number> {
+  return review(rootDir, "claude", effortArg);
+}
+
+export function solicitCodexReview(rootDir: string, effortArg?: string): Promise<number> {
+  return review(rootDir, "codex", effortArg);
+}
+
+export function solicitOpencodeReview(rootDir: string, effortArg?: string): Promise<number> {
+  return review(rootDir, "opencode", effortArg);
 }

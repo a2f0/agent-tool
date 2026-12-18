@@ -11,6 +11,7 @@ interface PinnedReviewInput {
   readonly baseCommit: string;
   readonly headCommit: string;
   readonly diff: string;
+  readonly changedFiles: number;
   readonly reviewInstructions: string;
   readonly snapshotRoot: string;
   /** Changed files agent-tool generated, from the snapshot's manifests. */
@@ -414,6 +415,7 @@ async function pinnedReviewInput<T>(
       baseCommit,
       headCommit,
       diff,
+      changedFiles: changedPaths.length,
       reviewInstructions,
       snapshotRoot,
       generatedFiles: changedGeneratedFiles(snapshotRoot, changedPaths),

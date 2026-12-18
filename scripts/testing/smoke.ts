@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { strict as assert } from "node:assert";
@@ -9,8 +9,10 @@ const temporary = mkdtempSync(path.join(tmpdir(), "agent-tool-smoke-"));
 const repository = path.join(temporary, "repo");
 const tools = path.join(temporary, "tools");
 mkdirSync(repository); mkdirSync(tools);
-// XDG_CONFIG_HOME names a directory nothing creates, so the operator's own user config never disables a reviewer here.
-const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, XDG_CONFIG_HOME: path.join(temporary, "config"), AGENT_TOOL_USER_CONFIG: undefined, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
+// XDG_CONFIG_HOME names a directory nothing creates, so the operator's own user config never disables a reviewer here,
+// and AGENT_TOOL_REVIEWS_DIR keeps smoke runs out of the developer's real review ledger.
+const reviewsDir = path.join(temporary, "reviews");
+const env = { ...process.env, PATH: `${tools}${path.delimiter}/usr/bin${path.delimiter}/bin`, XDG_CONFIG_HOME: path.join(temporary, "config"), AGENT_TOOL_REVIEWS_DIR: reviewsDir, AGENT_TOOL_USER_CONFIG: undefined, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEW_BASE_OID: undefined, AGENT_TOOL_REVIEW_BASE_REF: undefined };
 function git(...args: string[]): string {
   return execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], { cwd: repository, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
@@ -139,7 +141,11 @@ try {
   const drifted = run("review", "claude", "--base", "main");
   assert.equal(drifted.status, 1);
   assert.match(drifted.stderr, /HEAD changed during review/);
-  console.log("Standalone executable passed reviews for all four harnesses, skill installation, image rendering, pixel diffs, disk cleanup previews, an SEO probe, cleanup, HEAD drift rejection, and failure handling without Bun or Node on PATH.");
+  const v1 = path.join(reviewsDir, "v1");
+  const ledgerFiles = readdirSync(v1).flatMap(date => readdirSync(path.join(v1, date)).map(file => path.join(v1, date, file)));
+  assert.ok(ledgerFiles.length >= 12, "review runs recorded started/finished events in the isolated ledger");
+  assert.ok(ledgerFiles.some(file => file.endsWith(".finished.json") && JSON.parse(readFileSync(file, "utf8")).outcome?.reason === "head-moved"), "HEAD drift recorded a head-moved ledger event");
+  console.log("Standalone executable passed reviews for all four harnesses, skill installation, image rendering, pixel diffs, disk cleanup previews, an SEO probe, cleanup, HEAD drift rejection, ledger recording, and failure handling without Bun or Node on PATH.");
 } finally {
   rmSync(temporary, { recursive: true, force: true });
 }

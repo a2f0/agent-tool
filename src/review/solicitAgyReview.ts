@@ -1,13 +1,16 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { loadConfig } from "../config";
-import { MAX_BUFFER_BYTES, spawnExitCode } from "../git/prContext";
-import { withReviewDiagnostics } from "./diagnostics";
-import { reviewExecutable } from "./executable";
+import { isValidReviewModel, loadConfig } from "../config";
+import { classifyReviewerFailure } from "./failureReason";
 import type { ReviewEffort } from "./reviewEffort";
-import { spawnReviewer } from "./reviewerProcess";
-import { type ReviewerEnv, type ReviewSpawnOptions, relayReviewWithRetry } from "./runReview";
+import {
+  executeReviewerProcess,
+  type ReviewerEnv,
+  type ReviewSpawnOptions,
+  relayReviewWithRetry,
+  requireReviewerExecutable,
+} from "./runReview";
 
 /**
  * Antigravity CLI silently truncates a single `stream-json` user message past
@@ -105,6 +108,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const MAX_MODEL_ID_LENGTH = 128;
+
+function validModelId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_MODEL_ID_LENGTH) return null;
+  return isValidReviewModel("agy", trimmed) ? trimmed : null;
+}
+
 /**
  * Extract the terminal `result` event from `agy --output-format stream-json`
  * NDJSON output. Non-JSON lines are ignored so diagnostic noise cannot hide a
@@ -115,11 +127,18 @@ export function extractAgyStreamResult(stdout: string): {
   readonly status: string | null;
   readonly review: string;
   readonly error: string | null;
+  readonly actualModel: string | null;
 } {
-  let found: { status: string | null; review: string; error: string | null } = {
+  let found: {
+    status: string | null;
+    review: string;
+    error: string | null;
+    actualModel: string | null;
+  } = {
     status: null,
     review: "",
     error: null,
+    actualModel: null,
   };
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
@@ -130,13 +149,20 @@ export function extractAgyStreamResult(stdout: string): {
     } catch {
       continue;
     }
-    if (!isRecord(parsed) || parsed.event !== "result") continue;
+    if (!isRecord(parsed)) continue;
+    if (parsed.event === "init") {
+      const initModel = validModelId(parsed.model);
+      if (initModel !== null) found = { ...found, actualModel: initModel };
+      continue;
+    }
+    if (parsed.event !== "result") continue;
     const result = parsed.result;
     if (!isRecord(result)) continue;
     const status = typeof result.status === "string" ? result.status : null;
     const response = typeof result.response === "string" ? result.response : "";
     const error = typeof result.error === "string" ? result.error : null;
-    found = { status, review: status === "SUCCESS" ? response : "", error };
+    const model = validModelId(result.model) ?? validModelId(parsed.model) ?? found.actualModel;
+    found = { status, review: status === "SUCCESS" ? response : "", error, actualModel: model };
   }
   return found;
 }
@@ -161,11 +187,8 @@ export async function spawnAgyReview(
   maxInlinePayloadBytes = AGY_MAX_INLINE_PAYLOAD_BYTES,
   options?: ReviewSpawnOptions,
 ): Promise<number> {
-  const executable = reviewExecutable("agy", env);
-  if (executable === undefined) {
-    process.stderr.write("Antigravity CLI (`agy`) executable unavailable outside the repository.\n");
-    return 1;
-  }
+  const executable = requireReviewerExecutable("agy", "Antigravity CLI (`agy`)", env, options);
+  if (executable === undefined) return 1;
   // Load config before creating the temp directory so a bad config never leaks it.
   const reviewConfig = loadConfig().review;
   const model = options?.model !== undefined ? options.model : reviewConfig.agyModel;
@@ -193,35 +216,49 @@ export async function spawnAgyReview(
     return await relayReviewWithRetry(
       "agy",
       async () => {
-        const result = await withReviewDiagnostics("agy", (fd) =>
-          spawnReviewer(
-            executable,
-            buildAgyReviewArgs(effort, snapshotRoot, model, extraReadFiles),
-            {
-              stderr: fd,
-              input: streamInput,
-              maxBuffer: MAX_BUFFER_BYTES,
-              timeoutMs: reviewConfig.timeoutMs,
-              // Always an empty directory, even when diff.patch is written beside it,
-              // so agy never loads branch-controlled AGENTS.md, GEMINI.md, hooks, MCP, or skills.
-              cwd: cwdDir,
-              env,
-            },
-          ),
+        const { result, exitCode } = await executeReviewerProcess(
+          "agy",
+          executable,
+          buildAgyReviewArgs(effort, snapshotRoot, model, extraReadFiles),
+          {
+            input: streamInput,
+            timeoutMs: reviewConfig.timeoutMs,
+            // Always an empty directory, even when diff.patch is written beside it,
+            // so agy never loads branch-controlled AGENTS.md, GEMINI.md, hooks, MCP, or skills.
+            cwd: cwdDir,
+            env,
+          },
         );
-        const exitCode = spawnExitCode("agy", result);
         const parsed = extractAgyStreamResult(result.stdout ?? "");
         if (exitCode !== 0) {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
-          return { exitCode, review: "" };
+          return {
+            exitCode,
+            review: "",
+            actualModel: parsed.actualModel,
+            failureReason: classifyReviewerFailure("agy", result, {
+              structuredError: parsed.error,
+              stderrText: result.stderrTail,
+              stdoutText: parsed.status === null ? result.stdout : undefined,
+            }),
+          };
         }
         if (parsed.status !== null && parsed.status !== "SUCCESS") {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);
-          return { exitCode: 1, review: "" };
+          return {
+            exitCode: 1,
+            review: "",
+            actualModel: parsed.actualModel,
+            failureReason: classifyReviewerFailure("agy", result, {
+              structuredError: parsed.error,
+              stderrText: result.stderrTail,
+            }),
+          };
         }
-        return { exitCode: 0, review: parsed.review };
+        return { exitCode: 0, review: parsed.review, actualModel: parsed.actualModel };
       },
       options?.onOutcome,
+      options?.onAttempt,
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

@@ -1,7 +1,9 @@
+import {
+  solicitClaudeCodeReview,
+  solicitCodexReview,
+  solicitOpencodeReview,
+} from "./harnesses";
 import { openPr } from "./pr/openPr";
-import { solicitClaudeCodeReview } from "./review/solicitClaudeCodeReview";
-import { solicitCodexReview } from "./review/solicitCodexReview";
-import { solicitOpencodeReview } from "./review/solicitOpencodeReview";
 import { bumpVersions, checkVersions } from "./version/bumpVersions";
 import { resolveVersionConflicts } from "./version/resolveVersionConflicts";
 

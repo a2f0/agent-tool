@@ -10,7 +10,7 @@ const root = path.resolve(import.meta.dir, "../..");
 const temporary = mkdtempSync(path.join(tmpdir(), "agent-tool-package-"));
 const consumer = path.join(temporary, "consumer");
 const archive = path.join(temporary, "agent-tool.tgz");
-const env = { ...process.env, AGENT_TOOL_CONFIG: undefined };
+const env = { ...process.env, AGENT_TOOL_CONFIG: undefined, AGENT_TOOL_REVIEWS_DIR: path.join(temporary, "reviews") };
 const manager = process.argv[2] ?? "bun";
 assert.ok(manager === "bun" || manager === "npm", "Usage: smoke-package.ts [bun|npm]");
 try {

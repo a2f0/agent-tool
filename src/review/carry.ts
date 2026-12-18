@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { loadConfig } from "../config";
 import { viewCurrentBranchPr } from "../git/currentBranchPr";
 import { gitEnvironment } from "../git/environment";
@@ -7,6 +8,11 @@ import { assert, git as readGit, option, output, repository } from "../workflows
 import { planVersions } from "../version/bumpVersions";
 import { manifestPath, readVersion, withVersion, workspacePackages } from "../version/packageVersion";
 import { mergeManifestIgnoringVersion } from "../version/resolveVersionConflicts";
+import {
+  createReviewLedgerWriter,
+  REVIEW_LEDGER_SCHEMA_VERSION,
+  resolveRepoSlug,
+} from "./ledger";
 
 /**
  * One commit between the reviewed head and the new head: a merge of the base
@@ -81,17 +87,36 @@ export function carryReviewCommand(root: string, args: string[]): number {
   const given = option(args, "--base");
   assert(args.length === 2 && args.every(value => FULL_OID.test(value)), "Usage: agent-tool review carry <reviewed-head-oid> <new-head-oid> [--base <ref>]");
   let base: { ref: string; oid: string };
+  let repoSlug: string | null;
+  let branch: string | null;
   if (given !== undefined) {
     assert(!given.startsWith("-"), "--base requires a ref.");
     base = { ref: given, oid: readGit(["rev-parse", "--verify", "--end-of-options", `${given}^{commit}`]) };
+    repoSlug = resolveRepoSlug(root);
+    branch = readGit(["branch", "--show-current"]) || null;
   } else {
     const repo = repository();
-    const branch = readGit(["branch", "--show-current"]) || null;
+    branch = readGit(["branch", "--show-current"]) || null;
     const pr = branch ? viewCurrentBranchPr(branch) : undefined;
     const baseRepo = pr?.repo ?? repo.nameWithOwner, baseBranch = pr?.baseRefName ?? repo.defaultBranchRef.name;
     base = { ref: `${baseRepo} ${baseBranch}`, oid: resolveFreshBaseRef(baseRepo, baseBranch) };
+    repoSlug = resolveRepoSlug(root, baseRepo);
   }
   const result = carryReview(root, args[0]!, args[1]!, base);
+  if (result.ok) {
+    createReviewLedgerWriter().write({
+      schemaVersion: REVIEW_LEDGER_SCHEMA_VERSION,
+      id: randomUUID(),
+      event: "carried",
+      at: new Date().toISOString(),
+      source: "live",
+      repo: repoSlug,
+      branch,
+      reviewedHead: result.reviewedHead,
+      head: result.head,
+      baseCommit: result.base.oid,
+    });
+  }
   output(result);
   return result.ok ? 0 : 1;
 }

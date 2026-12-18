@@ -131,6 +131,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   // File arguments are relative to where agent-tool was invoked, before --repo or the root change.
   const invoked = process.cwd();
   if (process.env.AGENT_TOOL_USER_CONFIG) process.env.AGENT_TOOL_USER_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_USER_CONFIG);
+  if (process.env.AGENT_TOOL_REVIEWS_DIR?.trim()) process.env.AGENT_TOOL_REVIEWS_DIR = path.resolve(invoked, process.env.AGENT_TOOL_REVIEWS_DIR.trim());
   while (args[0] === "--repo" || args[0] === "--config") {
     const flag = args.shift()!;
     const value = args.shift();

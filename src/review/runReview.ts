@@ -1,24 +1,59 @@
 import { writeSync } from "node:fs";
 
+import { MAX_BUFFER_BYTES, spawnExitCode } from "../git/prContext";
+import type { ReviewerName } from "../userConfig";
+import { withReviewDiagnostics } from "./diagnostics";
+import { reviewExecutable } from "./executable";
+import type { ReviewFailureReason } from "./failureReason";
 import type { ReviewEffort } from "./reviewEffort";
 import {
   extractReviewVerdict,
   reviewOutputProblem,
   type ReviewVerdict,
 } from "./reviewOutput";
+import {
+  currentReviewInterruptSignal,
+  type ReviewerEnv,
+  type ReviewerResult,
+  spawnReviewer,
+} from "./reviewerProcess";
 
-/** The environment a spawned reviewer runs with; it replaces, not extends. */
-export type ReviewerEnv = Record<string, string | undefined>;
+export type { ReviewerEnv };
 
-/** Closed outcome reported by a review run: either a parsed verdict or a failure status. */
+/** Closed outcome reported by a review run or attempt: either a verdict or a failure reason. */
 export type ReviewOutcome =
   | { readonly status: "reviewed"; readonly verdict: ReviewVerdict }
-  | { readonly status: "failed"; readonly exitCode: number };
+  | { readonly status: "failed"; readonly reason: ReviewFailureReason };
 
-/** Per-invocation overrides and outcome hook shared across review adapters. */
+/** Optional token usage reported by a reviewer CLI when available. */
+export interface ReviewUsage {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheCreationTokens?: number;
+}
+
+/** Per-attempt duration and closed outcome recorded in `finished` events. */
+export interface ReviewAttemptRecord {
+  readonly durationMs: number;
+  readonly outcome: ReviewOutcome;
+}
+
+/** Optional model/usage metadata extracted from a reviewer attempt. */
+export interface ReviewAttemptMetadata {
+  readonly actualModel: string | null;
+  readonly usage?: ReviewUsage;
+  readonly costUsd?: number;
+}
+
+/** Per-invocation overrides and outcome/attempt hooks shared across review adapters. */
 export interface ReviewSpawnOptions {
   readonly model?: string | null;
   readonly onOutcome?: (outcome: ReviewOutcome) => void;
+  readonly onAttempt?: (
+    attempt: ReviewAttemptRecord,
+    metadata: ReviewAttemptMetadata,
+  ) => void;
 }
 
 /** Structured metadata receipt emitted on stderr after a review finishes. */
@@ -26,10 +61,14 @@ export interface ReviewReceipt {
   readonly event: "review-receipt";
   readonly reviewer: string;
   readonly model: string | null;
+  readonly actualModel: string | null;
   readonly effort: ReviewEffort;
   readonly baseCommit: string;
   readonly headCommit: string;
   readonly verdict: ReviewVerdict | null;
+  readonly reason: ReviewFailureReason | null;
+  readonly durationMs: number;
+  readonly attempts: number;
 }
 
 /** Emit one compact JSON review receipt line on stderr while keeping stdout clean. */
@@ -37,10 +76,62 @@ export function writeReviewReceipt(receipt: ReviewReceipt): void {
   writeSync(2, `${JSON.stringify(receipt)}\n`);
 }
 
-/** One reviewer-CLI run: its exit code and the review text it produced. */
-interface ReviewAttempt {
+/** Report a missing/unusable reviewer executable before any attempt starts. */
+export function reportUnavailableReviewer(options?: ReviewSpawnOptions): void {
+  options?.onOutcome?.({ status: "failed", reason: "reviewer-unavailable" });
+}
+
+/** Resolve a reviewer executable outside the repository, or report `reviewer-unavailable`. */
+export function requireReviewerExecutable(
+  reviewer: ReviewerName,
+  label: string,
+  env: ReviewerEnv,
+  options?: ReviewSpawnOptions,
+): string | undefined {
+  const executable = reviewExecutable(reviewer, env);
+  if (executable === undefined) {
+    process.stderr.write(`${label} executable unavailable outside the repository.\n`);
+    reportUnavailableReviewer(options);
+  }
+  return executable;
+}
+
+/** Run one reviewer subprocess under diagnostics capture and map its exit status. */
+export async function executeReviewerProcess(
+  reviewer: ReviewerName,
+  executable: string,
+  args: string[],
+  options: {
+    readonly input: string;
+    readonly cwd: string;
+    readonly env: ReviewerEnv;
+    readonly timeoutMs: number;
+  },
+): Promise<{
+  readonly result: ReviewerResult & { readonly stderrTail: string };
+  readonly exitCode: number;
+}> {
+  const result = await withReviewDiagnostics(reviewer, (fd) =>
+    spawnReviewer(executable, args, {
+      stderr: fd,
+      input: options.input,
+      maxBuffer: MAX_BUFFER_BYTES,
+      timeoutMs: options.timeoutMs,
+      cwd: options.cwd,
+      env: options.env,
+    }),
+  );
+  return { result, exitCode: spawnExitCode(reviewer, result) };
+}
+
+/** One reviewer-CLI run: its exit code, review text, and optional failure/model metadata. */
+export interface ReviewAttempt {
   readonly exitCode: number;
   readonly review: string;
+  readonly failureReason?: ReviewFailureReason;
+  readonly actualModel?: string | null;
+  readonly usage?: ReviewUsage;
+  readonly costUsd?: number;
 }
 
 /**
@@ -51,6 +142,14 @@ interface ReviewAttempt {
  * broken.
  */
 export const MAX_REVIEW_ATTEMPTS = 2;
+
+function attemptMetadata(attempt: ReviewAttempt): ReviewAttemptMetadata {
+  return {
+    actualModel: attempt.actualModel ?? null,
+    ...(attempt.usage ? { usage: attempt.usage } : {}),
+    ...(attempt.costUsd !== undefined ? { costUsd: attempt.costUsd } : {}),
+  };
+}
 
 /**
  * Run a reviewer up to `MAX_REVIEW_ATTEMPTS` times, relay the review it
@@ -73,29 +172,49 @@ export async function relayReviewWithRetry(
   command: string,
   runAttempt: () => ReviewAttempt | Promise<ReviewAttempt>,
   onOutcome?: (outcome: ReviewOutcome) => void,
+  onAttempt?: ReviewSpawnOptions["onAttempt"],
 ): Promise<number> {
-  let last: ReviewAttempt = { exitCode: 1, review: "" };
+  let last: ReviewAttempt = { exitCode: 1, review: "", failureReason: "reviewer-exit" };
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt += 1) {
+    const started = performance.now();
     last = await runAttempt();
+    const durationMs = Math.max(0, Math.round(performance.now() - started));
+    const meta = attemptMetadata(last);
     if (last.exitCode !== 0) {
+      const outcome: ReviewOutcome = {
+        status: "failed",
+        reason: last.failureReason ?? "reviewer-exit",
+      };
+      onAttempt?.({ durationMs, outcome }, meta);
       writeSync(1, last.review);
-      onOutcome?.({ status: "failed", exitCode: last.exitCode });
+      onOutcome?.(outcome);
       return last.exitCode;
     }
     const verdict = extractReviewVerdict(last.review);
     if (verdict !== null) {
+      const outcome: ReviewOutcome = { status: "reviewed", verdict };
+      onAttempt?.({ durationMs, outcome }, meta);
       writeSync(1, last.review);
-      onOutcome?.({ status: "reviewed", verdict });
+      onOutcome?.(outcome);
       return 0;
     }
+    const outcome: ReviewOutcome = { status: "failed", reason: "degenerate-output" };
+    onAttempt?.({ durationMs, outcome }, meta);
     const problem =
       reviewOutputProblem(last.review) ??
       "the reviewer did not emit a valid verdict";
     process.stderr.write(
       `${command} exited 0 but produced no usable review (attempt ${attempt}/${MAX_REVIEW_ATTEMPTS}): ${problem}\n`,
     );
+    if (currentReviewInterruptSignal() !== null) {
+      const interrupted: ReviewOutcome = { status: "failed", reason: "interrupted" };
+      writeSync(1, last.review);
+      onOutcome?.(interrupted);
+      return 1;
+    }
   }
+  const exhausted: ReviewOutcome = { status: "failed", reason: "degenerate-output" };
   writeSync(1, last.review);
-  onOutcome?.({ status: "failed", exitCode: 1 });
+  onOutcome?.(exhausted);
   return 1;
 }

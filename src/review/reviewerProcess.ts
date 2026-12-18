@@ -1,7 +1,9 @@
 import { type ChildProcess, spawn } from "node:child_process";
 
 import { FORWARDED_SIGNALS } from "../commands/run";
-import type { ReviewerEnv } from "./runReview";
+
+/** The environment a spawned reviewer runs with; it replaces, not extends. */
+export type ReviewerEnv = Record<string, string | undefined>;
 
 /** How long a reviewer asked to stop may take before it is killed. */
 export const STOP_GRACE_MS = 5000;
@@ -14,6 +16,7 @@ export interface ReviewerResult {
   readonly signal: NodeJS.Signals | null;
   readonly stdout: string;
   readonly error?: Error;
+  readonly interrupted?: boolean;
 }
 
 /** A started reviewer, as the interruption handler sees it. */
@@ -25,6 +28,11 @@ interface ReviewScope {
 }
 
 let scope: ReviewScope | null = null;
+
+/** Signal that interrupted the active `withReviewInterrupts` scope, if any. */
+export function currentReviewInterruptSignal(): NodeJS.Signals | null {
+  return scope?.signal ?? null;
+}
 
 /** Signal handlers run only between tasks; let one that is already pending run first. */
 const handlePendingSignals = () => new Promise(resolve => setImmediate(resolve));
@@ -97,7 +105,13 @@ export async function spawnReviewer(
   const owner = scope;
   if (owner) await handlePendingSignals();
   if (owner?.signal) {
-    return { status: null, signal: null, stdout: "", error: new Error(`review interrupted by ${owner.signal}`) };
+    return {
+      status: null,
+      signal: null,
+      stdout: "",
+      interrupted: true,
+      error: Object.assign(new Error(`review interrupted by ${owner.signal}`), { code: "EINTR" }),
+    };
   }
   let child: ChildProcess;
   try {
@@ -153,7 +167,13 @@ export async function spawnReviewer(
       clearTimeout(grace);
       child.stdout?.destroy();
     }
-    return { status: exit.status, signal: exit.signal, stdout: Buffer.concat(chunks).toString("utf8"), ...(error ? { error } : {}) };
+    return {
+      status: exit.status,
+      signal: exit.signal,
+      stdout: Buffer.concat(chunks).toString("utf8"),
+      ...(error ? { error } : {}),
+      ...(owner?.signal ? { interrupted: true } : {}),
+    };
   } finally {
     clearTimeout(timer);
     clearInterval(escalation);
