@@ -223,11 +223,11 @@ describe("resolveAgyActualModel", () => {
   const settings = path.join(settingsDir, "settings.json");
   afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-  test("prefers the stream's report, and takes the settings default only when agy ran a turn", () => {
+  test("prefers the stream's report, and takes the settings default only after a SUCCESS result", () => {
     expect(resolveAgyActualModel({ actualModel: "gemini-4-neon-low", status: "SUCCESS" }, "Gemini 4 Neon (XHigh)")).toBe("gemini-4-neon-low");
     expect(resolveAgyActualModel({ actualModel: null, status: "SUCCESS" }, "Gemini 4 Neon (XHigh)")).toBe("Gemini 4 Neon (XHigh)");
-    expect(resolveAgyActualModel({ actualModel: null, status: "ERROR" }, "Gemini 4 Neon (XHigh)")).toBe("Gemini 4 Neon (XHigh)");
-    // No result event: agy may have stopped before choosing a model.
+    // An error result or no result event: agy may have stopped before choosing a model.
+    expect(resolveAgyActualModel({ actualModel: null, status: "ERROR" }, "Gemini 4 Neon (XHigh)")).toBeNull();
     expect(resolveAgyActualModel({ actualModel: null, status: null }, "Gemini 4 Neon (XHigh)")).toBeNull();
     // With --model the caller passes no default: an unconfirmed requested model is not assumed.
     expect(resolveAgyActualModel({ actualModel: null, status: "SUCCESS" }, null)).toBeNull();

@@ -203,16 +203,16 @@ export function readAgyDefaultModel(env: ReviewerEnv): string | null {
 /**
  * The model an agy review ran: the stream's own report (`init.model`, present
  * when `--model` is passed), else the settings default read before the run
- * (null when `--model` was passed), but only when a terminal `result` event
- * shows agy actually ran a turn. A requested model the stream does not
- * confirm, or a run that ended before agy chose a model, stays unrecorded.
+ * (null when `--model` was passed), but only when a `SUCCESS` result shows
+ * agy ran a turn. A requested model the stream does not confirm, or a run that
+ * failed or ended before agy chose a model, stays unrecorded.
  */
 export function resolveAgyActualModel(
   stream: { readonly actualModel: string | null; readonly status: string | null },
   settingsDefault: string | null,
 ): string | null {
   if (stream.actualModel !== null) return stream.actualModel;
-  return stream.status !== null ? settingsDefault : null;
+  return stream.status === "SUCCESS" ? settingsDefault : null;
 }
 
 /**

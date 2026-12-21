@@ -359,12 +359,11 @@ test("a listing without --since stops at the limit or at GitHub's cap and report
   expect(listCompletedRuns("o/r", {}, { limit: 40, now }, fakeListing(all.slice(0, 40)).read).complete).toBe(true);
 });
 
-test("--json exports one workflow's runs and reads a re-run's own attempt and, when asked, job logs", () => {
+test("--json exports one workflow's runs, reads each listed attempt's own jobs and, when asked, job logs", () => {
   const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, status: "completed", event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
   const f = githubFixture({
     exportPages: { 1: { total: 2, runs: [listed(11), listed(12, 2, "failure")] } },
-    jobs: { 11: [{ ...job(1, "Lint", 1, 4), createdAt: at(0) }, job(2, "CI gate", 4, 5)] },
-    attempts: { "12/attempts/2": [job(3, "Lint", 1, 2, "failure"), job(4, "Docs", 0, 0, "skipped")] },
+    attempts: { "11/attempts/1": [{ ...job(1, "Lint", 1, 4), createdAt: at(0) }, job(2, "CI gate", 4, 5)], "12/attempts/2": [job(3, "Lint", 1, 2, "failure"), job(4, "Docs", 0, 0, "skipped")] },
     log,
   });
   const result = f.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--limit", "5", "--turbo-cache"]);
@@ -380,14 +379,14 @@ test("--json exports one workflow's runs and reads a re-run's own attempt and, w
   const reads = f.calls().flat().filter(arg => /\/(jobs|logs)\b/.test(arg));
   // Every run's jobs are read before any log, and skipped jobs' logs are never read.
   expect(reads).toEqual([
-    "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100", "repos/o/r/actions/runs/11/jobs?per_page=100",
+    "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100", "repos/o/r/actions/runs/11/attempts/1/jobs?per_page=100",
     "repos/o/r/actions/jobs/3/logs", "repos/o/r/actions/jobs/1/logs", "repos/o/r/actions/jobs/2/logs",
   ]);
 }, 20_000);
 
 test("--json counts an expired log as null but stops on any other log failure, and checks --gate before reading logs", () => {
   const listed = { id: 11, status: "completed", event: "push", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(10) };
-  const state = { exportPages: { 1: { total: 1, runs: [listed] } }, jobs: { 11: [job(1, "Lint", 1, 4), job(2, "CI gate", 4, 5)] }, log, logErrors: { 1: "gh: Not Found (HTTP 404)" } };
+  const state = { exportPages: { 1: { total: 1, runs: [listed] } }, attempts: { "11/attempts/1": [job(1, "Lint", 1, 4), job(2, "CI gate", 4, 5)] }, log, logErrors: { 1: "gh: Not Found (HTTP 404)" } };
   const expired = githubFixture(state).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
   expect(expired.status).toBe(0);
   expect(JSON.parse(expired.stdout).runs[0].jobs.map((item: { turbo: unknown }) => item.turbo)).toEqual([null, { hit: 2, miss: 1, bypass: 0 }]);

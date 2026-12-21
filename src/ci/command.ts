@@ -163,10 +163,12 @@ function jobTurbo(repo: string, jobId: number): TurboCounts | null {
   return turboCounts(parseJobLog(text));
 }
 
-/** One attempt's jobs: a re-run reads its own attempt, so jobs carried over from earlier attempts keep their own timestamps out. */
+/**
+ * The listed attempt's jobs, always by attempt number: jobs carried over from earlier attempts keep
+ * their timestamps out, and a re-run started during a long backfill cannot swap its jobs in.
+ */
 function attemptJobs(repo: string, run: ListedRun): ExportJobInput[] {
-  const route = run.attempt > 1 ? `repos/${repo}/actions/runs/${run.id}/attempts/${run.attempt}/jobs` : `repos/${repo}/actions/runs/${run.id}/jobs`;
-  return runRead("gh", ["api", "--paginate", `${route}?per_page=100`, "--jq", `.jobs[] | {${JOB_FIELDS}, createdAt: .created_at}`])
+  return runRead("gh", ["api", "--paginate", `repos/${repo}/actions/runs/${run.id}/attempts/${run.attempt}/jobs?per_page=100`, "--jq", `.jobs[] | {${JOB_FIELDS}, createdAt: .created_at}`])
     .split("\n").filter(Boolean).map(line => JSON.parse(line) as ExportJobInput);
 }
 

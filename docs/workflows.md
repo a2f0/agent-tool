@@ -1113,7 +1113,7 @@ An example, from a real run with its job list cut to one job:
   `startLagMs` to the first job's start; `lastToFinish` is the lane that
   finished last among the jobs the gate waited for, by the summary's rule.
   All three are `null` when no job ran or the named gate job is missing. A
-  re-run (`attempt` above 1) lists only its own attempt's jobs.
+  run lists only the jobs of its listed attempt.
 - `jobs` are in start order. `durationMs` is `null` for a job that did not run
   (skipped, or missing a timestamp); `queueMs` is the time from the job's
   creation to its start, `null` when either is missing.
