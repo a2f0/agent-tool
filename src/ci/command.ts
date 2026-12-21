@@ -15,8 +15,8 @@ job's duration, how often it took at least --threshold minutes (default 2),
 and how long it waited to start. --run lists one run's jobs and their steps
 of at least --min-seconds (default 10). --job reads one job's log: Turbo task
 cache results and Bun test files ranked by summed case time (--top, default 25).
---json exports every completed run of one workflow, any conclusion and attempt,
-with its jobs' durations and queue times, plus p50/p90 wall clock over the
+--json exports every completed run of one workflow, any conclusion, as of its
+latest attempt, with its jobs' durations and queue times, plus p50/p90 wall clock over the
 successful first attempts (schemaVersion 1; docs/workflows.md lists the
 fields). --since reads every run created on or after a UTC date (--limit,
 default 20000); without it the latest --limit runs (default 100, at most 1000).
@@ -144,8 +144,8 @@ export function listCompletedRuns(
   return { runs, complete };
 }
 
-/** How long the export waits for GitHub's rate limit to reset, and how often per call. Mutable for tests. */
-export const RATE_LIMIT_WAIT = { maxWaitMs: 3_700_000, attempts: 3, now: () => Date.now() };
+/** How long the export waits for GitHub's rate limit to reset, how often per call, and the pause for a secondary limit. */
+const RATE_LIMIT_WAIT = { maxWaitMs: 3_700_000, attempts: 3, secondaryWaitMs: 60_000 };
 
 const failureText = (failure: unknown): string => {
   const stderr: unknown = typeof failure === "object" && failure !== null ? Reflect.get(failure, "stderr") : undefined;
@@ -155,7 +155,8 @@ const failureText = (failure: unknown): string => {
 /**
  * `runRead` for the export's many reads: when GitHub reports a rate limit, wait until the core limit
  * resets (as `gh api rate_limit` reports it, at most `maxWaitMs`) and read again, so a long backfill
- * pauses instead of discarding what it read. Every other failure is thrown as before.
+ * pauses instead of discarding what it read. When the core limit is not exhausted (a secondary limit),
+ * wait `secondaryWaitMs` per attempt so far instead. Every other failure is thrown as before.
  */
 export function readWaitingOnRateLimit(args: string[]): string {
   for (let attempt = 1; ; attempt++) {
@@ -163,8 +164,9 @@ export function readWaitingOnRateLimit(args: string[]): string {
       return runRead("gh", args);
     } catch (error) {
       if (attempt >= RATE_LIMIT_WAIT.attempts || !/rate limit/i.test(failureText(error))) throw error;
-      const reset = Number(runRead("gh", ["api", "rate_limit", "--jq", ".resources.core.reset"])) * 1000;
-      const waitMs = Math.max(1000, Math.min(RATE_LIMIT_WAIT.maxWaitMs, (Number.isFinite(reset) ? reset : 0) - RATE_LIMIT_WAIT.now() + 1000));
+      const core = JSON.parse(runRead("gh", ["api", "rate_limit", "--jq", "{remaining: .resources.core.remaining, reset: .resources.core.reset}"])) as { remaining?: unknown; reset?: unknown };
+      const untilReset = typeof core.reset === "number" ? core.reset * 1000 - Date.now() + 1000 : 0;
+      const waitMs = core.remaining === 0 && untilReset > 0 ? Math.min(RATE_LIMIT_WAIT.maxWaitMs, untilReset) : RATE_LIMIT_WAIT.secondaryWaitMs * attempt;
       writeSync(2, `ci timings: GitHub rate limit reached; waiting ${Math.ceil(waitMs / 1000)}s for it to reset.\n`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
     }

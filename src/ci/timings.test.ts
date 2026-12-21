@@ -159,7 +159,7 @@ else if (/\\/actions\\/runs\\/\\d+\\/attempts\\/\\d+\\/jobs/.test(target)) for (
 else if (/\\/actions\\/runs\\/\\d+\\/jobs/.test(target)) for (const job of s.jobs[target.match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+$/.test(target)) say({ createdAt: s.createdAt });
 else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) { const id = target.match(/jobs\\/(\\d+)\\/logs/)[1], marker = process.env.API_STATE + ".limited-" + id; if (s.rateLimitedOnce === Number(id) && !existsSync(marker)) { writeFileSync(marker, ""); console.error("gh: API rate limit exceeded for user ID 1. (HTTP 403)"); process.exit(1); } const failure = s.logErrors?.[id]; if (failure) { console.error(failure); process.exit(1); } process.stdout.write(s.log); }
-else if (a[1] === "rate_limit") say(Math.floor(Date.now() / 1000));
+else if (a[1] === "rate_limit") say({ remaining: 0, reset: Math.floor(Date.now() / 1000) + 1 });
 else { console.error("unexpected gh call " + a.join(" ")); process.exit(1); }
 `);
   chmodSync(path.join(bin, "gh"), 0o755);

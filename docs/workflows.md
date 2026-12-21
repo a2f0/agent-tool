@@ -1042,9 +1042,10 @@ runs that start or finish while it pages cannot shift a page. Reads are
 serial: one listing read per 100 runs (plus a few per crowded window), then one
 jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
 about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. When
-GitHub reports a rate limit, the export waits for the reset time
-`gh api rate_limit` gives (at most about an hour, three times per read) and
-reads again. A `--gate` that names no job that ran in any run exits 1 after the
+GitHub reports a rate limit, the export waits for the core limit's reset time
+from `gh api rate_limit` (at most about an hour), or a minute per attempt when
+the core limit is not exhausted (a secondary limit), and reads again, up to
+three times per read. A `--gate` that names no job that ran in any run exits 1 after the
 jobs reads. `--turbo-cache` then reads the log of every job that ran, one more
 read per job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
 no longer serves (HTTP 404 or 410) counts as `null`, and any other failure

@@ -244,7 +244,11 @@ describe("resolveAgyActualModel", () => {
     }
     rmSync(settings);
     expect(readAgyDefaultModel({ HOME: home })).toBeNull();
-    // Only a regular file is read, never a link to one elsewhere.
+    // An oversized file is refused.
+    writeFileSync(settings, JSON.stringify({ model: "Gemini Pro", pad: "x".repeat(256 * 1024) }));
+    expect(readAgyDefaultModel({ HOME: home })).toBeNull();
+    rmSync(settings);
+    // The settings file itself must be a regular file, never a link to one elsewhere.
     const elsewhere = path.join(home, "elsewhere.json");
     writeFileSync(elsewhere, JSON.stringify({ model: "Gemini Pro" }));
     symlinkSync(elsewhere, settings);
