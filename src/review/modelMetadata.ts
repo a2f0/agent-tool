@@ -10,7 +10,9 @@ const MAX_MODEL_ID_LENGTH = 128;
  * public review-report `MODEL_PATTERN` (`/^[A-Za-z0-9._:/()[\] -]{1,120}$/`)
  * and start with a letter or digit. A name with spaces must also read as a
  * title: two to eight words, each starting with a capital letter, a digit, or
- * a bracket, so lowercase prose (`not a valid model id`) never becomes a model.
+ * a bracket. That rejects lowercase prose (`not a valid model id`) and any
+ * punctuation outside the pattern, though not prose written in title case; the
+ * names come only from agy itself or the user's own agy settings.
  * Applies only to names agy reports; `--model` and `review.agyModel` keep
  * `REVIEW_MODEL_PATTERN`.
  */

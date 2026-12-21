@@ -178,7 +178,7 @@ export function goneFromGitHub(failure: unknown): boolean {
   return /\bHTTP 4(?:04|10)\b/.test(failureText(failure));
 }
 
-/** Turbo cache counts from one job's log; null when GitHub no longer serves the log. Any other failure, such as a rate limit, stops the export. */
+/** Turbo cache counts from one job's log; null when GitHub no longer serves the log. A rate limit is waited out; any other failure stops the export. */
 function jobTurbo(repo: string, jobId: number): TurboCounts | null {
   let text: string;
   try {
