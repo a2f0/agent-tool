@@ -1071,9 +1071,9 @@ Each harness runs with its own read-only protections:
   skills, hooks, and plugins under `~/.gemini/` still load because `agy` has no
   `--safe-mode` flag, though `--settings` denies still outrank user allow rules.
   Its `actualModel` is the model the stream reports (agy 1.6 names it in the
-  `init` event only when `--model` is passed), else the requested `--model`,
-  else the `model` in `$HOME/.gemini/antigravity-cli/settings.json` that agy
-  falls back to. A reported name may be a CLI id (`gemini-4-neon-low`) or a
+  `init` event only when `--model` is passed), else, without `--model`, the
+  `model` in `$HOME/.gemini/antigravity-cli/settings.json` that agy falls back
+  to. A reported name may be a CLI id (`gemini-4-neon-low`) or a
   display name (`Gemini 3 Pro (High)`: words starting with a capital, digit, or
   bracket, within matrix's report `MODEL_PATTERN`); anything else is recorded as
   `null`. `--model` and `review.agyModel` still take ids without spaces.

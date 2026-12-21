@@ -218,10 +218,11 @@ describe("resolveAgyActualModel", () => {
   const settings = path.join(settingsDir, "settings.json");
   afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-  test("prefers the stream's report, then the requested model, then the settings default", () => {
+  test("prefers the stream's report, and reads the settings default only without --model", () => {
     writeFileSync(settings, JSON.stringify({ model: "Gemini 4 Neon (XHigh)", permissions: {} }));
     expect(resolveAgyActualModel("gemini-4-neon-low", "gemini-4-neon-high", { HOME: home })).toBe("gemini-4-neon-low");
-    expect(resolveAgyActualModel(null, "gemini-4-neon-high", { HOME: home })).toBe("gemini-4-neon-high");
+    // A requested model agy did not confirm is not assumed, and the settings default did not run.
+    expect(resolveAgyActualModel(null, "gemini-4-neon-high", { HOME: home })).toBeNull();
     expect(resolveAgyActualModel(null, null, { HOME: home })).toBe("Gemini 4 Neon (XHigh)");
     expect(resolveAgyActualModel(null, undefined, { HOME: home })).toBe("Gemini 4 Neon (XHigh)");
   });

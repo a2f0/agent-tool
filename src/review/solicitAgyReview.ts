@@ -197,8 +197,9 @@ export function readAgyDefaultModel(env: ReviewerEnv): string | null {
 
 /**
  * The model an agy review ran: the stream's own report (`init.model`, present
- * when `--model` is passed), else the requested `--model`, else the user's
- * settings default that agy falls back to without one.
+ * when `--model` is passed), else, only when no `--model` was passed, the
+ * user's settings default that agy falls back to. A requested model the stream
+ * does not confirm stays unrecorded (null), like every other reviewer's.
  */
 export function resolveAgyActualModel(
   reported: string | null,
@@ -206,8 +207,7 @@ export function resolveAgyActualModel(
   env: ReviewerEnv,
 ): string | null {
   if (reported !== null) return reported;
-  if (requested) return validModelId("agy", requested);
-  return readAgyDefaultModel(env);
+  return requested ? null : readAgyDefaultModel(env);
 }
 
 /**
