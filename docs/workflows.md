@@ -1045,6 +1045,8 @@ tasks by cache result, one more read per job; a log GitHub no longer serves
 (HTTP 404 or 410) counts as `null`, and any other failure, such as a rate
 limit, exits 1.
 
+An example, from a real run with its job list cut to one job:
+
 ```json
 {
   "schemaVersion": 1,
