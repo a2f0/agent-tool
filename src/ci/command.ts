@@ -60,11 +60,11 @@ export function listRuns(repo: string, filters: { workflow?: string; branch?: st
   return runs.slice(0, limit);
 }
 
-const EXPORT_RUN_FIELDS = "{id, event, attempt: .run_attempt, conclusion, createdAt: .created_at, startedAt: .run_started_at, updatedAt: .updated_at}";
+const EXPORT_RUN_FIELDS = "{id, status, event, attempt: .run_attempt, conclusion, createdAt: .created_at, startedAt: .run_started_at, updatedAt: .updated_at}";
 /** GitHub's list endpoint returns at most this many runs for any filtered query, whatever the page. */
 export const GITHUB_FILTERED_RESULT_CAP = 1000;
 type ListedRun = Omit<ExportRunInput, "jobs" | "turbo">;
-type RunPage = { total: number; runs: ListedRun[] };
+type RunPage = { total: number; runs: (ListedRun & { status: string })[] };
 
 /** A UTC calendar date `YYYY-MM-DD` that exists, as the epoch millisecond of its start. */
 export function parseSinceDate(value: string): number {
@@ -77,10 +77,12 @@ export function parseSinceDate(value: string): number {
 const isoSecond = (time: number) => new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /**
- * Completed runs (any conclusion), newest first. Without `since` it pages the latest runs until `limit`
- * (GitHub serves at most 1000 for a filtered query). With `since` it reads the created-date window from
- * `since` to `now`, halving any window GitHub reports more than 1000 runs for, so a 90-day backfill is
- * not cut at the cap. `complete` is false when `limit` stopped the listing first.
+ * Completed runs (any conclusion), newest first, created at or before `now`. Every query is bounded by
+ * creation time and filters by status locally, so runs that start or finish while the listing pages
+ * cannot shift a page and hide a run. Without `since` it pages the latest runs until `limit` (GitHub
+ * serves at most 1000 runs, of any status, for a filtered query). With `since` it reads the created-date
+ * window from `since` to `now`, halving any window GitHub reports more than 1000 runs for, so a 90-day
+ * backfill is not cut at the cap. `complete` is false when `limit` or the cap stopped the listing first.
  */
 export function listCompletedRuns(
   repo: string,
@@ -89,24 +91,24 @@ export function listCompletedRuns(
   read: <T>(args: string[]) => T = json,
 ): { runs: ListedRun[]; complete: boolean } {
   const base = filters.workflow ? `repos/${repo}/actions/workflows/${encodeURIComponent(filters.workflow)}/runs` : `repos/${repo}/actions/runs`;
-  const page = (created: string | undefined, number: number): RunPage => {
-    const query = new URLSearchParams({ status: "completed", per_page: "100" });
+  const page = (created: string, number: number): RunPage => {
+    const query = new URLSearchParams({ per_page: "100" });
     if (filters.branch) query.set("branch", filters.branch);
     if (filters.event) query.set("event", filters.event);
-    if (created) query.set("created", created);
+    query.set("created", created);
     query.set("page", String(number));
     const result = read<RunPage>(["api", `${base}?${query}`, "--jq", `{total: .total_count, runs: [.workflow_runs[] | ${EXPORT_RUN_FIELDS}]}`]);
     assert(result && Number.isSafeInteger(result.total) && Array.isArray(result.runs), "Could not list workflow runs.");
     return result;
   };
   const seen = new Map<number, ListedRun>();
-  let complete = true;
-  // Pages one query until it is exhausted or `limit` runs are held; false when `limit` stopped it.
-  const drain = (created: string | undefined, first: RunPage): boolean => {
+  // Pages one query until it is exhausted or `limit` runs are held; false when `limit` or the cap stopped it.
+  const drain = (created: string, first: RunPage): boolean => {
     let current = first;
     for (let number = 1; ; ) {
-      for (const run of current.runs) {
-        if (seen.size >= window.limit && !seen.has(run.id)) return false;
+      for (const { status, ...run } of current.runs) {
+        if (status !== "completed" || seen.has(run.id)) continue;
+        if (seen.size >= window.limit) return false;
         seen.set(run.id, run);
       }
       const served = Math.min(current.total, GITHUB_FILTERED_RESULT_CAP);
@@ -115,34 +117,45 @@ export function listCompletedRuns(
       current = page(created, ++number);
     }
   };
+  const now = Math.floor((window.now ?? Date.now()) / 1000) * 1000;
+  let complete: boolean;
   if (window.since === undefined) {
-    complete = drain(undefined, page(undefined, 1));
+    const created = `<=${isoSecond(now)}`;
+    complete = drain(created, page(created, 1));
   } else {
-    const now = window.now ?? Date.now();
     // Newer half first, so runs arrive newest first; whole seconds, since `created` ranges are inclusive.
     const visit = (from: number, to: number): boolean => {
       const created = `${isoSecond(from)}..${isoSecond(to)}`;
       const first = page(created, 1);
-      if (first.total > GITHUB_FILTERED_RESULT_CAP && to - from >= 2000) {
+      if (first.total > GITHUB_FILTERED_RESULT_CAP && to > from) {
         const middle = from + Math.floor((to - from) / 2000) * 1000;
         return visit(middle + 1000, to) && visit(from, middle);
       }
-      assert(first.total <= GITHUB_FILTERED_RESULT_CAP, `More than ${GITHUB_FILTERED_RESULT_CAP} runs were created at ${isoSecond(from)}; GitHub cannot list them all.`);
       return drain(created, first);
     };
-    complete = now < window.since || visit(window.since, Math.floor(now / 1000) * 1000);
+    complete = now < window.since || visit(window.since, now);
   }
   const runs = [...seen.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
   return { runs, complete };
 }
 
-/** Turbo cache counts from one job's log; null when GitHub no longer serves the log. */
+/** Whether a failed `gh api` call means the resource is gone (expired or deleted), not that the read failed. */
+export function goneFromGitHub(failure: unknown): boolean {
+  const stderr: unknown = typeof failure === "object" && failure !== null ? Reflect.get(failure, "stderr") : undefined;
+  const text = `${typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : ""}\n${failure instanceof Error ? failure.message : String(failure)}`;
+  return /\bHTTP 4(?:04|10)\b/.test(text);
+}
+
+/** Turbo cache counts from one job's log; null when GitHub no longer serves the log. Any other failure, such as a rate limit, stops the export. */
 function jobTurbo(repo: string, jobId: number): TurboCounts | null {
+  let text: string;
   try {
-    return turboCounts(parseJobLog(runRead("gh", ["api", "--allow-escape-sequences", `repos/${repo}/actions/jobs/${jobId}/logs`])));
-  } catch {
-    return null;
+    text = runRead("gh", ["api", "--allow-escape-sequences", `repos/${repo}/actions/jobs/${jobId}/logs`]);
+  } catch (error) {
+    if (goneFromGitHub(error)) return null;
+    throw error;
   }
+  return turboCounts(parseJobLog(text));
 }
 
 /** One attempt's jobs: a re-run reads its own attempt, so jobs carried over from earlier attempts keep their own timestamps out. */
@@ -158,14 +171,14 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   const count = since === undefined ? integer(args.limit, "--limit", 100, 1, GITHUB_FILTERED_RESULT_CAP) : integer(args.limit, "--limit", 20_000, 1, 20_000);
   const repo = repository().nameWithOwner;
   const listed = listCompletedRuns(repo, { workflow: args.workflow, branch: args.branch, event: args.event }, { since, limit: count });
-  const runs = listed.runs.map((run): ExportRunInput => {
-    const jobs = attemptJobs(repo, run);
-    if (!args.turboCache) return { ...run, jobs };
-    const ran = jobs.filter(job => job.conclusion !== "skipped" && job.startedAt && job.completedAt);
-    return { ...run, jobs, turbo: Object.fromEntries(ran.map(job => [job.id, jobTurbo(repo, job.id)])) };
+  const withJobs = listed.runs.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
+  // Checked before any log read, the slow part of a backfill.
+  assert(args.gate === undefined || withJobs.every(run => !run.jobs.length) || withJobs.some(run => run.jobs.some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
+  const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
+    const ran = run.jobs.filter(job => job.conclusion !== "skipped" && job.startedAt && job.completedAt);
+    return { ...run, turbo: Object.fromEntries(ran.map(job => [job.id, jobTurbo(repo, job.id)])) };
   });
   const report = exportRuns(runs, { gate: args.gate, turboCache: args.turboCache });
-  assert(args.gate === undefined || runs.every(run => !run.jobs.length) || runs.some(run => run.jobs.some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
   output({
     schemaVersion: 1,
     repo,

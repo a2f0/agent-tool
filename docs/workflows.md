@@ -1035,10 +1035,15 @@ carries its branch name. `--since YYYY-MM-DD` reads every run created on or
 after that UTC date (at most `--limit`, default and maximum 20000); GitHub
 serves at most 1000 runs per filtered query, so the listing halves any
 created-date window that holds more. Without `--since` it reads the latest
-`--limit` runs (default 100, at most 1000). Each run costs one jobs read, so a
-90-day backfill of a busy workflow takes minutes. `--turbo-cache` also reads the
-log of every job that ran and counts its Turbo tasks by cache result, one more
-read per job; a log GitHub no longer serves counts as `null`.
+`--limit` runs (default 100, at most 1000). Every listing is bounded by
+creation time (up to the second it starts) and keeps only completed runs, so
+runs that start or finish while it pages cannot shift a page. Each run costs
+one jobs read, so a 90-day backfill of a busy workflow takes minutes; a
+`--gate` that names no job in any run exits 1 after the jobs reads.
+`--turbo-cache` then reads the log of every job that ran and counts its Turbo
+tasks by cache result, one more read per job; a log GitHub no longer serves
+(HTTP 404 or 410) counts as `null`, and any other failure, such as a rate
+limit, exits 1.
 
 ```json
 {

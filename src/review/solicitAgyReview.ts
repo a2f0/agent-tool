@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../config";
@@ -185,13 +185,18 @@ export function readAgyDefaultModel(env: ReviewerEnv): string | null {
   const home = env.HOME;
   if (!home || !path.isAbsolute(home)) return null;
   const file = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+  let fd: number | undefined;
   try {
-    const stat = lstatSync(file);
+    // O_NOFOLLOW refuses a link, and the checks and the read use one descriptor, so the file cannot be swapped between them.
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > AGY_SETTINGS_MAX_BYTES) return null;
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
     return isRecord(parsed) ? validModelId("agy", parsed.model) : null;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 

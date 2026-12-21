@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { listCompletedRuns, listRuns, parseSinceDate } from "./command";
+import { goneFromGitHub, listCompletedRuns, listRuns, parseSinceDate } from "./command";
 import { executedJobs, type ExportRunInput, exportRuns, lane, measureRun, parseJobLog, quantile, runSteps, summarizeRuns, type TimedJob, type TimedRun, turboCounts } from "./timings";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
@@ -153,12 +153,12 @@ const a = process.argv.slice(2), s = JSON.parse(readFileSync(process.env.API_STA
 appendFileSync(process.env.API_STATE + ".calls", JSON.stringify(a) + "\\n");
 const say = value => console.log(JSON.stringify(value)), target = a.find(arg => arg.startsWith("repos/")) ?? "";
 if (a[0] === "repo") say({ nameWithOwner: "o/r", defaultBranchRef: { name: "main" }, url: "https://github.com/o/r", sshUrl: "git@github.com:o/r.git" });
-else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?.*status=completed/.test(target)) say(s.exportPages[new URLSearchParams(target.split("?")[1]).get("page")] ?? { total: 0, runs: [] });
+else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?.*created=/.test(target)) say(s.exportPages[new URLSearchParams(target.split("?")[1]).get("page")] ?? { total: 0, runs: [] });
 else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?/.test(target)) say(s.pages[new URLSearchParams(target.split("?")[1]).get("page")] ?? []);
 else if (/\\/actions\\/runs\\/\\d+\\/attempts\\/\\d+\\/jobs/.test(target)) for (const job of s.attempts[target.match(/runs\\/(\\d+\\/attempts\\/\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+\\/jobs/.test(target)) for (const job of s.jobs[target.match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+$/.test(target)) say({ createdAt: s.createdAt });
-else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) process.stdout.write(s.log);
+else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) { const failure = s.logErrors?.[target.match(/jobs\\/(\\d+)\\/logs/)[1]]; if (failure) { console.error(failure); process.exit(1); } process.stdout.write(s.log); }
 else { console.error("unexpected gh call " + a.join(" ")); process.exit(1); }
 `);
   chmodSync(path.join(bin, "gh"), 0o755);
@@ -289,10 +289,10 @@ test("--since takes a real UTC date", () => {
   for (const value of ["2026-02-30", "2026-9-22", "2026-09-22T00:00:00Z", "yesterday"]) expect(() => parseSinceDate(value), value).toThrow("--since must be a date");
 });
 
-type Listed = { id: number; event: string; attempt: number; conclusion: string; createdAt: string; startedAt: string; updatedAt: string };
-const listedRun = (id: number, time: number): Listed => {
+type Listed = { id: number; status: string; event: string; attempt: number; conclusion: string | null; createdAt: string; startedAt: string; updatedAt: string };
+const listedRun = (id: number, time: number, status = "completed"): Listed => {
   const iso = new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
-  return { id, event: "push", attempt: 1, conclusion: "success", createdAt: iso, startedAt: iso, updatedAt: iso };
+  return { id, status, event: "push", attempt: 1, conclusion: status === "completed" ? "success" : null, createdAt: iso, startedAt: iso, updatedAt: iso };
 };
 
 /** A fake GitHub run listing over `all` that, like GitHub, serves at most 1000 runs of a filtered query. */
@@ -301,8 +301,8 @@ function fakeListing(all: Listed[]) {
   const read = <T,>(args: string[]): T => {
     urls.push(args[1]!);
     const query = new URLSearchParams(args[1]!.split("?")[1]);
-    const created = query.get("created");
-    const [from, to] = created ? created.split("..").map(Date.parse) : [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY];
+    const created = query.get("created")!;
+    const [from, to] = created.startsWith("<=") ? [Number.NEGATIVE_INFINITY, Date.parse(created.slice(2))] : created.split("..").map(Date.parse);
     const matching = all.filter(item => Date.parse(item.createdAt) >= from! && Date.parse(item.createdAt) <= to!).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
     const page = Number(query.get("page"));
     const served = matching.slice(0, 1000);
@@ -316,6 +316,8 @@ test("a --since listing halves windows past GitHub's 1000-run cap and keeps ever
   // 2500 runs a minute apart, plus two in the same second as a window edge.
   const all = Array.from({ length: 2500 }, (_, index) => listedRun(index + 1, start + index * 60_000));
   all.push(listedRun(9001, start + 1250 * 60_000), listedRun(9002, start));
+  // Runs still in progress are listed by GitHub but left out, and so are runs created after now.
+  all.push(listedRun(9003, start + 2400 * 60_000, "in_progress"), listedRun(9004, start + 2700 * 60_000));
   const now = start + 2600 * 60_000;
   const { read, urls } = fakeListing(all);
   const listed = listCompletedRuns("o/r", { workflow: "ci.yml", event: "push" }, { since: start, now, limit: 20_000 }, read);
@@ -324,7 +326,7 @@ test("a --since listing halves windows past GitHub's 1000-run cap and keeps ever
   expect(new Set(listed.runs.map(item => item.id)).size).toBe(2502);
   const times = listed.runs.map(item => item.createdAt);
   expect(times.every((value, index) => index === 0 || times[index - 1]! >= value)).toBe(true);
-  expect(urls[0]).toBe(`repos/o/r/actions/workflows/ci.yml/runs?status=completed&per_page=100&event=push&created=2026-09-22T00%3A00%3A00Z..${encodeURIComponent(new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"))}&page=1`);
+  expect(urls[0]).toBe(`repos/o/r/actions/workflows/ci.yml/runs?per_page=100&event=push&created=2026-09-22T00%3A00%3A00Z..${encodeURIComponent(new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"))}&page=1`);
   // A limit stops the listing early, newest first, and says so.
   const limited = listCompletedRuns("o/r", { workflow: "ci.yml" }, { since: start, now, limit: 150 }, fakeListing(all).read);
   expect(limited.complete).toBe(false);
@@ -336,16 +338,23 @@ test("a --since listing halves windows past GitHub's 1000-run cap and keeps ever
 test("a listing without --since stops at the limit or at GitHub's cap and reports whether it saw every run", () => {
   const start = Date.UTC(2026, 8, 22);
   const all = Array.from({ length: 1200 }, (_, index) => listedRun(index + 1, start + index * 60_000));
-  const capped = listCompletedRuns("o/r", {}, { limit: 1000 }, fakeListing(all).read);
+  const now = start + 1300 * 60_000;
+  const capped = listCompletedRuns("o/r", {}, { limit: 1000, now }, fakeListing(all).read);
   expect(capped).toMatchObject({ complete: false });
   expect(capped.runs).toHaveLength(1000);
-  const few = fakeListing(all.slice(0, 40));
-  expect(listCompletedRuns("o/r", { branch: "main" }, { limit: 100 }, few.read).complete).toBe(true);
-  expect(few.urls).toEqual(["repos/o/r/actions/runs?status=completed&per_page=100&branch=main&page=1"]);
+  const few = fakeListing([...all.slice(0, 40), listedRun(5000, start + 50 * 60_000, "queued")]);
+  const listed = listCompletedRuns("o/r", { branch: "main" }, { limit: 100, now }, few.read);
+  expect(listed).toMatchObject({ complete: true });
+  expect(listed.runs).toHaveLength(40);
+  expect(listed.runs[0]).toEqual({ id: 40, event: "push", attempt: 1, conclusion: "success", createdAt: all[39]!.createdAt, startedAt: all[39]!.createdAt, updatedAt: all[39]!.updatedAt });
+  // Bounded by creation time, so a run that starts while the listing pages cannot shift a page.
+  expect(few.urls).toEqual([`repos/o/r/actions/runs?per_page=100&branch=main&created=${encodeURIComponent(`<=${new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z")}`)}&page=1`]);
+  // A limit reached exactly on the last run still reports a complete listing.
+  expect(listCompletedRuns("o/r", {}, { limit: 40, now }, fakeListing(all.slice(0, 40)).read).complete).toBe(true);
 });
 
 test("--json exports one workflow's runs and reads a re-run's own attempt and, when asked, job logs", () => {
-  const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
+  const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, status: "completed", event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
   const f = githubFixture({
     exportPages: { 1: { total: 2, runs: [listed(11), listed(12, 2, "failure")] } },
     jobs: { 11: [{ ...job(1, "Lint", 1, 4), createdAt: at(0) }, job(2, "CI gate", 4, 5)] },
@@ -363,12 +372,37 @@ test("--json exports one workflow's runs and reads a re-run's own attempt and, w
   expect(report.runs.map((item: { id: number }) => item.id)).toEqual([12, 11]);
   expect(report.runs[1].jobs[0]).toEqual({ id: 1, name: "Lint", lane: "Lint", conclusion: "success", startedAt: at(1), completedAt: at(4), durationMs: 180_000, queueMs: 60_000, turbo: { hit: 2, miss: 1, bypass: 0 } });
   const reads = f.calls().flat().filter(arg => /\/(jobs|logs)\b/.test(arg));
-  // Skipped jobs' logs are never read.
+  // Every run's jobs are read before any log, and skipped jobs' logs are never read.
   expect(reads).toEqual([
-    "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100", "repos/o/r/actions/jobs/3/logs",
-    "repos/o/r/actions/runs/11/jobs?per_page=100", "repos/o/r/actions/jobs/1/logs", "repos/o/r/actions/jobs/2/logs",
+    "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100", "repos/o/r/actions/runs/11/jobs?per_page=100",
+    "repos/o/r/actions/jobs/3/logs", "repos/o/r/actions/jobs/1/logs", "repos/o/r/actions/jobs/2/logs",
   ]);
 }, 20_000);
+
+test("--json counts an expired log as null but stops on any other log failure, and checks --gate before reading logs", () => {
+  const listed = { id: 11, status: "completed", event: "push", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(10) };
+  const state = { exportPages: { 1: { total: 1, runs: [listed] } }, jobs: { 11: [job(1, "Lint", 1, 4), job(2, "CI gate", 4, 5)] }, log, logErrors: { 1: "gh: Not Found (HTTP 404)" } };
+  const expired = githubFixture(state).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(expired.status).toBe(0);
+  expect(JSON.parse(expired.stdout).runs[0].jobs.map((item: { turbo: unknown }) => item.turbo)).toEqual([null, { hit: 2, miss: 1, bypass: 0 }]);
+  const limited = githubFixture({ ...state, logErrors: { 2: "gh: API rate limit exceeded for user ID 1. (HTTP 403)" } }).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(limited.status).toBe(1);
+  expect(limited.stderr).toContain("rate limit");
+  expect(limited.stdout).toBe("");
+  const typo = githubFixture(state);
+  const wrongGate = typo.timings(["--json", "--workflow", "ci.yml", "--gate", "CI Gate", "--turbo-cache"]);
+  expect(wrongGate.status).toBe(1);
+  expect(wrongGate.stderr).toContain("No run had a job named 'CI Gate'");
+  expect(typo.calls().flat().some(arg => arg.endsWith("/logs"))).toBe(false);
+}, 20_000);
+
+test("only a 404 or 410 from GitHub means a resource is gone", () => {
+  expect(goneFromGitHub(Object.assign(new Error("Command failed"), { stderr: "gh: Not Found (HTTP 404)\n" }))).toBe(true);
+  expect(goneFromGitHub(Object.assign(new Error("Command failed"), { stderr: Buffer.from("gh: Gone (HTTP 410)") }))).toBe(true);
+  expect(goneFromGitHub(new Error("gh: API rate limit exceeded (HTTP 403)"))).toBe(false);
+  expect(goneFromGitHub(new Error("gh: Server Error (HTTP 500)"))).toBe(false);
+  expect(goneFromGitHub("HTTP 4040")).toBe(false);
+});
 
 test("--json refuses other modes' options and a missing workflow before calling GitHub", () => {
   const f = githubFixture({});
