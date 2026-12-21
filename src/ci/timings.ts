@@ -58,6 +58,36 @@ export interface TimingSummary {
   jobs: JobStats[];
 }
 
+type ExecutedJob = TimedJob & { startedAt: string; completedAt: string };
+
+/** One run's critical path, or why it has none: no job executed, or the named gate job is missing. */
+export type RunMeasure =
+  | { status: "noJobs" }
+  | { status: "missingGate" }
+  | { status: "measured"; end: string; firstStart: string; work: ExecutedJob[]; finisher: ExecutedJob | undefined };
+
+/**
+ * Where one run's wall clock ends and which job finished last among the jobs that held it. A gate job,
+ * when named, ends the wall clock. A gate that `needs` its jobs starts after they end, so jobs that ended
+ * after it started (optional lanes, post-gate deploys) did not hold it. A gate that polls starts early:
+ * when most jobs ended after it started, it is taken to poll, and the jobs that ended before it did are
+ * the ones it waited for.
+ */
+export function measureRun(run: Pick<TimedRun, "jobs">, gateName?: string): RunMeasure {
+  const jobs = executedJobs(run.jobs);
+  if (!jobs.length) return { status: "noJobs" };
+  const gate = gateName === undefined ? undefined : jobs.find(job => job.name === gateName);
+  if (gateName !== undefined && !gate) return { status: "missingGate" };
+  const work = jobs.filter(job => job !== gate);
+  const end = gate?.completedAt ?? work.reduce((latest, job) => job.completedAt > latest ? job.completedAt : latest, work[0]!.completedAt);
+  const firstStart = jobs.reduce((first, job) => job.startedAt < first ? job.startedAt : first, jobs[0]!.startedAt);
+  const beforeStart = gate ? work.filter(job => job.completedAt <= gate.startedAt) : work;
+  const polls = gate !== undefined && beforeStart.length * 2 < work.length;
+  const awaited = polls ? work.filter(job => job.completedAt <= gate.completedAt) : beforeStart;
+  const finisher = awaited.reduce<ExecutedJob | undefined>((latest, job) => !latest || job.completedAt > latest.completedAt ? job : latest, undefined);
+  return { status: "measured", end, firstStart, work, finisher };
+}
+
 /**
  * Summarize successful runs of one workflow. A gate job, when named, ends the wall clock; `lastToFinish`
  * then counts only jobs that finished before the gate started, which are the ones it waited for. When
@@ -70,23 +100,12 @@ export function summarizeRuns(runs: TimedRun[], options: { gate?: string; thresh
   const perJob = new Map<string, { durations: number[]; lags: number[] }>();
   for (const run of runs) {
     if (run.attempt > 1) { excluded.reruns++; continue; }
-    const jobs = executedJobs(run.jobs);
-    if (!jobs.length) { excluded.noJobs++; continue; }
-    const gate = options.gate === undefined ? undefined : jobs.find(job => job.name === options.gate);
-    if (options.gate !== undefined && !gate) { excluded.missingGate++; continue; }
-    const work = jobs.filter(job => job !== gate);
-    const end = gate?.completedAt ?? work.reduce((latest, job) => job.completedAt > latest ? job.completedAt : latest, work[0]!.completedAt);
-    walls.push(minutesBetween(run.createdAt, end));
-    firstLags.push(Math.max(0, minutesBetween(run.createdAt, jobs.reduce((first, job) => job.startedAt < first ? job.startedAt : first, jobs[0]!.startedAt)) * 60));
-    // A gate that `needs` its jobs starts after they end, so jobs that ended after it started (optional
-    // lanes, post-gate deploys) did not hold it. A gate that polls starts early: when most jobs ended after
-    // it started, it is taken to poll, and the jobs that ended before it did are the ones it waited for.
-    const beforeStart = gate ? work.filter(job => job.completedAt <= gate.startedAt) : work;
-    const polls = gate !== undefined && beforeStart.length * 2 < work.length;
-    const awaited = polls ? work.filter(job => job.completedAt <= gate.completedAt) : beforeStart;
-    const finisher = awaited.reduce<(typeof work)[number] | undefined>((latest, job) => !latest || job.completedAt > latest.completedAt ? job : latest, undefined);
-    if (finisher) last.set(lane(finisher.name), (last.get(lane(finisher.name)) ?? 0) + 1);
-    for (const job of work) {
+    const measured = measureRun(run, options.gate);
+    if (measured.status !== "measured") { excluded[measured.status]++; continue; }
+    walls.push(minutesBetween(run.createdAt, measured.end));
+    firstLags.push(Math.max(0, minutesBetween(run.createdAt, measured.firstStart) * 60));
+    if (measured.finisher) last.set(lane(measured.finisher.name), (last.get(lane(measured.finisher.name)) ?? 0) + 1);
+    for (const job of measured.work) {
       const entry = perJob.get(job.name) ?? { durations: [], lags: [] };
       entry.durations.push(minutesBetween(job.startedAt, job.completedAt));
       entry.lags.push(Math.max(0, minutesBetween(run.createdAt, job.startedAt) * 60));
@@ -182,5 +201,142 @@ export function parseJobLog(text: string): LogTimings {
     tasks,
     files: [...files.values()].map(file => ({ ...file, seconds: round(file.seconds) })).sort((a, b) => b.seconds - a.seconds || a.file.localeCompare(b.file)),
     casesWithoutDuration,
+  };
+}
+
+/** Turbo task cache results counted from one job log, or summed over several. */
+export interface TurboCounts { hit: number; miss: number; bypass: number }
+
+/** Count a parsed job log's Turbo tasks by cache result. */
+export function turboCounts(log: Pick<LogTimings, "tasks">): TurboCounts {
+  const counts: TurboCounts = { hit: 0, miss: 0, bypass: 0 };
+  for (const task of log.tasks) counts[task.cache]++;
+  return counts;
+}
+
+const addTurbo = (total: TurboCounts | null, next: TurboCounts | null | undefined): TurboCounts | null =>
+  next ? { hit: (total?.hit ?? 0) + next.hit, miss: (total?.miss ?? 0) + next.miss, bypass: (total?.bypass ?? 0) + next.bypass } : total;
+
+/** A job as GitHub lists it for the export, with the time it was queued. */
+export interface ExportJobInput extends TimedJob { createdAt?: string | null }
+/** A completed run as GitHub lists it, any conclusion, with its attempt's jobs and, when read, each job's Turbo counts by job id. */
+export interface ExportRunInput {
+  id: number; event: string; attempt: number; conclusion: string | null;
+  createdAt: string; startedAt: string | null; updatedAt: string | null;
+  jobs: ExportJobInput[];
+  turbo?: Record<number, TurboCounts | null>;
+}
+
+/** One job in `ci timings --json`. */
+export interface CiTimingsJob {
+  id: number; name: string; lane: string; conclusion: string | null;
+  startedAt: string | null; completedAt: string | null;
+  /** completedAt - startedAt; null unless the job ran (not skipped, both timestamps). */
+  durationMs: number | null;
+  /** startedAt - the job's creation: time spent waiting for a runner; null when either is missing. */
+  queueMs: number | null;
+  /** Present only with --turbo-cache: null when the job did not run or its log could not be read. */
+  turbo?: TurboCounts | null;
+}
+
+/** One run attempt in `ci timings --json`. */
+export interface CiTimingsRun {
+  id: number; attempt: number; event: string; conclusion: string | null;
+  createdAt: string; startedAt: string | null; updatedAt: string | null;
+  /** From the attempt's start (createdAt for attempt 1, startedAt for a re-run) to the gate job's end, or the last job's end. */
+  wallMs: number | null;
+  /** From the attempt's start to its first job's start. */
+  startLagMs: number | null;
+  /** The lane that finished last among the jobs the gate waited for. */
+  lastToFinish: string | null;
+  turbo?: TurboCounts | null;
+  jobs: CiTimingsJob[];
+}
+
+export interface Percentiles { p50: number; p90: number }
+
+export interface CiTimingsExportSummary {
+  /** Runs measured into the percentiles: successful first attempts in which a job ran (and the gate job, when named). */
+  runs: number;
+  /** Listed runs that were re-run attempts (attempt above 1), of any conclusion. */
+  reruns: number;
+  /** Listed runs by conclusion; a missing conclusion counts as "unknown". */
+  conclusions: Record<string, number>;
+  excluded: { reruns: number; notSuccess: number; noJobs: number; missingGate: number };
+  wallMs: Percentiles;
+  startLagMs: Percentiles;
+  lastToFinish: { lane: string; runs: number }[];
+  /** Summed over every listed run with --turbo-cache; null without it. */
+  turbo: TurboCounts | null;
+}
+
+const ms = (from: string, to: string) => Date.parse(to) - Date.parse(from);
+const percentiles = (values: number[]): Percentiles => ({ p50: quantile(values, 0.5), p90: quantile(values, 0.9) });
+
+/**
+ * The per-run records and workflow summary behind `ci timings --json`. Every listed run is reported;
+ * the percentiles and `lastToFinish` counts cover the same runs the summary mode measures (successful
+ * first attempts), so a re-run's mixed attempts and a failed run's cut-short wall clock never skew them.
+ */
+export function exportRuns(runs: ExportRunInput[], options: { gate?: string; turboCache: boolean }): { summary: CiTimingsExportSummary; runs: CiTimingsRun[] } {
+  const excluded = { reruns: 0, notSuccess: 0, noJobs: 0, missingGate: 0 };
+  const conclusions: Record<string, number> = {};
+  const walls: number[] = [], lags: number[] = [];
+  const last = new Map<string, number>();
+  let reruns = 0, turboTotal: TurboCounts | null = null;
+  const records = runs.map((run): CiTimingsRun => {
+    const conclusion = run.conclusion ?? "unknown";
+    conclusions[conclusion] = (conclusions[conclusion] ?? 0) + 1;
+    if (run.attempt > 1) reruns++;
+    const start = run.attempt > 1 ? run.startedAt ?? run.createdAt : run.createdAt;
+    const measured = measureRun(run, options.gate);
+    const executed = new Set<TimedJob>(executedJobs(run.jobs));
+    const jobs = [...run.jobs]
+      .sort((a, b) => (a.startedAt ?? "\uffff").localeCompare(b.startedAt ?? "\uffff") || a.name.localeCompare(b.name) || a.id - b.id)
+      .map((job): CiTimingsJob => ({
+        id: job.id,
+        name: job.name,
+        lane: lane(job.name),
+        conclusion: job.conclusion,
+        startedAt: job.startedAt,
+        completedAt: job.completedAt,
+        durationMs: executed.has(job) ? ms(job.startedAt!, job.completedAt!) : null,
+        queueMs: job.createdAt && job.startedAt ? Math.max(0, ms(job.createdAt, job.startedAt)) : null,
+        ...(options.turboCache ? { turbo: executed.has(job) ? run.turbo?.[job.id] ?? null : null } : {}),
+      }));
+    const runTurbo = options.turboCache ? jobs.reduce<TurboCounts | null>((total, job) => addTurbo(total, job.turbo), null) : null;
+    turboTotal = addTurbo(turboTotal, runTurbo);
+    const isMeasured = measured.status === "measured";
+    const wallMs = isMeasured ? Math.max(0, ms(start, measured.end)) : null;
+    const startLagMs = isMeasured ? Math.max(0, ms(start, measured.firstStart)) : null;
+    const finisher = isMeasured && measured.finisher ? lane(measured.finisher.name) : null;
+    if (run.attempt > 1) excluded.reruns++;
+    else if (run.conclusion !== "success") excluded.notSuccess++;
+    else if (!isMeasured) excluded[measured.status]++;
+    else {
+      walls.push(wallMs!);
+      lags.push(startLagMs!);
+      if (finisher) last.set(finisher, (last.get(finisher) ?? 0) + 1);
+    }
+    return {
+      id: run.id, attempt: run.attempt, event: run.event, conclusion: run.conclusion,
+      createdAt: run.createdAt, startedAt: run.startedAt, updatedAt: run.updatedAt,
+      wallMs, startLagMs, lastToFinish: finisher,
+      ...(options.turboCache ? { turbo: runTurbo } : {}),
+      jobs,
+    };
+  });
+  return {
+    summary: {
+      runs: walls.length,
+      reruns,
+      conclusions: Object.fromEntries(Object.entries(conclusions).sort(([a], [b]) => a.localeCompare(b))),
+      excluded,
+      wallMs: percentiles(walls),
+      startLagMs: percentiles(lags),
+      lastToFinish: [...last].map(([name, count]) => ({ lane: name, runs: count })).sort((a, b) => b.runs - a.runs || a.lane.localeCompare(b.lane)),
+      turbo: options.turboCache ? turboTotal ?? { hit: 0, miss: 0, bypass: 0 } : null,
+    },
+    runs: records,
   };
 }

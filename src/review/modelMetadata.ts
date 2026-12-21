@@ -4,6 +4,26 @@ import type { ReviewUsage } from "./runReview";
 
 const MAX_MODEL_ID_LENGTH = 128;
 
+/**
+ * Model names `agy` reports: CLI ids (`gemini-4-neon-low`) and the display names
+ * its settings file stores (`Gemini 3 Pro (High)`). Both stay inside matrix's
+ * public review-report `MODEL_PATTERN` (`/^[A-Za-z0-9._:/()[\] -]{1,120}$/`)
+ * and start with a letter or digit. A name with spaces must also read as a
+ * title: two to eight words, each starting with a capital letter, a digit, or
+ * a bracket. That rejects lowercase prose (`not a valid model id`) and any
+ * punctuation outside the pattern, though not prose written in title case; the
+ * names come only from agy itself or the user's own agy settings.
+ * Applies only to names agy reports; `--model` and `review.agyModel` keep
+ * `REVIEW_MODEL_PATTERN`.
+ */
+const AGY_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/()[\]-]{0,119}$/;
+const AGY_MODEL_TITLE_PATTERN = /^[A-Z0-9][A-Za-z0-9._:/()[\]-]*(?: [A-Z0-9([][A-Za-z0-9._:/()[\]-]*){1,7}$/;
+
+/** Whether `value` is a model name `agy` may report (see the patterns above). */
+export function isAgyReportedModel(value: string): boolean {
+  return value.length <= 120 && (AGY_MODEL_ID_PATTERN.test(value) || AGY_MODEL_TITLE_PATTERN.test(value));
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -13,6 +33,7 @@ export function validModelId(reviewer: ReviewerName, value: unknown): string | n
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > MAX_MODEL_ID_LENGTH) return null;
+  if (reviewer === "agy") return isAgyReportedModel(trimmed) ? trimmed : null;
   return isValidReviewModel(reviewer, trimmed) ? trimmed : null;
 }
 

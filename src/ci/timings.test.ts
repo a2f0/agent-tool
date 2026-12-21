@@ -3,8 +3,8 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { listRuns } from "./command";
-import { executedJobs, lane, parseJobLog, quantile, runSteps, summarizeRuns, type TimedJob, type TimedRun } from "./timings";
+import { goneFromGitHub, listCompletedRuns, listRuns, parseSinceDate } from "./command";
+import { executedJobs, type ExportRunInput, exportRuns, lane, measureRun, parseJobLog, quantile, runSteps, summarizeRuns, type TimedJob, type TimedRun, turboCounts } from "./timings";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
 const directories: string[] = [];
@@ -148,15 +148,18 @@ function githubFixture(state: Record<string, unknown>) {
   const bin = path.join(root, ".git/bin"); mkdirSync(bin);
   const stateFile = path.join(root, ".git/state.json"); writeFileSync(stateFile, JSON.stringify(state));
   writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const a = process.argv.slice(2), s = JSON.parse(readFileSync(process.env.API_STATE, "utf8"));
 appendFileSync(process.env.API_STATE + ".calls", JSON.stringify(a) + "\\n");
 const say = value => console.log(JSON.stringify(value)), target = a.find(arg => arg.startsWith("repos/")) ?? "";
 if (a[0] === "repo") say({ nameWithOwner: "o/r", defaultBranchRef: { name: "main" }, url: "https://github.com/o/r", sshUrl: "git@github.com:o/r.git" });
+else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?.*created=/.test(target)) say(s.exportPages[new URLSearchParams(target.split("?")[1]).get("page")] ?? { total: 0, runs: [] });
 else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?/.test(target)) say(s.pages[new URLSearchParams(target.split("?")[1]).get("page")] ?? []);
+else if (/\\/actions\\/runs\\/\\d+\\/attempts\\/\\d+\\/jobs/.test(target)) for (const job of s.attempts[target.match(/runs\\/(\\d+\\/attempts\\/\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+\\/jobs/.test(target)) for (const job of s.jobs[target.match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+$/.test(target)) say({ createdAt: s.createdAt });
-else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) process.stdout.write(s.log);
+else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) { const id = target.match(/jobs\\/(\\d+)\\/logs/)[1], marker = process.env.API_STATE + ".limited-" + id; if (s.rateLimitedOnce === Number(id) && !existsSync(marker)) { writeFileSync(marker, ""); console.error("gh: API rate limit exceeded for user ID 1. (HTTP 403)"); process.exit(1); } const failure = s.logErrors?.[id]; if (failure) { console.error(failure); process.exit(1); } process.stdout.write(s.log); }
+else if (a[1] === "rate_limit") say({ remaining: 0, reset: Math.floor(Date.now() / 1000) + 1 });
 else { console.error("unexpected gh call " + a.join(" ")); process.exit(1); }
 `);
   chmodSync(path.join(bin, "gh"), 0o755);
@@ -226,3 +229,199 @@ test("modes refuse each other's options and malformed ids before calling GitHub"
   expect(help.status).toBe(0);
   expect(help.stdout).toContain("ci timings --job <job-id>");
 });
+
+test("measureRun is the summary's per-run rule", () => {
+  expect(measureRun(run(1, [job(1, "a", 0, 1, "skipped")]))).toEqual({ status: "noJobs" });
+  expect(measureRun(run(1, [job(1, "Lint", 0, 2)]), "CI gate")).toEqual({ status: "missingGate" });
+  const measured = measureRun(run(1, [job(1, "Lint", 1, 6), job(2, "Test", 2, 9), job(3, "CI gate", 9, 10), job(4, "Deploy", 10, 30)]), "CI gate");
+  expect(measured).toMatchObject({ status: "measured", end: at(10), firstStart: at(1), finisher: { name: "Test" } });
+});
+
+const exportRun = (id: number, jobs: (TimedJob & { createdAt?: string })[], extra: Partial<ExportRunInput> = {}): ExportRunInput =>
+  ({ id, event: "pull_request", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(12), jobs, ...extra });
+
+test("the export reports every run and measures only successful first attempts", () => {
+  const queued = (item: TimedJob, minute: number) => ({ ...item, createdAt: at(minute) });
+  const runs = [
+    exportRun(1, [queued(job(10, "Test (api 1/2)", 1, 9), 0), queued(job(11, "Lint", 2, 4), 0), job(12, "CI gate", 9, 10), job(13, "Skipped", 0, 0, "skipped")]),
+    exportRun(2, [job(20, "Test (api 2/2)", 0, 3), job(21, "Lint", 0, 5), job(22, "CI gate", 5, 6)]),
+    exportRun(3, [job(30, "Lint", 0, 1, "failure"), job(31, "CI gate", 1, 2, "failure")], { conclusion: "failure" }),
+    // A re-run measures from its own attempt's start, and never enters the percentiles.
+    exportRun(4, [job(40, "Lint", 30, 32), job(41, "CI gate", 32, 33)], { attempt: 2, startedAt: at(29) }),
+    exportRun(5, [], { conclusion: null }),
+  ];
+  const report = exportRuns(runs, { gate: "CI gate", turboCache: false });
+  expect(report.summary).toEqual({
+    runs: 2, reruns: 1, conclusions: { failure: 1, success: 3, unknown: 1 },
+    excluded: { reruns: 1, notSuccess: 2, noJobs: 0, missingGate: 0 },
+    wallMs: { p50: 360_000, p90: 600_000 }, startLagMs: { p50: 0, p90: 60_000 },
+    lastToFinish: [{ lane: "Lint", runs: 1 }, { lane: "Test (api)", runs: 1 }], turbo: null,
+  });
+  const [first, , failed, rerun, empty] = report.runs;
+  expect(Object.keys(first!)).toEqual(["id", "attempt", "event", "conclusion", "createdAt", "startedAt", "updatedAt", "wallMs", "startLagMs", "lastToFinish", "jobs"]);
+  expect(first).toMatchObject({ id: 1, wallMs: 600_000, startLagMs: 60_000, lastToFinish: "Test (api)" });
+  // Jobs come in start order; a skipped job has no duration, and a job without its creation time no queue time.
+  expect(first!.jobs.map(item => [item.name, item.durationMs, item.queueMs])).toEqual([["Skipped", null, null], ["Test (api 1/2)", 480_000, 60_000], ["Lint", 120_000, 120_000], ["CI gate", 60_000, null]]);
+  expect(Object.keys(first!.jobs[0]!)).toEqual(["id", "name", "lane", "conclusion", "startedAt", "completedAt", "durationMs", "queueMs"]);
+  expect(failed).toMatchObject({ conclusion: "failure", wallMs: 120_000, lastToFinish: "Lint" });
+  expect(rerun).toMatchObject({ attempt: 2, wallMs: 240_000, startLagMs: 60_000 });
+  expect(empty).toMatchObject({ conclusion: null, wallMs: null, startLagMs: null, lastToFinish: null, jobs: [] });
+  const noGate = exportRuns([exportRun(6, [job(60, "Lint", 0, 2)])], { gate: "CI gate", turboCache: false });
+  expect(noGate.summary.excluded.missingGate).toBe(1);
+  expect(noGate.runs[0]!.wallMs).toBeNull();
+});
+
+test("the export sums Turbo cache counts only when asked", () => {
+  expect(turboCounts(parseJobLog(log))).toEqual({ hit: 2, miss: 1, bypass: 0 });
+  const input = exportRun(1, [job(10, "Build", 0, 2), job(11, "Test", 0, 3), job(12, "Docs", 0, 0, "skipped")], { turbo: { 10: { hit: 2, miss: 1, bypass: 0 }, 11: null } });
+  const withTurbo = exportRuns([input, exportRun(2, [job(20, "Build", 0, 1)], { turbo: { 20: { hit: 0, miss: 0, bypass: 1 } } })], { turboCache: true });
+  expect(withTurbo.summary.turbo).toEqual({ hit: 2, miss: 1, bypass: 1 });
+  expect(withTurbo.runs[0]!.turbo).toEqual({ hit: 2, miss: 1, bypass: 0 });
+  expect(withTurbo.runs[0]!.jobs.map(item => item.turbo)).toEqual([{ hit: 2, miss: 1, bypass: 0 }, null, null]);
+  const without = exportRuns([input], { turboCache: false });
+  expect(without.summary.turbo).toBeNull();
+  expect("turbo" in without.runs[0]!).toBe(false);
+  expect("turbo" in without.runs[0]!.jobs[0]!).toBe(false);
+  expect(exportRuns([], { turboCache: true }).summary).toMatchObject({ runs: 0, wallMs: { p50: 0, p90: 0 }, turbo: { hit: 0, miss: 0, bypass: 0 } });
+});
+
+test("--since takes a real UTC date", () => {
+  expect(parseSinceDate("2026-09-22")).toBe(Date.UTC(2026, 8, 22));
+  for (const value of ["2026-02-30", "2026-9-22", "2026-09-22T00:00:00Z", "yesterday"]) expect(() => parseSinceDate(value), value).toThrow("--since must be a date");
+});
+
+type Listed = { id: number; status: string; event: string; attempt: number; conclusion: string | null; createdAt: string; startedAt: string; updatedAt: string };
+const listedRun = (id: number, time: number, status = "completed"): Listed => {
+  const iso = new Date(time).toISOString().replace(/\.\d{3}Z$/, "Z");
+  return { id, status, event: "push", attempt: 1, conclusion: status === "completed" ? "success" : null, createdAt: iso, startedAt: iso, updatedAt: iso };
+};
+
+/** A fake GitHub run listing over `all` that, like GitHub, serves at most 1000 runs of a filtered query. */
+function fakeListing(all: Listed[]) {
+  const urls: string[] = [];
+  const read = <T,>(args: string[]): T => {
+    urls.push(args[1]!);
+    const query = new URLSearchParams(args[1]!.split("?")[1]);
+    const created = query.get("created")!;
+    const [from, to] = created.startsWith("<=") ? [Number.NEGATIVE_INFINITY, Date.parse(created.slice(2))] : created.split("..").map(Date.parse);
+    const matching = all.filter(item => Date.parse(item.createdAt) >= from! && Date.parse(item.createdAt) <= to!).sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
+    const page = Number(query.get("page"));
+    const served = matching.slice(0, 1000);
+    return { total: matching.length, runs: served.slice((page - 1) * 100, page * 100) } as T;
+  };
+  return { read, urls };
+}
+
+test("a --since listing halves windows past GitHub's 1000-run cap and keeps every run once", () => {
+  const start = Date.UTC(2026, 8, 22);
+  // 2500 runs a minute apart, plus two in the same second as a window edge.
+  const all = Array.from({ length: 2500 }, (_, index) => listedRun(index + 1, start + index * 60_000));
+  all.push(listedRun(9001, start + 1250 * 60_000), listedRun(9002, start));
+  // Runs still in progress are listed by GitHub but left out, and so are runs created after now.
+  all.push(listedRun(9003, start + 2400 * 60_000, "in_progress"), listedRun(9004, start + 2700 * 60_000));
+  const now = start + 2600 * 60_000;
+  const { read, urls } = fakeListing(all);
+  const listed = listCompletedRuns("o/r", { workflow: "ci.yml", event: "push" }, { since: start, now, limit: 20_000 }, read);
+  expect(listed.complete).toBe(true);
+  expect(listed.runs).toHaveLength(2502);
+  expect(new Set(listed.runs.map(item => item.id)).size).toBe(2502);
+  const times = listed.runs.map(item => item.createdAt);
+  expect(times.every((value, index) => index === 0 || times[index - 1]! >= value)).toBe(true);
+  expect(urls[0]).toBe(`repos/o/r/actions/workflows/ci.yml/runs?per_page=100&event=push&created=2026-09-22T00%3A00%3A00Z..${encodeURIComponent(new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z"))}&page=1`);
+  // A limit stops the listing early, newest first, and says so.
+  const limited = listCompletedRuns("o/r", { workflow: "ci.yml" }, { since: start, now, limit: 150 }, fakeListing(all).read);
+  expect(limited.complete).toBe(false);
+  expect(limited.runs.map(item => item.id)).toEqual(Array.from({ length: 150 }, (_, index) => 2500 - index));
+  // A second GitHub cannot list in full makes the listing incomplete, but older windows are still read.
+  const crowded = [...Array.from({ length: 1001 }, (_, index) => listedRun(20_000 + index, start + 600_000)), listedRun(1, start), listedRun(2, start + 1_200_000)];
+  const partial = listCompletedRuns("o/r", {}, { since: start, now: start + 1_800_000, limit: 20_000 }, fakeListing(crowded).read);
+  expect(partial.complete).toBe(false);
+  expect(partial.runs.map(item => item.id)).toContain(1);
+  expect(partial.runs.map(item => item.id)).toContain(2);
+  // A date after now lists nothing.
+  expect(listCompletedRuns("o/r", {}, { since: now + 86_400_000, now, limit: 10 }, fakeListing(all).read)).toEqual({ runs: [], complete: true });
+});
+
+test("a listing without --since stops at the limit or at GitHub's cap and reports whether it saw every run", () => {
+  const start = Date.UTC(2026, 8, 22);
+  const all = Array.from({ length: 1200 }, (_, index) => listedRun(index + 1, start + index * 60_000));
+  const now = start + 1300 * 60_000;
+  const capped = listCompletedRuns("o/r", {}, { limit: 1000, now }, fakeListing(all).read);
+  expect(capped).toMatchObject({ complete: false });
+  expect(capped.runs).toHaveLength(1000);
+  const few = fakeListing([...all.slice(0, 40), listedRun(5000, start + 50 * 60_000, "queued")]);
+  const listed = listCompletedRuns("o/r", { branch: "main" }, { limit: 100, now }, few.read);
+  expect(listed).toMatchObject({ complete: true });
+  expect(listed.runs).toHaveLength(40);
+  expect(listed.runs[0]).toEqual({ id: 40, event: "push", attempt: 1, conclusion: "success", createdAt: all[39]!.createdAt, startedAt: all[39]!.createdAt, updatedAt: all[39]!.updatedAt });
+  // Bounded by creation time, so a run that starts while the listing pages cannot shift a page.
+  expect(few.urls).toEqual([`repos/o/r/actions/runs?per_page=100&branch=main&created=${encodeURIComponent(`<=${new Date(now).toISOString().replace(/\.\d{3}Z$/, "Z")}`)}&page=1`]);
+  // A limit reached exactly on the last run still reports a complete listing.
+  expect(listCompletedRuns("o/r", {}, { limit: 40, now }, fakeListing(all.slice(0, 40)).read).complete).toBe(true);
+});
+
+test("--json exports one workflow's runs, reads each listed attempt's own jobs and, when asked, job logs", () => {
+  const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, status: "completed", event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
+  const f = githubFixture({
+    exportPages: { 1: { total: 2, runs: [listed(11), listed(12, 2, "failure")] } },
+    attempts: { "11/attempts/1": [{ ...job(1, "Lint", 1, 4), createdAt: at(0) }, job(2, "CI gate", 4, 5)], "12/attempts/2": [job(3, "Lint", 1, 2, "failure"), job(4, "Docs", 0, 0, "skipped")] },
+    log,
+  });
+  const result = f.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--limit", "5", "--turbo-cache"]);
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+  const report = JSON.parse(result.stdout);
+  expect(Object.keys(report)).toEqual(["schemaVersion", "repo", "workflow", "branch", "event", "gate", "since", "limit", "turboCache", "listed", "complete", "summary", "runs"]);
+  expect(report).toMatchObject({ schemaVersion: 1, repo: "o/r", workflow: "ci.yml", gate: "CI gate", since: null, limit: 5, turboCache: true, listed: 2, complete: true });
+  expect(report.summary).toMatchObject({ runs: 1, reruns: 1, conclusions: { failure: 1, success: 1 }, wallMs: { p50: 300_000 }, turbo: { hit: 6, miss: 3, bypass: 0 } });
+  // Runs are newest first, then by id.
+  expect(report.runs.map((item: { id: number }) => item.id)).toEqual([12, 11]);
+  expect(report.runs[1].jobs[0]).toEqual({ id: 1, name: "Lint", lane: "Lint", conclusion: "success", startedAt: at(1), completedAt: at(4), durationMs: 180_000, queueMs: 60_000, turbo: { hit: 2, miss: 1, bypass: 0 } });
+  const reads = f.calls().flat().filter(arg => /\/(jobs|logs)\b/.test(arg));
+  // Every run's jobs are read before any log, and skipped jobs' logs are never read.
+  expect(reads).toEqual([
+    "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100", "repos/o/r/actions/runs/11/attempts/1/jobs?per_page=100",
+    "repos/o/r/actions/jobs/3/logs", "repos/o/r/actions/jobs/1/logs", "repos/o/r/actions/jobs/2/logs",
+  ]);
+}, 20_000);
+
+test("--json counts an expired log as null, waits out a rate limit, stops on any other log failure, and checks --gate before reading logs", () => {
+  const listed = { id: 11, status: "completed", event: "push", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(10) };
+  const state = { exportPages: { 1: { total: 1, runs: [listed] } }, attempts: { "11/attempts/1": [job(1, "Lint", 1, 4), job(2, "CI gate", 4, 5)] }, log, logErrors: { 1: "gh: Not Found (HTTP 404)" } };
+  const expired = githubFixture(state).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(expired.status).toBe(0);
+  expect(JSON.parse(expired.stdout).runs[0].jobs.map((item: { turbo: unknown }) => item.turbo)).toEqual([null, { hit: 2, miss: 1, bypass: 0 }]);
+  const forbidden = githubFixture({ ...state, logErrors: { 2: "gh: Resource not accessible by integration (HTTP 403)" } }).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(forbidden.status).toBe(1);
+  expect(forbidden.stderr).toContain("HTTP 403");
+  expect(forbidden.stdout).toBe("");
+  // A rate limit pauses until GitHub's reset time and reads again instead of losing the export.
+  const limitedFixture = githubFixture({ ...state, logErrors: {}, rateLimitedOnce: 2 });
+  const limited = limitedFixture.timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(limited.status).toBe(0);
+  expect(limited.stderr).toContain("GitHub rate limit reached; waiting");
+  expect(JSON.parse(limited.stdout).summary.turbo).toEqual({ hit: 4, miss: 2, bypass: 0 });
+  expect(limitedFixture.calls().filter(call => call.some(arg => arg.endsWith("/jobs/2/logs")))).toHaveLength(2);
+  const typo = githubFixture(state);
+  const wrongGate = typo.timings(["--json", "--workflow", "ci.yml", "--gate", "CI Gate", "--turbo-cache"]);
+  expect(wrongGate.status).toBe(1);
+  expect(wrongGate.stderr).toContain("No run had a job named 'CI Gate'");
+  expect(typo.calls().flat().some(arg => arg.endsWith("/logs"))).toBe(false);
+}, 20_000);
+
+test("only a 404 or 410 from GitHub means a resource is gone", () => {
+  expect(goneFromGitHub(Object.assign(new Error("Command failed"), { stderr: "gh: Not Found (HTTP 404)\n" }))).toBe(true);
+  expect(goneFromGitHub(Object.assign(new Error("Command failed"), { stderr: Buffer.from("gh: Gone (HTTP 410)") }))).toBe(true);
+  expect(goneFromGitHub(new Error("gh: API rate limit exceeded (HTTP 403)"))).toBe(false);
+  expect(goneFromGitHub(new Error("gh: Server Error (HTTP 500)"))).toBe(false);
+  expect(goneFromGitHub("HTTP 4040")).toBe(false);
+});
+
+test("--json refuses other modes' options and a missing workflow before calling GitHub", () => {
+  const f = githubFixture({});
+  for (const args of [["--json"], ["--json", "--workflow", "ci.yml", "--run", "1"], ["--json", "--workflow", "ci.yml", "--threshold", "2"], ["--json", "--workflow", "ci.yml", "--since", "2026-13-01"], ["--json", "--workflow", "ci.yml", "--limit", "1001"], ["--since", "2026-09-22"], ["--turbo-cache"], ["--json", "--json", "--workflow", "ci.yml"]]) {
+    const result = f.timings(args);
+    expect(result.status, args.join(" ")).toBe(1);
+  }
+  expect(() => f.calls()).toThrow();
+}, 20_000);

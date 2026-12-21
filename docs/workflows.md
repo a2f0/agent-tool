@@ -996,6 +996,7 @@ nothing. It finds the jobs that hold a workflow's wall clock, for the
 agent-tool ci timings --workflow ci.yml --gate "CI gate" --event pull_request --limit 80
 agent-tool ci timings --run <run-id> [--min-seconds 10]
 agent-tool ci timings --job <job-id> [--top 25]
+agent-tool ci timings --json --workflow ci.yml [--since 2026-09-22] [--limit 100] [--gate "CI gate"] [--turbo-cache]
 ```
 
 - The summary reads the latest successful runs of `--workflow` (a file name
@@ -1020,8 +1021,119 @@ agent-tool ci timings --job <job-id> [--top 25]
   filled the cache. Bun omits the duration of very fast cases; they count in
   `casesWithoutDuration`.
 
+- `--json` exports one workflow's completed runs for reports (see below).
+
 Every argument is checked before the first GitHub read; mixing one mode's
 options with another's exits 1.
+
+### CI timings export
+
+`ci timings --json --workflow <file|id>` prints one stable JSON object
+(`schemaVersion: 1`) describing every completed run of the workflow, whatever
+its conclusion, as of its latest attempt (GitHub lists a re-run run once, so an
+earlier attempt's conclusion and timings are not reported); `--branch` and `--event` filter as above, and no run
+carries its branch name. `--since YYYY-MM-DD` reads every run created on or
+after that UTC date (at most `--limit`, default and maximum 20000); GitHub
+serves at most 1000 runs per filtered query, so the listing halves any
+created-date window that holds more. Without `--since` it reads the latest
+`--limit` runs (default 100, at most 1000). Every listing is bounded by
+creation time (up to the second it starts) and keeps only completed runs, so
+runs that start or finish while it pages cannot shift a page. Reads are
+serial: one listing read per 100 runs (plus a few per crowded window), then one
+jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
+about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. When
+GitHub reports a rate limit, the export waits for the core limit's reset time
+from `gh api rate_limit` (at most about an hour), or a minute per attempt when
+the core limit is not exhausted (a secondary limit), and reads again, up to
+three times per read. A `--gate` that names no job that ran in any run exits 1 after the
+jobs reads. `--turbo-cache` then reads the log of every job that ran, one more
+read per job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
+no longer serves (HTTP 404 or 410) counts as `null`, and any other failure
+exits 1.
+
+An example, from a real run with its job list cut to one job:
+
+```json
+{
+  "schemaVersion": 1,
+  "repo": "a2f0/tearleads",
+  "workflow": "ci.yml",
+  "branch": null,
+  "event": null,
+  "gate": "CI gate",
+  "since": "2026-09-22",
+  "limit": 20000,
+  "turboCache": true,
+  "listed": 1,
+  "complete": true,
+  "summary": {
+    "runs": 1,
+    "reruns": 0,
+    "conclusions": { "success": 1 },
+    "excluded": { "reruns": 0, "notSuccess": 0, "noJobs": 0, "missingGate": 0 },
+    "wallMs": { "p50": 2561000, "p90": 2561000 },
+    "startLagMs": { "p50": 6000, "p90": 6000 },
+    "lastToFinish": [{ "lane": "core / Rust and WASM core", "runs": 1 }],
+    "turbo": { "hit": 52, "miss": 53, "bypass": 0 }
+  },
+  "runs": [
+    {
+      "id": 50814159731,
+      "attempt": 1,
+      "event": "push",
+      "conclusion": "success",
+      "createdAt": "2026-12-21T13:44:50Z",
+      "startedAt": "2026-12-21T13:44:50Z",
+      "updatedAt": "2026-12-21T14:27:31Z",
+      "wallMs": 2561000,
+      "startLagMs": 6000,
+      "lastToFinish": "core / Rust and WASM core",
+      "turbo": { "hit": 52, "miss": 53, "bypass": 0 },
+      "jobs": [
+        {
+          "id": 156819696446,
+          "name": "core-wasm / Build core WASM",
+          "lane": "core-wasm / Build core WASM",
+          "conclusion": "success",
+          "startedAt": "2026-12-21T13:44:57Z",
+          "completedAt": "2026-12-21T13:52:54Z",
+          "durationMs": 477000,
+          "queueMs": 6000,
+          "turbo": { "hit": 0, "miss": 1, "bypass": 0 }
+        }
+      ]
+    }
+  ]
+}
+```
+
+- Top level: the filters as given (`null` when absent), the effective `limit`,
+  `listed` (runs reported), and `complete`, false when `--limit` or GitHub's
+  cap stopped the listing before the last matching run (a single second
+  holding more than 1000 runs, which GitHub cannot list in full).
+- `runs` are newest first. Times are GitHub's ISO strings; durations are
+  integer milliseconds. `startedAt` is the attempt's start. `wallMs` runs from
+  the attempt's start (`createdAt` for attempt 1, `startedAt` for a re-run) to
+  the `--gate` job's end, or the last job's end without `--gate`;
+  `startLagMs` to the first job's start; `lastToFinish` is the lane that
+  finished last among the jobs the gate waited for, by the summary's rule.
+  All three are `null` when no job ran or the named gate job is missing. A
+  run lists only the jobs of its listed attempt.
+- `jobs` are in start order. `durationMs` is `null` for a job that did not run
+  (skipped, or missing a timestamp); `queueMs` is the time from the job's
+  creation to its start, `null` when either is missing.
+- `summary.conclusions` counts every listed run by its latest attempt's
+  conclusion (`unknown` when GitHub gives none) and `reruns` counts runs whose
+  latest attempt is above 1. `wallMs`,
+  `startLagMs` (nearest-rank `p50` and `p90`; 0 when `summary.runs` is 0, so
+  check it first), and
+  `lastToFinish` cover only `summary.runs`: successful first attempts in which
+  a job ran and the gate job, when named, exists; `excluded` counts the rest
+  by the first reason that applies. `summary.turbo` sums every listed run.
+- `turbo` keys appear on runs and jobs only with `--turbo-cache`;
+  `summary.turbo` is `null` without it.
+- New fields may be added; existing ones keep their names, types, and meaning
+  while `schemaVersion` stays 1.
 
 ## Release decisions and verification
 

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../config";
@@ -171,6 +171,55 @@ export function extractAgyStreamResult(stdout: string): {
   return found;
 }
 
+/** Largest user settings file read for its default model; agy's own file is a few hundred bytes. */
+const AGY_SETTINGS_MAX_BYTES = 256 * 1024;
+
+/**
+ * The default model in the user's Antigravity CLI settings
+ * (`$HOME/.gemini/antigravity-cli/settings.json`, key `model`), which `agy`
+ * runs when no `--model` is passed and then leaves out of its `init` event.
+ * Only a regular file (not a link to one) of at most 256 KiB is read, and only
+ * a name `validModelId` accepts is returned; anything else, including a missing `HOME`, yields null.
+ */
+export function readAgyDefaultModel(env: ReviewerEnv): string | null {
+  const home = env.HOME;
+  if (!home || !path.isAbsolute(home)) return null;
+  const file = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+  let fd: number | undefined;
+  try {
+    // O_NOFOLLOW refuses a link as the file itself (its parent directories may still be links, as they
+    // are for a dotfiles checkout); the checks and a bounded read use one descriptor, so the file cannot
+    // be swapped or grown past the limit between them.
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return null;
+    const buffer = Buffer.alloc(AGY_SETTINGS_MAX_BYTES + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < buffer.length; length += read) read = readSync(fd, buffer, length, buffer.length - length, null);
+    if (length > AGY_SETTINGS_MAX_BYTES) return null;
+    const parsed: unknown = JSON.parse(buffer.subarray(0, length).toString("utf8"));
+    return isRecord(parsed) ? validModelId("agy", parsed.model) : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * The model an agy review ran: the stream's own report (`init.model`, present
+ * when `--model` is passed), else the settings default read before the run
+ * (null when `--model` was passed), but only when a `SUCCESS` result shows
+ * agy ran a turn. A requested model the stream does not confirm, or a run that
+ * failed or ended before agy chose a model, stays unrecorded.
+ */
+export function resolveAgyActualModel(
+  stream: { readonly actualModel: string | null; readonly status: string | null },
+  settingsDefault: string | null,
+): string | null {
+  if (stream.actualModel !== null) return stream.actualModel;
+  return stream.status === "SUCCESS" ? settingsDefault : null;
+}
+
 /**
  * Run `agy` over an already-built review prompt in an empty neutral working
  * directory (so repository-controlled `AGENTS.md`, `GEMINI.md`, hooks, MCP
@@ -217,6 +266,8 @@ export async function spawnAgyReview(
         );
       }
     }
+    // Read once, before the run, so an edit made during a long review is not credited to it.
+    const settingsDefault = model ? null : readAgyDefaultModel(env);
     return await relayReviewWithRetry(
       "agy",
       async () => {
@@ -233,7 +284,8 @@ export async function spawnAgyReview(
             env,
           },
         );
-        const parsed = extractAgyStreamResult(result.stdout ?? "");
+        const stream = extractAgyStreamResult(result.stdout ?? "");
+        const parsed = { ...stream, actualModel: resolveAgyActualModel(stream, settingsDefault) };
         const usageField = parsed.usage !== undefined ? { usage: parsed.usage } : {};
         if (exitCode !== 0) {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);

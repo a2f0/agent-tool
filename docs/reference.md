@@ -146,6 +146,7 @@ For repository workflow commands added alongside these interfaces, see
 | `branch prune [--apply]` | Preview by default; delete GitHub branches whose PR merged or closed at their tip ([orphaned branches](workflows.md#orphaned-branches)) |
 | `branch abandon <branch> <head> [--body-file file] [--apply]` | Preview by default; retire a branch that will not ship: close its open PR with the file as comment, delete it on GitHub and locally at that head, and return to the default branch |
 | `repo base-health [--branch name] [--limit N]` | Read the default branch's CI from GitHub: `green`, `red`, `pending`, or `no-ci`, with failing jobs, the breaking range, and open repairs |
+| `ci timings [--workflow file] [--gate job] [--limit N]` / `--run <id>` / `--job <id>` / `--json --workflow file [--since YYYY-MM-DD] [--limit N] [--branch name] [--event event] [--gate job] [--turbo-cache]` | Read-only: which jobs hold a workflow's wall clock, one run's steps, or one job log's Turbo tasks and test files; `--json` exports every completed run with per-job durations and queue times, p50/p90 wall clock, `lastToFinish` counts, re-run counts, and optional Turbo cache totals as `schemaVersion: 1` JSON ([CI timings export](workflows.md#ci-timings-export)) |
 | `versions plan\|bump\|check <base-oid>` | Plan, rewrite, or check package versions against an exact base |
 | `versions prepare <base-oid>` | Bump, refresh `bun.lock`, validate, and commit versions; print a JSON receipt |
 | `versions resolve-conflicts` | Resolve only version-field conflicts in configured manifests |
@@ -1069,6 +1070,14 @@ Each harness runs with its own read-only protections:
   `VERDICT:` requirement are never truncated. User-global rules,
   skills, hooks, and plugins under `~/.gemini/` still load because `agy` has no
   `--safe-mode` flag, though `--settings` denies still outrank user allow rules.
+  Its `actualModel` is the model the stream reports (agy 1.6 names it in the
+  `init` event only when `--model` is passed), else, without `--model`, the
+  `model` in `$HOME/.gemini/antigravity-cli/settings.json` that agy falls back
+  to, read once before the run and recorded only after a `SUCCESS` result. A reported name may be a CLI id (`gemini-4-neon-low`) or a
+  display name (`Gemini 3 Pro (High)`: words starting with a capital, digit, or
+  bracket, within matrix's report `MODEL_PATTERN`); anything else, including
+  ids `--model` accepts but that pattern does not (`@`, `+`, a leading `_`), is
+  recorded as `null`. `--model` and `review.agyModel` still take ids without spaces.
 - **Claude**: safe mode, read-only tools, and `--output-format json` so
   `actualModel`, token usage, cost, and structured error status are recorded
   without changing the verdict gate.
