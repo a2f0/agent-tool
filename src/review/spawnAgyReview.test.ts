@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -205,6 +206,27 @@ describe("spawnAgyReview", () => {
     const workDir = path.dirname(cwd);
     expect(readFileSync(argvPath, "utf8")).toContain(`read_file(${path.join(workDir, "diff.patch")})`);
     expect(existsSync(workDir)).toBe(false);
+  });
+
+  test("records the settings default as actualModel when agy runs without --model", async () => {
+    const home = path.join(stubDir, "home");
+    mkdirSync(path.join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    writeFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), JSON.stringify({ model: "Gemini 3 Pro (High)" }));
+    // agy 1.6 leaves the model out of `init` when no --model is passed.
+    stubAgy(
+      [
+        JSON.stringify({ event: "init", conversation_id: "c1", init: { cwd: "/tmp", tools: [] } }),
+        JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "VERDICT: CLEAN\n" } }),
+      ].join("\n"),
+    );
+    const attempts: unknown[] = [];
+    expect(
+      await spawnAgyReview("prompt", "high", stubDir, { ...stubEnv, HOME: home }, undefined, undefined, {
+        onAttempt: (_attempt, metadata) => { attempts.push(metadata); },
+      }),
+    ).toBe(0);
+    expect(readFileSync(argvPath, "utf8")).not.toContain("--model");
+    expect(attempts).toMatchObject([{ actualModel: "Gemini 3 Pro (High)" }]);
   });
 
   test("reports failure when agy is missing from PATH", async () => {

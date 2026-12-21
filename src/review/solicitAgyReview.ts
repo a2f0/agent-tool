@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadConfig } from "../config";
@@ -171,6 +171,45 @@ export function extractAgyStreamResult(stdout: string): {
   return found;
 }
 
+/** Largest user settings file read for its default model; agy's own file is a few hundred bytes. */
+const AGY_SETTINGS_MAX_BYTES = 256 * 1024;
+
+/**
+ * The default model in the user's Antigravity CLI settings
+ * (`$HOME/.gemini/antigravity-cli/settings.json`, key `model`), which `agy`
+ * runs when no `--model` is passed and then leaves out of its `init` event.
+ * Only a regular file is read, and only a name `validModelId` accepts is
+ * returned; anything else, including a missing `HOME`, yields null.
+ */
+export function readAgyDefaultModel(env: ReviewerEnv): string | null {
+  const home = env.HOME;
+  if (!home || !path.isAbsolute(home)) return null;
+  const file = path.join(home, ".gemini", "antigravity-cli", "settings.json");
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > AGY_SETTINGS_MAX_BYTES) return null;
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    return isRecord(parsed) ? validModelId("agy", parsed.model) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The model an agy review ran: the stream's own report (`init.model`, present
+ * when `--model` is passed), else the requested `--model`, else the user's
+ * settings default that agy falls back to without one.
+ */
+export function resolveAgyActualModel(
+  reported: string | null,
+  requested: string | null | undefined,
+  env: ReviewerEnv,
+): string | null {
+  if (reported !== null) return reported;
+  if (requested) return validModelId("agy", requested);
+  return readAgyDefaultModel(env);
+}
+
 /**
  * Run `agy` over an already-built review prompt in an empty neutral working
  * directory (so repository-controlled `AGENTS.md`, `GEMINI.md`, hooks, MCP
@@ -233,7 +272,8 @@ export async function spawnAgyReview(
             env,
           },
         );
-        const parsed = extractAgyStreamResult(result.stdout ?? "");
+        const stream = extractAgyStreamResult(result.stdout ?? "");
+        const parsed = { ...stream, actualModel: resolveAgyActualModel(stream.actualModel, model, env) };
         const usageField = parsed.usage !== undefined ? { usage: parsed.usage } : {};
         if (exitCode !== 0) {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);

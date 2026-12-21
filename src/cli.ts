@@ -64,7 +64,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   repo base-health [--branch name] [--limit N]  CI health of the default branch's tip (GitHub only)
   policy check | toolchain check
   ci gate <needs.json|-> [--policy policy.json]
-  ci timings [--workflow file] [--limit N] [--gate job] | --run <id> | --job <id>
+  ci timings [--workflow file] [--limit N] [--gate job] | --run <id> | --job <id> | --json --workflow file [--since date]
                                         Which jobs hold a workflow's wall clock; ci timings --help lists options
   release plan <package.json> [--github-output] [--allow-private-source]
   release verify <package> <version> <merge-oid> --workflow name [--timeout seconds]
