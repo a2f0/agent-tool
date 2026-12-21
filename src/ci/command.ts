@@ -144,18 +144,43 @@ export function listCompletedRuns(
   return { runs, complete };
 }
 
+/** How long the export waits for GitHub's rate limit to reset, and how often per call. Mutable for tests. */
+export const RATE_LIMIT_WAIT = { maxWaitMs: 3_700_000, attempts: 3, now: () => Date.now() };
+
+const failureText = (failure: unknown): string => {
+  const stderr: unknown = typeof failure === "object" && failure !== null ? Reflect.get(failure, "stderr") : undefined;
+  return `${typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : ""}\n${failure instanceof Error ? failure.message : String(failure)}`;
+};
+
+/**
+ * `runRead` for the export's many reads: when GitHub reports a rate limit, wait until the core limit
+ * resets (as `gh api rate_limit` reports it, at most `maxWaitMs`) and read again, so a long backfill
+ * pauses instead of discarding what it read. Every other failure is thrown as before.
+ */
+export function readWaitingOnRateLimit(args: string[]): string {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return runRead("gh", args);
+    } catch (error) {
+      if (attempt >= RATE_LIMIT_WAIT.attempts || !/rate limit/i.test(failureText(error))) throw error;
+      const reset = Number(runRead("gh", ["api", "rate_limit", "--jq", ".resources.core.reset"])) * 1000;
+      const waitMs = Math.max(1000, Math.min(RATE_LIMIT_WAIT.maxWaitMs, (Number.isFinite(reset) ? reset : 0) - RATE_LIMIT_WAIT.now() + 1000));
+      writeSync(2, `ci timings: GitHub rate limit reached; waiting ${Math.ceil(waitMs / 1000)}s for it to reset.\n`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+    }
+  }
+}
+
 /** Whether a failed `gh api` call means the resource is gone (expired or deleted), not that the read failed. */
 export function goneFromGitHub(failure: unknown): boolean {
-  const stderr: unknown = typeof failure === "object" && failure !== null ? Reflect.get(failure, "stderr") : undefined;
-  const text = `${typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : ""}\n${failure instanceof Error ? failure.message : String(failure)}`;
-  return /\bHTTP 4(?:04|10)\b/.test(text);
+  return /\bHTTP 4(?:04|10)\b/.test(failureText(failure));
 }
 
 /** Turbo cache counts from one job's log; null when GitHub no longer serves the log. Any other failure, such as a rate limit, stops the export. */
 function jobTurbo(repo: string, jobId: number): TurboCounts | null {
   let text: string;
   try {
-    text = runRead("gh", ["api", "--allow-escape-sequences", `repos/${repo}/actions/jobs/${jobId}/logs`]);
+    text = readWaitingOnRateLimit(["api", "--allow-escape-sequences", `repos/${repo}/actions/jobs/${jobId}/logs`]);
   } catch (error) {
     if (goneFromGitHub(error)) return null;
     throw error;
@@ -168,7 +193,7 @@ function jobTurbo(repo: string, jobId: number): TurboCounts | null {
  * their timestamps out, and a re-run started during a long backfill cannot swap its jobs in.
  */
 function attemptJobs(repo: string, run: ListedRun): ExportJobInput[] {
-  return runRead("gh", ["api", "--paginate", `repos/${repo}/actions/runs/${run.id}/attempts/${run.attempt}/jobs?per_page=100`, "--jq", `.jobs[] | {${JOB_FIELDS}, createdAt: .created_at}`])
+  return readWaitingOnRateLimit(["api", "--paginate", `repos/${repo}/actions/runs/${run.id}/attempts/${run.attempt}/jobs?per_page=100`, "--jq", `.jobs[] | {${JOB_FIELDS}, createdAt: .created_at}`])
     .split("\n").filter(Boolean).map(line => JSON.parse(line) as ExportJobInput);
 }
 
@@ -177,10 +202,10 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   const since = args.since === undefined ? undefined : parseSinceDate(args.since);
   const count = since === undefined ? integer(args.limit, "--limit", 100, 1, GITHUB_FILTERED_RESULT_CAP) : integer(args.limit, "--limit", 20_000, 1, 20_000);
   const repo = repository().nameWithOwner;
-  const listed = listCompletedRuns(repo, { workflow: args.workflow, branch: args.branch, event: args.event }, { since, limit: count });
+  const listed = listCompletedRuns(repo, { workflow: args.workflow, branch: args.branch, event: args.event }, { since, limit: count }, <T,>(readArgs: string[]) => JSON.parse(readWaitingOnRateLimit(readArgs)) as T);
   const withJobs = listed.runs.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
   // Checked before any log read, the slow part of a backfill.
-  assert(args.gate === undefined || withJobs.every(run => !run.jobs.length) || withJobs.some(run => run.jobs.some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
+  assert(args.gate === undefined || withJobs.every(run => !executedJobs(run.jobs).length) || withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
   const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
     // The same rule `exportRuns` reports Turbo counts by, so no log is read only to be dropped.
     return { ...run, turbo: Object.fromEntries(executedJobs(run.jobs).map(job => [job.id, jobTurbo(repo, job.id)])) };

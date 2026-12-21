@@ -1038,13 +1038,17 @@ serves at most 1000 runs per filtered query, so the listing halves any
 created-date window that holds more. Without `--since` it reads the latest
 `--limit` runs (default 100, at most 1000). Every listing is bounded by
 creation time (up to the second it starts) and keeps only completed runs, so
-runs that start or finish while it pages cannot shift a page. Each run costs
-one jobs read, so a 90-day backfill of a busy workflow takes minutes; a
-`--gate` that names no job in any run exits 1 after the jobs reads.
-`--turbo-cache` then reads the log of every job that ran and counts its Turbo
-tasks by cache result, one more read per job; a log GitHub no longer serves
-(HTTP 404 or 410) counts as `null`, and any other failure, such as a rate
-limit, exits 1.
+runs that start or finish while it pages cannot shift a page. Reads are
+serial: one listing read per 100 runs (plus a few per crowded window), then one
+jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
+about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. When
+GitHub reports a rate limit, the export waits for the reset time
+`gh api rate_limit` gives (at most about an hour, three times per read) and
+reads again. A `--gate` that names no job that ran in any run exits 1 after the
+jobs reads. `--turbo-cache` then reads the log of every job that ran, one more
+read per job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
+no longer serves (HTTP 404 or 410) counts as `null`, and any other failure
+exits 1.
 
 An example, from a real run with its job list cut to one job:
 
@@ -1120,7 +1124,8 @@ An example, from a real run with its job list cut to one job:
 - `summary.conclusions` counts every listed run by its latest attempt's
   conclusion (`unknown` when GitHub gives none) and `reruns` counts runs whose
   latest attempt is above 1. `wallMs`,
-  `startLagMs` (nearest-rank `p50` and `p90`, 0 with no runs), and
+  `startLagMs` (nearest-rank `p50` and `p90`; 0 when `summary.runs` is 0, so
+  check it first), and
   `lastToFinish` cover only `summary.runs`: successful first attempts in which
   a job ran and the gate job, when named, exists; `excluded` counts the rest
   by the first reason that applies. `summary.turbo` sums every listed run.

@@ -148,7 +148,7 @@ function githubFixture(state: Record<string, unknown>) {
   const bin = path.join(root, ".git/bin"); mkdirSync(bin);
   const stateFile = path.join(root, ".git/state.json"); writeFileSync(stateFile, JSON.stringify(state));
   writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const a = process.argv.slice(2), s = JSON.parse(readFileSync(process.env.API_STATE, "utf8"));
 appendFileSync(process.env.API_STATE + ".calls", JSON.stringify(a) + "\\n");
 const say = value => console.log(JSON.stringify(value)), target = a.find(arg => arg.startsWith("repos/")) ?? "";
@@ -158,7 +158,8 @@ else if (/\\/actions\\/(workflows\\/[^/]+\\/)?runs\\?/.test(target)) say(s.pages
 else if (/\\/actions\\/runs\\/\\d+\\/attempts\\/\\d+\\/jobs/.test(target)) for (const job of s.attempts[target.match(/runs\\/(\\d+\\/attempts\\/\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+\\/jobs/.test(target)) for (const job of s.jobs[target.match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
 else if (/\\/actions\\/runs\\/\\d+$/.test(target)) say({ createdAt: s.createdAt });
-else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) { const failure = s.logErrors?.[target.match(/jobs\\/(\\d+)\\/logs/)[1]]; if (failure) { console.error(failure); process.exit(1); } process.stdout.write(s.log); }
+else if (/\\/actions\\/jobs\\/\\d+\\/logs$/.test(target)) { const id = target.match(/jobs\\/(\\d+)\\/logs/)[1], marker = process.env.API_STATE + ".limited-" + id; if (s.rateLimitedOnce === Number(id) && !existsSync(marker)) { writeFileSync(marker, ""); console.error("gh: API rate limit exceeded for user ID 1. (HTTP 403)"); process.exit(1); } const failure = s.logErrors?.[id]; if (failure) { console.error(failure); process.exit(1); } process.stdout.write(s.log); }
+else if (a[1] === "rate_limit") say(Math.floor(Date.now() / 1000));
 else { console.error("unexpected gh call " + a.join(" ")); process.exit(1); }
 `);
   chmodSync(path.join(bin, "gh"), 0o755);
@@ -384,16 +385,23 @@ test("--json exports one workflow's runs, reads each listed attempt's own jobs a
   ]);
 }, 20_000);
 
-test("--json counts an expired log as null but stops on any other log failure, and checks --gate before reading logs", () => {
+test("--json counts an expired log as null, waits out a rate limit, stops on any other log failure, and checks --gate before reading logs", () => {
   const listed = { id: 11, status: "completed", event: "push", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(10) };
   const state = { exportPages: { 1: { total: 1, runs: [listed] } }, attempts: { "11/attempts/1": [job(1, "Lint", 1, 4), job(2, "CI gate", 4, 5)] }, log, logErrors: { 1: "gh: Not Found (HTTP 404)" } };
   const expired = githubFixture(state).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
   expect(expired.status).toBe(0);
   expect(JSON.parse(expired.stdout).runs[0].jobs.map((item: { turbo: unknown }) => item.turbo)).toEqual([null, { hit: 2, miss: 1, bypass: 0 }]);
-  const limited = githubFixture({ ...state, logErrors: { 2: "gh: API rate limit exceeded for user ID 1. (HTTP 403)" } }).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
-  expect(limited.status).toBe(1);
-  expect(limited.stderr).toContain("rate limit");
-  expect(limited.stdout).toBe("");
+  const forbidden = githubFixture({ ...state, logErrors: { 2: "gh: Resource not accessible by integration (HTTP 403)" } }).timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(forbidden.status).toBe(1);
+  expect(forbidden.stderr).toContain("HTTP 403");
+  expect(forbidden.stdout).toBe("");
+  // A rate limit pauses until GitHub's reset time and reads again instead of losing the export.
+  const limitedFixture = githubFixture({ ...state, logErrors: {}, rateLimitedOnce: 2 });
+  const limited = limitedFixture.timings(["--json", "--workflow", "ci.yml", "--turbo-cache"]);
+  expect(limited.status).toBe(0);
+  expect(limited.stderr).toContain("GitHub rate limit reached; waiting");
+  expect(JSON.parse(limited.stdout).summary.turbo).toEqual({ hit: 4, miss: 2, bypass: 0 });
+  expect(limitedFixture.calls().filter(call => call.some(arg => arg.endsWith("/jobs/2/logs")))).toHaveLength(2);
   const typo = githubFixture(state);
   const wrongGate = typo.timings(["--json", "--workflow", "ci.yml", "--gate", "CI Gate", "--turbo-cache"]);
   expect(wrongGate.status).toBe(1);
