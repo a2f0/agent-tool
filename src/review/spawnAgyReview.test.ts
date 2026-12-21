@@ -227,6 +227,25 @@ describe("spawnAgyReview", () => {
     ).toBe(0);
     expect(readFileSync(argvPath, "utf8")).not.toContain("--model");
     expect(attempts).toMatchObject([{ actualModel: "Gemini 3 Pro (High)" }]);
+
+    // A run that ends before any result event records no model, and --model skips the settings default.
+    stubAgy(`${JSON.stringify({ event: "init", conversation_id: "c1", init: {} })}\n`, 3);
+    attempts.length = 0;
+    expect(
+      await spawnAgyReview("prompt", "high", stubDir, { ...stubEnv, HOME: home }, undefined, undefined, {
+        onAttempt: (_attempt, metadata) => { attempts.push(metadata); },
+      }),
+    ).toBe(3);
+    expect(attempts).toMatchObject([{ actualModel: null }]);
+    stubAgy(`${JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "VERDICT: CLEAN\n" } })}\n`);
+    attempts.length = 0;
+    expect(
+      await spawnAgyReview("prompt", "high", stubDir, { ...stubEnv, HOME: home }, undefined, undefined, {
+        model: "gemini-4-neon-low",
+        onAttempt: (_attempt, metadata) => { attempts.push(metadata); },
+      }),
+    ).toBe(0);
+    expect(attempts).toMatchObject([{ actualModel: null }]);
   });
 
   test("reports failure when agy is missing from PATH", async () => {

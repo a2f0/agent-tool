@@ -202,17 +202,17 @@ export function readAgyDefaultModel(env: ReviewerEnv): string | null {
 
 /**
  * The model an agy review ran: the stream's own report (`init.model`, present
- * when `--model` is passed), else, only when no `--model` was passed, the
- * user's settings default that agy falls back to. A requested model the stream
- * does not confirm stays unrecorded (null), like every other reviewer's.
+ * when `--model` is passed), else the settings default read before the run
+ * (null when `--model` was passed), but only when a terminal `result` event
+ * shows agy actually ran a turn. A requested model the stream does not
+ * confirm, or a run that ended before agy chose a model, stays unrecorded.
  */
 export function resolveAgyActualModel(
-  reported: string | null,
-  requested: string | null | undefined,
-  env: ReviewerEnv,
+  stream: { readonly actualModel: string | null; readonly status: string | null },
+  settingsDefault: string | null,
 ): string | null {
-  if (reported !== null) return reported;
-  return requested ? null : readAgyDefaultModel(env);
+  if (stream.actualModel !== null) return stream.actualModel;
+  return stream.status !== null ? settingsDefault : null;
 }
 
 /**
@@ -261,6 +261,8 @@ export async function spawnAgyReview(
         );
       }
     }
+    // Read once, before the run, so an edit made during a long review is not credited to it.
+    const settingsDefault = model ? null : readAgyDefaultModel(env);
     return await relayReviewWithRetry(
       "agy",
       async () => {
@@ -278,7 +280,7 @@ export async function spawnAgyReview(
           },
         );
         const stream = extractAgyStreamResult(result.stdout ?? "");
-        const parsed = { ...stream, actualModel: resolveAgyActualModel(stream.actualModel, model, env) };
+        const parsed = { ...stream, actualModel: resolveAgyActualModel(stream, settingsDefault) };
         const usageField = parsed.usage !== undefined ? { usage: parsed.usage } : {};
         if (exitCode !== 0) {
           if (parsed.error) process.stderr.write(`agy review error: ${parsed.error}\n`);

@@ -1030,7 +1030,8 @@ options with another's exits 1.
 
 `ci timings --json --workflow <file|id>` prints one stable JSON object
 (`schemaVersion: 1`) describing every completed run of the workflow, whatever
-its conclusion or attempt; `--branch` and `--event` filter as above, and no run
+its conclusion, as of its latest attempt (GitHub lists a re-run run once, so an
+earlier attempt's conclusion and timings are not reported); `--branch` and `--event` filter as above, and no run
 carries its branch name. `--since YYYY-MM-DD` reads every run created on or
 after that UTC date (at most `--limit`, default and maximum 20000); GitHub
 serves at most 1000 runs per filtered query, so the listing halves any
@@ -1103,7 +1104,8 @@ An example, from a real run with its job list cut to one job:
 
 - Top level: the filters as given (`null` when absent), the effective `limit`,
   `listed` (runs reported), and `complete`, false when `--limit` or GitHub's
-  cap stopped the listing before the last matching run.
+  cap stopped the listing before the last matching run (a single second
+  holding more than 1000 runs, which GitHub cannot list in full).
 - `runs` are newest first. Times are GitHub's ISO strings; durations are
   integer milliseconds. `startedAt` is the attempt's start. `wallMs` runs from
   the attempt's start (`createdAt` for attempt 1, `startedAt` for a re-run) to
@@ -1115,8 +1117,9 @@ An example, from a real run with its job list cut to one job:
 - `jobs` are in start order. `durationMs` is `null` for a job that did not run
   (skipped, or missing a timestamp); `queueMs` is the time from the job's
   creation to its start, `null` when either is missing.
-- `summary.conclusions` counts every listed run by conclusion (`unknown` when
-  GitHub gives none) and `reruns` counts attempts above 1. `wallMs`,
+- `summary.conclusions` counts every listed run by its latest attempt's
+  conclusion (`unknown` when GitHub gives none) and `reruns` counts runs whose
+  latest attempt is above 1. `wallMs`,
   `startLagMs` (nearest-rank `p50` and `p90`, 0 with no runs), and
   `lastToFinish` cover only `summary.runs`: successful first attempts in which
   a job ran and the gate job, when named, exists; `excluded` counts the rest

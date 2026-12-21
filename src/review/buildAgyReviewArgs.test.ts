@@ -199,6 +199,11 @@ describe("agy reported model names", () => {
       expect(isAgyReportedModel(name), name).toBe(false);
       expect(validModelId("agy", name)).toBeNull();
     }
+    // Deliberately narrower than REVIEW_MODEL_PATTERN for reported ids: matrix's report schema rejects these.
+    for (const name of ["gemini@latest", "gemini+pro", "_gemini"]) {
+      expect(isValidReviewModel("agy", name), name).toBe(true);
+      expect(validModelId("agy", name), name).toBeNull();
+    }
     // Other reviewers and configured models keep the narrower no-space rule.
     expect(validModelId("claude", "Gemini 3 Pro (High)")).toBeNull();
     expect(isValidReviewModel("agy", "Gemini 3 Pro (High)")).toBe(false);
@@ -218,13 +223,16 @@ describe("resolveAgyActualModel", () => {
   const settings = path.join(settingsDir, "settings.json");
   afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-  test("prefers the stream's report, and reads the settings default only without --model", () => {
+  test("prefers the stream's report, and takes the settings default only when agy ran a turn", () => {
+    expect(resolveAgyActualModel({ actualModel: "gemini-4-neon-low", status: "SUCCESS" }, "Gemini 4 Neon (XHigh)")).toBe("gemini-4-neon-low");
+    expect(resolveAgyActualModel({ actualModel: null, status: "SUCCESS" }, "Gemini 4 Neon (XHigh)")).toBe("Gemini 4 Neon (XHigh)");
+    expect(resolveAgyActualModel({ actualModel: null, status: "ERROR" }, "Gemini 4 Neon (XHigh)")).toBe("Gemini 4 Neon (XHigh)");
+    // No result event: agy may have stopped before choosing a model.
+    expect(resolveAgyActualModel({ actualModel: null, status: null }, "Gemini 4 Neon (XHigh)")).toBeNull();
+    // With --model the caller passes no default: an unconfirmed requested model is not assumed.
+    expect(resolveAgyActualModel({ actualModel: null, status: "SUCCESS" }, null)).toBeNull();
     writeFileSync(settings, JSON.stringify({ model: "Gemini 4 Neon (XHigh)", permissions: {} }));
-    expect(resolveAgyActualModel("gemini-4-neon-low", "gemini-4-neon-high", { HOME: home })).toBe("gemini-4-neon-low");
-    // A requested model agy did not confirm is not assumed, and the settings default did not run.
-    expect(resolveAgyActualModel(null, "gemini-4-neon-high", { HOME: home })).toBeNull();
-    expect(resolveAgyActualModel(null, null, { HOME: home })).toBe("Gemini 4 Neon (XHigh)");
-    expect(resolveAgyActualModel(null, undefined, { HOME: home })).toBe("Gemini 4 Neon (XHigh)");
+    expect(readAgyDefaultModel({ HOME: home })).toBe("Gemini 4 Neon (XHigh)");
   });
 
   test("records nothing for a missing, malformed, or untrusted settings default", () => {

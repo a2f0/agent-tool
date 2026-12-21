@@ -331,6 +331,12 @@ test("a --since listing halves windows past GitHub's 1000-run cap and keeps ever
   const limited = listCompletedRuns("o/r", { workflow: "ci.yml" }, { since: start, now, limit: 150 }, fakeListing(all).read);
   expect(limited.complete).toBe(false);
   expect(limited.runs.map(item => item.id)).toEqual(Array.from({ length: 150 }, (_, index) => 2500 - index));
+  // A second GitHub cannot list in full makes the listing incomplete, but older windows are still read.
+  const crowded = [...Array.from({ length: 1001 }, (_, index) => listedRun(20_000 + index, start + 600_000)), listedRun(1, start), listedRun(2, start + 1_200_000)];
+  const partial = listCompletedRuns("o/r", {}, { since: start, now: start + 1_800_000, limit: 20_000 }, fakeListing(crowded).read);
+  expect(partial.complete).toBe(false);
+  expect(partial.runs.map(item => item.id)).toContain(1);
+  expect(partial.runs.map(item => item.id)).toContain(2);
   // A date after now lists nothing.
   expect(listCompletedRuns("o/r", {}, { since: now + 86_400_000, now, limit: 10 }, fakeListing(all).read)).toEqual({ runs: [], complete: true });
 });

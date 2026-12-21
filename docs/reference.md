@@ -1073,10 +1073,12 @@ Each harness runs with its own read-only protections:
   Its `actualModel` is the model the stream reports (agy 1.6 names it in the
   `init` event only when `--model` is passed), else, without `--model`, the
   `model` in `$HOME/.gemini/antigravity-cli/settings.json` that agy falls back
-  to. A reported name may be a CLI id (`gemini-4-neon-low`) or a
+  to, read once before the run and recorded only when a `result` event shows
+  agy ran a turn. A reported name may be a CLI id (`gemini-4-neon-low`) or a
   display name (`Gemini 3 Pro (High)`: words starting with a capital, digit, or
-  bracket, within matrix's report `MODEL_PATTERN`); anything else is recorded as
-  `null`. `--model` and `review.agyModel` still take ids without spaces.
+  bracket, within matrix's report `MODEL_PATTERN`); anything else, including
+  ids `--model` accepts but that pattern does not (`@`, `+`, a leading `_`), is
+  recorded as `null`. `--model` and `review.agyModel` still take ids without spaces.
 - **Claude**: safe mode, read-only tools, and `--output-format json` so
   `actualModel`, token usage, cost, and structured error status are recorded
   without changing the verdict gate.

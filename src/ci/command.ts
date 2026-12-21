@@ -2,7 +2,7 @@
 import { writeSync } from "node:fs";
 import { runRead } from "../git/prContext";
 import { assert, flag, json, option, output, repository } from "../workflows/core";
-import { type ExportJobInput, type ExportRunInput, exportRuns, parseJobLog, runSteps, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
+import { type ExportJobInput, type ExportRunInput, executedJobs, exportRuns, parseJobLog, runSteps, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
 
 export const CI_TIMINGS_USAGE = `Usage: agent-tool ci timings [--workflow <file|id>] [--branch <name>] [--event <event>] [--limit <n>] [--gate <job>] [--threshold <minutes>]
        agent-tool ci timings --run <run-id> [--min-seconds <n>]
@@ -102,18 +102,19 @@ export function listCompletedRuns(
     return result;
   };
   const seen = new Map<number, ListedRun>();
-  // Pages one query until it is exhausted or `limit` runs are held; false when `limit` or the cap stopped it.
-  const drain = (created: string, first: RunPage): boolean => {
+  // How one query's paging ended: exhausted, stopped by `limit`, or cut off at GitHub's cap.
+  type Drained = "done" | "limit" | "cap";
+  const drain = (created: string, first: RunPage): Drained => {
     let current = first;
     for (let number = 1; ; ) {
       for (const { status, ...run } of current.runs) {
         if (status !== "completed" || seen.has(run.id)) continue;
-        if (seen.size >= window.limit) return false;
+        if (seen.size >= window.limit) return "limit";
         seen.set(run.id, run);
       }
       const served = Math.min(current.total, GITHUB_FILTERED_RESULT_CAP);
       // GitHub stops serving a filtered query at its cap; runs past it are missing, not absent.
-      if (current.runs.length < 100 || number * 100 >= served) return current.total <= GITHUB_FILTERED_RESULT_CAP;
+      if (current.runs.length < 100 || number * 100 >= served) return current.total <= GITHUB_FILTERED_RESULT_CAP ? "done" : "cap";
       current = page(created, ++number);
     }
   };
@@ -121,19 +122,23 @@ export function listCompletedRuns(
   let complete: boolean;
   if (window.since === undefined) {
     const created = `<=${isoSecond(now)}`;
-    complete = drain(created, page(created, 1));
+    complete = drain(created, page(created, 1)) === "done";
   } else {
+    let capped = false;
     // Newer half first, so runs arrive newest first; whole seconds, since `created` ranges are inclusive.
-    const visit = (from: number, to: number): boolean => {
+    // Only `limit` stops the walk: a single second GitHub cannot list in full is noted and older windows still read.
+    const visit = (from: number, to: number): "done" | "limit" => {
       const created = `${isoSecond(from)}..${isoSecond(to)}`;
       const first = page(created, 1);
       if (first.total > GITHUB_FILTERED_RESULT_CAP && to > from) {
         const middle = from + Math.floor((to - from) / 2000) * 1000;
-        return visit(middle + 1000, to) && visit(from, middle);
+        return visit(middle + 1000, to) === "limit" ? "limit" : visit(from, middle);
       }
-      return drain(created, first);
+      const drained = drain(created, first);
+      if (drained === "cap") capped = true;
+      return drained === "limit" ? "limit" : "done";
     };
-    complete = now < window.since || visit(window.since, now);
+    complete = now < window.since || (visit(window.since, now) === "done" && !capped);
   }
   const runs = [...seen.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id - a.id);
   return { runs, complete };
@@ -175,8 +180,8 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   // Checked before any log read, the slow part of a backfill.
   assert(args.gate === undefined || withJobs.every(run => !run.jobs.length) || withJobs.some(run => run.jobs.some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
   const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
-    const ran = run.jobs.filter(job => job.conclusion !== "skipped" && job.startedAt && job.completedAt);
-    return { ...run, turbo: Object.fromEntries(ran.map(job => [job.id, jobTurbo(repo, job.id)])) };
+    // The same rule `exportRuns` reports Turbo counts by, so no log is read only to be dropped.
+    return { ...run, turbo: Object.fromEntries(executedJobs(run.jobs).map(job => [job.id, jobTurbo(repo, job.id)])) };
   });
   const report = exportRuns(runs, { gate: args.gate, turboCache: args.turboCache });
   output({
