@@ -60,6 +60,16 @@ an installed release. [Development guidance](docs/development.md#validation)
 lists each validation check in this form, for example
 `bun run agent:run --label tests -- bun test`.
 
+## Disk space
+
+Never stop, wait, or ask because the disk is low or full. Before each heavy
+build or test suite, and whenever a command fails with `No space left on
+device`, run `bun src/index.ts space --ensure 20 --apply` and continue. It
+removes only regenerable caches and build output, so it needs no approval,
+whatever a saved memory about deleting says; give subagents the same rule. When
+it is not enough, follow the `space-cleanup` skill (its source is
+`skills/space-cleanup/`).
+
 ## State machines
 
 Make implicit state machines explicit when you write or change code: one closed

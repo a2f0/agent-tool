@@ -397,14 +397,16 @@ that check is all it does, and it lists no processes and scans nothing when
 enough is free. With `--apply` it cleans caches and build output, never
 dependencies, one repository at a time, and stops as soon as enough is free:
 first the linked worktrees of the repository (or of the workspace and its
-checkouts), then that repository itself, then the matches `--siblings` finds
+checkouts), then the repository itself (or the checkouts, then the workspace),
+then the matches `--siblings` finds
 that have been idle for 8 hours, as with `--min-age 8h`, and last the
 `--machine` caches. Every busy check and removal check above applies. A
 repository it could not scan or clean is reported but does not change the exit
 status, which says only whether the space is there. It combines with `--apply`
 and `--json` alone; `--json` prints `{ applied, workspace, ensure: { wanted,
-reached }, free: { before, after }, repos, machine }` in bytes, with only the
-repositories and caches it got to.
+reached }, free: { before, after }, repos, machine, stopped? }` in bytes, with only
+the repositories and caches it got to. A process list it cannot read exits 2
+before anything was cleaned; later, the run ends there and `stopped` says why.
 
 The text report of the other forms ends with the volume's free space before and after; their `--json`
 prints `{ applied, workspace, tiers, minAgeMs?, free: { before, after }, totals: { caches,

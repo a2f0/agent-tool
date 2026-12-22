@@ -818,12 +818,12 @@ describe("space cleanup", () => {
         { id: "docker", description: "Docker", reportOnly: true, bytes: 9 * GIB },
       ];
       const total = () => freeBytes() + (cacheCleaned ? 5 * GIB : 0);
-      const run = (argv: string[], options: { procs?: Proc[]; now?: () => number; cwd?: string } = {}) => {
+      const run = (argv: string[], options: { procs?: Proc[]; discover?: () => Proc[]; now?: () => number; cwd?: string } = {}) => {
         let output = "";
         const print = (text: string) => {
           output += text;
         };
-        const code = space(argv, options.cwd ?? app, () => options.procs ?? [], print, options.now ?? (() => Date.now() + 24 * 60 * 60 * 1000), undefined, total, caches);
+        const code = space(argv, options.cwd ?? app, options.discover ?? (() => options.procs ?? []), print, options.now ?? (() => Date.now() + 24 * 60 * 60 * 1000), undefined, total, caches);
         return { code, output };
       };
       return { ...roots, built, run };
@@ -881,10 +881,67 @@ describe("space cleanup", () => {
       expect(output).toContain("app-wt skipped, busy: cargo 900001");
     }, 30_000);
 
+    test("from a matrix workspace, cleans its checkouts' worktrees before the checkouts and itself", () => {
+      const workspace = realpathSync(tempDir("space-ensure-matrix"));
+      const make = (root: string, ignore: string) => {
+        mkdirSync(root, { recursive: true });
+        gitInit(root);
+        write(root, { ".gitignore": ignore, "Cargo.toml": "[package]" });
+        gitIn(root, "add", ".");
+        gitIn(root, "commit", "-qm", "init");
+      };
+      make(workspace, "target/\ncheckouts/\n");
+      write(workspace, { "matrix.json": "{}" });
+      const checkout = path.join(workspace, "checkouts", "app");
+      make(checkout, "target/\n");
+      const worktree = path.join(realpathSync(tempDir("space-ensure-wt")), "slice");
+      gitIn(checkout, "worktree", "add", "-q", "-b", "feat/slice", worktree);
+      const order = [worktree, checkout, workspace];
+      for (const root of order) write(root, { "target/debug/app": "x" });
+      const left = () => order.filter(root => existsSync(path.join(root, "target")));
+      const until = (gone: number) => space(["--ensure", String(gone), "--apply"], workspace, () => [], () => {}, Date.now, undefined, () => (3 - left().length) * GIB, () => []);
+      for (const gone of [1, 2, 3]) {
+        expect(until(gone)).toBe(0);
+        expect(left()).toEqual(order.slice(gone));
+      }
+    }, 30_000);
+
+    test("reports what it cleaned when processes can no longer be listed, and why it stopped", () => {
+      const { worktree, built, run } = clones();
+      let calls = 0;
+      // One listing for the stage, one just before the first repository; the next repository's check fails.
+      const discover = (): Proc[] => {
+        if (++calls > 3) throw new Error("cannot list processes with lsof");
+        return [];
+      };
+      const { code, output } = run(["--ensure", "500", "--apply"], { discover });
+      expect(code).toBe(1);
+      expect(built(worktree)).toBe(false);
+      expect(output).toContain("app-wt cleaned");
+      expect(output).toEndWith("Stopped early: cannot list processes with lsof\nFree: 1.0 GiB -> 21.0 GiB, still below 500.0 GiB");
+      const nothing = () => run(["--ensure", "500", "--apply"], { discover: () => { throw new Error("cannot list processes with lsof"); } });
+      expect(nothing).toThrow("cannot list processes");
+    }, 30_000);
+
+    test("names a repository it could not clean", () => {
+      const { app, worktree, run } = clones();
+      let calls = 0;
+      // Credentials appear in the build output between the scan and the removal.
+      const discover = (): Proc[] => {
+        if (++calls === 2) write(worktree, { "target/.env": "SECRET=1" });
+        return [];
+      };
+      const { code, output } = run(["--ensure", "11", "--apply"], { discover });
+      expect(code).toBe(0);
+      expect(output).toContain("app-wt not cleaned\n    FAILED target: contains target/.env");
+      expect(existsSync(path.join(worktree, "target/debug/app"))).toBe(true);
+      expect(existsSync(path.join(app, "target"))).toBe(false);
+    }, 30_000);
+
     test("rejects options that would widen it, and sizes that are not positive", () => {
       for (const extra of [["app"], ["--deps"], ["--builds"], ["--machine"], ["--siblings"], ["--include-busy"], ["--min-age", "1h"]])
         expect(() => parseOptions(["--ensure", "20", ...extra])).toThrow("--ensure chooses what to clean");
-      for (const value of ["0", "-1", "lots", "20MB", ""]) expect(() => parseOptions(["--ensure", value])).toThrow("--ensure needs a number of GiB");
+      for (const value of ["0", "-1", "lots", "20MB", "", "9".repeat(400)]) expect(() => parseOptions(["--ensure", value])).toThrow("--ensure needs a number of GiB");
       expect(() => parseOptions(["--ensure"])).toThrow("--ensure needs a number of GiB");
       expect(parseOptions(["--ensure", "1.5GiB", "--apply"]).ensureBytes).toBe(1.5 * GIB);
     });

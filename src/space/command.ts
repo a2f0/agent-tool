@@ -168,7 +168,7 @@ export function parseOptions(argv: string[]): Options {
 function parseGibibytes(value: string | undefined): number {
   const match = /^(\d+(?:\.\d+)?)(?:GiB)?$/i.exec(value ?? "");
   const bytes = match ? Number(match[1]) * 1024 ** 3 : 0;
-  if (bytes <= 0) throw new Error(`--ensure needs a number of GiB, such as 20\n\n${SPACE_USAGE}`);
+  if (bytes <= 0 || !Number.isFinite(bytes)) throw new Error(`--ensure needs a number of GiB, such as 20\n\n${SPACE_USAGE}`);
   return bytes;
 }
 
@@ -290,21 +290,32 @@ interface Environment {
 /** How long a sibling must have been quiet before `--ensure` cleans it: the scheduled cleanup's rule. */
 const SIBLING_IDLE_MS = 8 * 60 * 60 * 1000;
 
+/** What `--ensure` removes from a repository; never installed dependencies. */
+const ENSURE_TIERS = new Set<Tier>(["caches", "builds"]);
+
 /**
  * `--ensure`: 0 when `wanted` bytes are free, else 1. With --apply it first
  * cleans caches and build outputs, cheapest to lose first, and stops at the
  * first repository or developer cache that leaves enough: the linked worktrees
- * of the caller's repository, the caller's repository itself, sibling clones
- * idle for 8 hours, then developer caches. Each repository is scanned only
- * when its turn comes, so a full disk gets room after the first one. Busy
- * checks and removal checks are the same as every other run's.
+ * of the caller's repository (or of its workspace and checkouts), then those
+ * repositories themselves with the caller's last, sibling clones idle for 8
+ * hours, then developer caches. Each repository is scanned only when its turn
+ * comes, so a full disk gets room after the first one. Busy checks and removal
+ * checks are the same as every other run's. When processes cannot be listed it
+ * throws before anything was cleaned, and afterwards stops and reports why.
  */
 function ensure(options: Options, wanted: number, cwd: string, env: Environment): number {
-  const { workspace, anchor, targets: own } = resolveTargets(cwd, [], { worktrees: options.apply });
+  const { workspace, anchor, targets: seeds } = resolveTargets(cwd, []);
   const before = env.freeBytes(anchor);
   const enough = () => env.freeBytes(anchor) >= wanted;
   const repos: RepoState[] = [];
   const machine: MachineItem[] = [];
+  const finish = (after: number, stopped?: string): number => {
+    const report: EnsureReport = { options, workspace, wanted, reached: after >= wanted, before, after, repos, machine, ...(stopped !== undefined ? { stopped } : {}) };
+    env.print(options.json ? ensureJson(report) : ensureText(report));
+    return report.reached ? 0 : 1;
+  };
+  if (!options.apply || before >= wanted) return finish(before);
 
   const cleanStage = (targets: Target[], roots: string[], stage: Options) => {
     if (enough()) return;
@@ -315,14 +326,18 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
       if (enough()) return;
       const repo = scanRepo(target, roots, busy, stage, table, env.now(), stage.tiers);
       repos.push(repo);
-      if (repo.outcome.status === "ready") cleanRepos([repo], roots, stage, env.discover, quietHarnessMinAgeMs, env.now, env.loadProcessTable);
+      if (repo.outcome.status === "ready" && repo.candidates.length > 0)
+        cleanRepos([repo], roots, stage, env.discover, quietHarnessMinAgeMs, env.now, env.loadProcessTable);
     }
   };
 
-  if (options.apply && !enough()) {
-    const stage: Options = { ...options, tiers: new Set<Tier>(["caches", "builds"]) };
+  let stopped: string | undefined;
+  try {
+    const stage: Options = { ...options, tiers: ENSURE_TIERS };
+    const own = resolveTargets(cwd, [], { worktrees: true }).targets;
     const ownRoots = own.map(target => target.root);
-    cleanStage([...own.filter(target => target.root !== anchor), ...own.filter(target => target.root === anchor)], ownRoots, stage);
+    const rank = (target: Target) => (target.root === anchor ? 2 : seeds.some(seed => seed.root === target.root) ? 1 : 0);
+    cleanStage(own.toSorted((a, b) => rank(a) - rank(b)), ownRoots, stage);
     if (!enough()) {
       const all = resolveTargets(cwd, [], { siblings: true }).targets;
       cleanStage(
@@ -338,12 +353,11 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
         applyMachine([item], env.discover);
       }
     }
+  } catch (error) {
+    if (repos.length === 0) throw error;
+    stopped = (error as Error).message;
   }
-
-  const after = env.freeBytes(anchor);
-  const report: EnsureReport = { options, workspace, wanted, reached: after >= wanted, before, after, repos, machine };
-  env.print(options.json ? ensureJson(report) : ensureText(report));
-  return report.reached ? 0 : 1;
+  return finish(env.freeBytes(anchor), stopped);
 }
 
 /** Everything an `--ensure` run found and did, as both reports print it. */
@@ -356,9 +370,11 @@ interface EnsureReport {
   readonly after: number;
   readonly repos: RepoState[];
   readonly machine: MachineItem[];
+  /** Why the run ended before its last stage, when processes could no longer be listed. */
+  readonly stopped?: string;
 }
 
-function ensureJson({ options, workspace, wanted, reached, before, after, repos, machine }: EnsureReport): string {
+function ensureJson({ options, workspace, wanted, reached, before, after, repos, machine, stopped }: EnsureReport): string {
   return JSON.stringify(
     {
       applied: options.apply,
@@ -367,31 +383,33 @@ function ensureJson({ options, workspace, wanted, reached, before, after, repos,
       free: { before, after },
       repos: repos.map(serializeRepo),
       machine: machine.map(({ apply: _apply, ...item }) => item),
+      ...(stopped !== undefined && { stopped }),
     },
     null,
     2,
   );
 }
 
-function ensureText({ options, wanted, reached, before, after, repos, machine }: EnsureReport): string {
+function ensureText({ options, wanted, reached, before, after, repos, machine, stopped }: EnsureReport): string {
   if (repos.length === 0 && machine.length === 0) {
     const state = `${size(after)} free, ${size(wanted)} wanted`;
-    return reached ? `Space: enough (${state}); nothing cleaned.` : `Space: LOW (${state}); rerun with --apply to clean until it is free.`;
+    return reached ? `Space: enough (${state}); nothing cleaned.` : `Space: LOW (${state})${options.apply ? "." : "; rerun with --apply to clean until it is free."}`;
   }
   const lines = [`Space cleanup until ${size(wanted)} is free: ${size(before)} free`];
-  const tiers = new Set<Tier>(["caches", "builds"]);
   for (const repo of repos) {
     // Most worktrees hold no build output: name only those cleaned or left with some.
     if (repo.candidates.length === 0 && repo.outcome.status !== "error") continue;
-    const failed = repo.outcome.status === "cleaned" ? repo.outcome.failed : [];
-    const bytes = selected(repo.candidates, tiers).reduce((sum, candidate) => sum + candidate.bytes, 0);
-    lines.push(`  ${size(bytes).padStart(10)}  ${repo.name}${repoStatus(repo.outcome) || " cleaned"}`);
+    const { removed, failed } = repo.outcome.status === "cleaned" ? repo.outcome : { removed: [], failed: [] };
+    const bytes = selected(repo.candidates, ENSURE_TIERS).reduce((sum, candidate) => sum + candidate.bytes, 0);
+    const cleaned = failed.length === 0 ? " cleaned" : removed.length > 0 ? " partly cleaned" : " not cleaned";
+    lines.push(`  ${size(bytes).padStart(10)}  ${repo.name}${repoStatus(repo.outcome) || cleaned}`);
     for (const failure of failed) lines.push(`    FAILED ${failure.path}: ${failure.error}`);
   }
   if (machine.length > 0) {
     lines.push("developer caches");
     for (const item of machine) lines.push(`  ${size(item.bytes).padStart(10)}  ${item.description}: ${machineState(item, options.apply) || "not needed"}`);
   }
+  if (stopped !== undefined) lines.push(`Stopped early: ${stopped}`);
   lines.push(`Free: ${size(before)} -> ${size(after)}, ${reached ? "enough" : `still below ${size(wanted)}`}`);
   return lines.join("\n");
 }
