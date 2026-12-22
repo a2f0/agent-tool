@@ -37,10 +37,14 @@ source, or a repository another process is working in.
   harness may be unable to start any command.
 - **Tell subagents the same.** A brief that says "delete nothing" needs this
   command as its exception, or they stop when the disk fills.
-- **When it exits 1**, run `agent-tool space --siblings --builds --deps --machine`
-  to see what is left. Remove `node_modules` with `--deps` only in your own
-  worktrees that are finished. Then go on with work that needs little space
-  (reviews, CI, edits), and run the command again before the next build.
+- **When it exits 1**, the space is in other repositories' clones or in ones at
+  work now. Run the same command from a matrix workspace on this machine (a
+  folder with `matrix.json` beside your clone, such as `../matrix`): there it
+  covers every managed repository's idle clones. Then
+  `agent-tool space --siblings --builds --deps` shows what is left; remove
+  `node_modules` with `--deps` only in your own worktrees that are finished. Go
+  on with work that needs little space (reviews, CI, edits), and run the
+  command again before the next build.
 - **When no command starts at all**, overwrite a large log or output file you
   created with a one-line file, using the harness's file-writing tool, and try
   again. If that does not help, keep retrying on the harness's timer or

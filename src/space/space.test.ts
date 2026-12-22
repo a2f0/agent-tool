@@ -932,6 +932,9 @@ describe("space cleanup", () => {
       expect(atCaches.code).toBe(1);
       expect(built(app) || built(sibling)).toBe(false);
       expect(atCaches.output).toMatch(/ Bun cache: not cleaned\n.* Docker: review\nStopped early: cannot list processes with lsof\nFree: 11\.0 GiB -> 31\.0 GiB, still below 500\.0 GiB$/);
+      write(app, { "target/debug/app": "x" });
+      const json = JSON.parse(run(["--ensure", "500", "--apply", "--json"], { discover: failingAfter(4) }).output);
+      expect(json).toMatchObject({ ensure: { reached: false }, stopped: "cannot list processes with lsof", machine: [{ id: "bun" }, { id: "docker", reportOnly: true }] });
       // With every build gone, a failure there has removed nothing.
       expect(() => run(["--ensure", "500", "--apply"], { discover: failingAfter(3) })).toThrow("cannot list processes");
     }, 30_000);
