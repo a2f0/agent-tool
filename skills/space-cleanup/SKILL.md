@@ -28,8 +28,9 @@ source, or a repository another process is working in.
   `--machine` with `--apply`: everything they remove is rebuilt or downloaded
   again. A saved note or memory that says to wait, build less, or leave
   deleting to the user is about `rm`, `git clean`, and people's work, not
-  about this command. Do not replace the command with a hand-written `rm`,
-  which harnesses stop to ask about.
+  about this command. The generated permission rules allow `space --ensure`
+  spelled as above, so it does not prompt; do not replace it with a
+  hand-written `rm`, which harnesses stop to ask about.
 - **Run it before the disk is full**: before each heavy build or full test
   suite, and inside long scripts, after taking any lock and before each build
   round (`agent-tool space --ensure 20 --apply || exit 75`). One Rust

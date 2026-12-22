@@ -954,6 +954,7 @@ describe("space cleanup", () => {
       expect(existsSync(path.join(app, "target"))).toBe(false);
     }, 30_000);
 
+    // The generated permission rules allow `space --ensure` by prefix, which is safe only while these are refused.
     test("rejects options that would widen it, and sizes that are not positive", () => {
       for (const extra of [["app"], ["--deps"], ["--builds"], ["--machine"], ["--siblings"], ["--include-busy"], ["--min-age", "1h"]])
         expect(() => parseOptions(["--ensure", "20", ...extra])).toThrow("--ensure chooses what to clean");
