@@ -9,7 +9,7 @@ import { gitIn, gitInit, tempDir, useCheckoutFixtures, write } from "../system/c
 import { formatAge, gitDirs, gitLockReason, parseDuration, recentActivity, recordedBusyProcesses } from "./activity";
 import { findCandidates, parseIgnored, parsePorcelain, protectedName, selected, unsafeReason } from "./candidates";
 import { parseOptions, repoTransition, space } from "./command";
-import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, isInstallingProcess, machineItems } from "./machine";
+import { applyMachine, cargoCacheRemovals, derivedDataRemovals, type Host, INSTALLING, isInstallingProcess, type MachineItem, machineItems } from "./machine";
 import { busyRoots, classifyPsStat, isExitingStat, isHarness, isLiveProcess, isMcpServer, type Proc, parseEtime, parseProcesses, processes } from "./processes";
 import { resolveTargets } from "./targets";
 
@@ -785,6 +785,109 @@ describe("space cleanup", () => {
       });
       expect(report.repos[0].candidates.map((candidate: { path: string }) => candidate.path).sort()).toEqual([...CACHES].sort());
     }, 30_000);
+  });
+
+  describe("--ensure", () => {
+    const GIB = 1024 ** 3;
+
+    /** A clone with a linked worktree and a sibling clone, each holding one `target` build and a free-space reading that grows as they go. */
+    function clones() {
+      const parent = realpathSync(tempDir("space-ensure"));
+      const make = (name: string) => {
+        const root = path.join(parent, name);
+        mkdirSync(root);
+        gitInit(root);
+        write(root, { ".gitignore": "target/\nnode_modules/\n", "Cargo.toml": "[package]" });
+        gitIn(root, "add", ".");
+        gitIn(root, "commit", "-qm", "init");
+        gitIn(root, "remote", "add", "origin", "git@github.com:a2f0/app.git");
+        return root;
+      };
+      const app = make("app");
+      const sibling = make("app2");
+      const worktree = path.join(parent, "app-wt");
+      gitIn(app, "worktree", "add", "-q", "-b", "feat/slice", worktree);
+      const roots = { app, sibling, worktree };
+      for (const root of Object.values(roots)) write(root, { "target/debug/app": "x", "node_modules/pkg/index.js": "x" });
+      const built = (root: string) => existsSync(path.join(root, "target"));
+      const freeBytes = () => (1 + 10 * Object.values(roots).filter(root => !built(root)).length) * GIB;
+      // Stands in for this machine's own caches, which a test must never clean.
+      let cacheCleaned = false;
+      const caches = (): MachineItem[] => [
+        { id: "bun", description: "Bun cache", reportOnly: false, bytes: 5 * GIB, apply: () => ((cacheCleaned = true), "cleaned") },
+        { id: "docker", description: "Docker", reportOnly: true, bytes: 9 * GIB },
+      ];
+      const total = () => freeBytes() + (cacheCleaned ? 5 * GIB : 0);
+      const run = (argv: string[], options: { procs?: Proc[]; now?: () => number; cwd?: string } = {}) => {
+        let output = "";
+        const print = (text: string) => {
+          output += text;
+        };
+        const code = space(argv, options.cwd ?? app, () => options.procs ?? [], print, options.now ?? (() => Date.now() + 24 * 60 * 60 * 1000), undefined, total, caches);
+        return { code, output };
+      };
+      return { ...roots, built, run };
+    }
+
+    test("only checks without --apply, and does nothing when enough is free", () => {
+      const { app, worktree, built, run } = clones();
+      expect(run(["--ensure", "20"])).toEqual({ code: 1, output: "Space: LOW (1.0 GiB free, 20.0 GiB wanted); rerun with --apply to clean until it is free." });
+      const unlisted = () => space(["--ensure", "1GiB", "--apply"], app, () => { throw new Error("listed processes"); }, () => {}, Date.now, undefined, () => GIB);
+      expect(unlisted()).toBe(0);
+      expect(built(app) && built(worktree)).toBe(true);
+    }, 30_000);
+
+    test("cleans the repository's worktrees first and stops once enough is free", () => {
+      const { app, sibling, worktree, built, run } = clones();
+      const { code, output } = run(["--ensure", "11", "--apply"]);
+      expect(code).toBe(0);
+      expect(built(worktree)).toBe(false);
+      expect(built(app) && built(sibling)).toBe(true);
+      expect(output).toMatch(/^Space cleanup until 11\.0 GiB is free: 1\.0 GiB free\n.*  app-wt cleaned\nFree: 1\.0 GiB -> 11\.0 GiB, enough$/);
+      // Installed dependencies are never part of it.
+      expect(existsSync(path.join(worktree, "node_modules/pkg/index.js"))).toBe(true);
+    }, 30_000);
+
+    test("reaches the current repository, then siblings only when they have been idle", () => {
+      const { app, sibling, worktree, built, run } = clones();
+      expect(run(["--ensure=21", "--apply"], { cwd: worktree }).code).toBe(0);
+      expect(built(app) || built(worktree)).toBe(false);
+      expect(built(sibling)).toBe(true);
+      const idle = run(["--ensure", "31", "--apply", "--json"]);
+      expect(idle.code).toBe(0);
+      expect(built(sibling)).toBe(false);
+      expect(JSON.parse(idle.output)).toMatchObject({ applied: true, ensure: { wanted: 31 * GIB, reached: true }, free: { before: 21 * GIB, after: 31 * GIB }, machine: [] });
+    }, 30_000);
+
+    test("keeps a sibling active in the last 8 hours, cleans developer caches instead, and exits 1 when still short", () => {
+      const { sibling, built, run } = clones();
+      const first = run(["--ensure", "26", "--apply"], { now: Date.now });
+      expect(first.code).toBe(0);
+      expect(built(sibling)).toBe(true);
+      expect(first.output).toContain("app2 skipped, recent: ");
+      expect(first.output).toMatch(/ Bun cache: cleaned\n.* Docker: review\nFree: 1\.0 GiB -> 26\.0 GiB, enough$/);
+      const short = run(["--ensure", "500", "--apply"], { now: Date.now });
+      expect(short.code).toBe(1);
+      expect(short.output).toEndWith("Free: 26.0 GiB -> 26.0 GiB, still below 500.0 GiB");
+    }, 30_000);
+
+    test("leaves a repository another process is working in, and moves on to the next", () => {
+      const { app, worktree, built, run } = clones();
+      const procs = [{ pid: 900001, ppid: 0, name: "cargo", args: "cargo test", cwd: worktree }];
+      const { code, output } = run(["--ensure", "11", "--apply"], { procs });
+      expect(code).toBe(0);
+      expect(built(worktree)).toBe(true);
+      expect(built(app)).toBe(false);
+      expect(output).toContain("app-wt skipped, busy: cargo 900001");
+    }, 30_000);
+
+    test("rejects options that would widen it, and sizes that are not positive", () => {
+      for (const extra of [["app"], ["--deps"], ["--builds"], ["--machine"], ["--siblings"], ["--include-busy"], ["--min-age", "1h"]])
+        expect(() => parseOptions(["--ensure", "20", ...extra])).toThrow("--ensure chooses what to clean");
+      for (const value of ["0", "-1", "lots", "20MB", ""]) expect(() => parseOptions(["--ensure", value])).toThrow("--ensure needs a number of GiB");
+      expect(() => parseOptions(["--ensure"])).toThrow("--ensure needs a number of GiB");
+      expect(parseOptions(["--ensure", "1.5GiB", "--apply"]).ensureBytes).toBe(1.5 * GIB);
+    });
   });
 
   test("rejects unknown options", () => {

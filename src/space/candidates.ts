@@ -220,8 +220,12 @@ export function unsafeReason(root: string, rel: string): string | undefined {
   return undefined;
 }
 
-/** Ignored, untracked, regenerable paths and dirty/untracked paths in one repository. */
-export function scanWorkingTree(root: string): { candidates: Candidate[]; dirty: string[] } {
+/**
+ * Ignored, untracked, regenerable paths and dirty/untracked paths in one
+ * repository; with `tiers`, only those tiers' paths, so a caller that will not
+ * remove dependencies does not wait for a search of every `node_modules`.
+ */
+export function scanWorkingTree(root: string, tiers?: ReadonlySet<Tier>): { candidates: Candidate[]; dirty: string[] } {
   const status = git(root, ["status", "--porcelain=v1", "-z", "--ignored=traditional", "--untracked-files=normal"]);
   if (!status.ok) throw new Error("git status failed");
   const { ignored, dirty } = parsePorcelain(status.stdout);
@@ -235,7 +239,8 @@ export function scanWorkingTree(root: string): { candidates: Candidate[]; dirty:
       if (existsSync(path.join(root, childRel))) found.push({ path: childRel, tier: childTier, bytes: 0 });
     }
   }
-  return { candidates: found.filter(candidate => unsafeReason(root, candidate.path) === undefined), dirty };
+  const wanted = tiers ? found.filter(candidate => tiers.has(candidate.tier)) : found;
+  return { candidates: wanted.filter(candidate => unsafeReason(root, candidate.path) === undefined), dirty };
 }
 
 /** Ignored, untracked, regenerable paths in one repository. */

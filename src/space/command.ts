@@ -82,9 +82,12 @@ export interface Options {
   readonly includeBusy: boolean;
   readonly siblings: boolean;
   readonly minAgeMs?: number;
+  /** Bytes that must be free: check, and with `apply` clean in stages until they are. */
+  readonly ensureBytes?: number;
 }
 
 export const SPACE_USAGE = `Usage: agent-tool space [checkout-or-path...] [--siblings] [--min-age <duration>] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]
+       agent-tool space --ensure <GiB> [--apply] [--json]
 
 Reports regenerable, git-ignored, untracked paths and removes them with --apply.
 From a matrix workspace it covers the workspace and every checkout, or the
@@ -102,6 +105,9 @@ named checkouts; elsewhere, the repository holding the working directory.
   --min-age <dur>  skip repositories active within <dur> (e.g. 30m, 8h, 1d); without --deps,
                    allows cleaning quiet agent harnesses older than <dur> with no worker children
   --include-busy   clean repositories other processes are working in
+  --ensure <GiB>   exit 0 when that much is free, else 1; with --apply, first clean caches and
+                   build outputs until it is: this repository's linked worktrees, this
+                   repository, siblings idle for 8 hours, then developer caches
   --apply          remove what the report lists; without it nothing changes
   --json           JSON output for agents`;
 
@@ -127,6 +133,7 @@ export function parseOptions(argv: string[]): Options {
   const tiers = new Set<Tier>(["caches"]);
   const switches: Switches = { apply: false, json: false, machine: false, includeBusy: false, siblings: false };
   let minAgeMs: number | undefined;
+  let ensureBytes: number | undefined;
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === "--min-age" || arg.startsWith("--min-age=")) {
@@ -139,6 +146,11 @@ export function parseOptions(argv: string[]): Options {
       }
       continue;
     }
+    if (arg === "--ensure" || arg.startsWith("--ensure=")) {
+      const value = arg === "--ensure" ? argv[++index] : arg.slice("--ensure=".length);
+      ensureBytes = parseGibibytes(value);
+      continue;
+    }
     const field = SWITCHES.get(arg);
     const tier = TIER_OPTIONS.get(arg);
     if (field) switches[field] = true;
@@ -146,7 +158,18 @@ export function parseOptions(argv: string[]): Options {
     else if (arg.startsWith("-")) throw new Error(`unknown option ${arg}\n\n${SPACE_USAGE}`);
     else names.push(arg);
   }
-  return { names, tiers, ...switches, ...(minAgeMs !== undefined ? { minAgeMs } : {}) };
+  // Its stages choose what to clean; an option that widened them would remove more than "enough space" needs.
+  if (ensureBytes !== undefined && (names.length > 0 || tiers.size > 1 || switches.machine || switches.includeBusy || switches.siblings || minAgeMs !== undefined))
+    throw new Error(`--ensure chooses what to clean; combine it only with --apply and --json\n\n${SPACE_USAGE}`);
+  return { names, tiers, ...switches, ...(minAgeMs !== undefined ? { minAgeMs } : {}), ...(ensureBytes !== undefined ? { ensureBytes } : {}) };
+}
+
+/** Bytes in a positive number of GiB, written `20` or `20GiB`. */
+function parseGibibytes(value: string | undefined): number {
+  const match = /^(\d+(?:\.\d+)?)(?:GiB)?$/i.exec(value ?? "");
+  const bytes = match ? Number(match[1]) * 1024 ** 3 : 0;
+  if (bytes <= 0) throw new Error(`--ensure needs a number of GiB, such as 20\n\n${SPACE_USAGE}`);
+  return bytes;
 }
 
 function size(bytes: number | undefined): string {
@@ -219,14 +242,17 @@ export function space(
   print: (text: string) => void = PRINT,
   now: () => number = Date.now,
   loadProcessTable: () => Map<number, ProcessRow> = processTable,
+  freeBytes: (directory: string) => number = free,
+  developerCaches: (procs: Proc[]) => MachineItem[] = machineItems,
 ): number {
   if (argv.includes("--help") || argv.includes("-h")) {
     print(SPACE_USAGE);
     return 0;
   }
   const options = parseOptions(argv);
+  if (options.ensureBytes !== undefined) return ensure(options, options.ensureBytes, cwd, { discover, print, now, loadProcessTable, freeBytes, developerCaches });
   const { workspace, anchor, targets } = resolveTargets(cwd, options.names, { siblings: options.siblings });
-  const before = free(anchor);
+  const before = freeBytes(anchor);
   const quietHarnessMinAgeMs = options.minAgeMs !== undefined && !options.tiers.has("deps") ? options.minAgeMs : undefined;
   const procs = listProcesses(discover, options.includeBusy);
   const targetRoots = targets.map(target => target.root);
@@ -235,20 +261,139 @@ export function space(
   const scanTable = lazyTable(loadProcessTable);
   const scanNow = now();
   const repos: RepoState[] = targets.map(target => scanRepo(target, targetRoots, busy, options, scanTable, scanNow));
-  const machine = options.machine ? machineItems(procs) : [];
+  const machine = options.machine ? developerCaches(procs) : [];
 
   // A repository that could not be scanned was not cleaned: report it as a failure.
   let failures = repos.filter(repo => repo.outcome.status === "error").length;
   if (options.apply) {
-    failures += cleanRepos(repos, targets, options, discover, quietHarnessMinAgeMs, now, loadProcessTable);
+    failures += cleanRepos(repos, targetRoots, options, discover, quietHarnessMinAgeMs, now, loadProcessTable);
     // --include-busy covers repositories only: package caches and DerivedData always wait for installs and builds.
     failures += applyMachine(machine, discover);
   }
-  const after = options.apply ? free(anchor) : undefined;
+  const after = options.apply ? freeBytes(anchor) : undefined;
 
   const report: Report = { options, workspace, before, after, totals: tierTotals(repos), repos, machine };
   print(options.json ? jsonReport(report) : textReport(report));
   return failures > 0 ? 1 : 0;
+}
+
+/** What a run reads from and writes to outside the repositories. */
+interface Environment {
+  readonly discover: () => Proc[];
+  readonly print: (text: string) => void;
+  readonly now: () => number;
+  readonly loadProcessTable: () => Map<number, ProcessRow>;
+  readonly freeBytes: (directory: string) => number;
+  readonly developerCaches: (procs: Proc[]) => MachineItem[];
+}
+
+/** How long a sibling must have been quiet before `--ensure` cleans it: the scheduled cleanup's rule. */
+const SIBLING_IDLE_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * `--ensure`: 0 when `wanted` bytes are free, else 1. With --apply it first
+ * cleans caches and build outputs, cheapest to lose first, and stops at the
+ * first repository or developer cache that leaves enough: the linked worktrees
+ * of the caller's repository, the caller's repository itself, sibling clones
+ * idle for 8 hours, then developer caches. Each repository is scanned only
+ * when its turn comes, so a full disk gets room after the first one. Busy
+ * checks and removal checks are the same as every other run's.
+ */
+function ensure(options: Options, wanted: number, cwd: string, env: Environment): number {
+  const { workspace, anchor, targets: own } = resolveTargets(cwd, [], { worktrees: options.apply });
+  const before = env.freeBytes(anchor);
+  const enough = () => env.freeBytes(anchor) >= wanted;
+  const repos: RepoState[] = [];
+  const machine: MachineItem[] = [];
+
+  const cleanStage = (targets: Target[], roots: string[], stage: Options) => {
+    if (enough()) return;
+    const quietHarnessMinAgeMs = stage.minAgeMs;
+    const busy = busyRoots(env.discover(), roots, process.pid, { quietHarnessMinAgeMs });
+    const table = lazyTable(env.loadProcessTable);
+    for (const target of targets) {
+      if (enough()) return;
+      const repo = scanRepo(target, roots, busy, stage, table, env.now(), stage.tiers);
+      repos.push(repo);
+      if (repo.outcome.status === "ready") cleanRepos([repo], roots, stage, env.discover, quietHarnessMinAgeMs, env.now, env.loadProcessTable);
+    }
+  };
+
+  if (options.apply && !enough()) {
+    const stage: Options = { ...options, tiers: new Set<Tier>(["caches", "builds"]) };
+    const ownRoots = own.map(target => target.root);
+    cleanStage([...own.filter(target => target.root !== anchor), ...own.filter(target => target.root === anchor)], ownRoots, stage);
+    if (!enough()) {
+      const all = resolveTargets(cwd, [], { siblings: true }).targets;
+      cleanStage(
+        all.filter(target => !ownRoots.includes(target.root)),
+        all.map(target => target.root),
+        { ...stage, minAgeMs: SIBLING_IDLE_MS },
+      );
+    }
+    if (!enough()) {
+      machine.push(...env.developerCaches(env.discover()));
+      for (const item of machine) {
+        if (enough()) break;
+        applyMachine([item], env.discover);
+      }
+    }
+  }
+
+  const after = env.freeBytes(anchor);
+  const report: EnsureReport = { options, workspace, wanted, reached: after >= wanted, before, after, repos, machine };
+  env.print(options.json ? ensureJson(report) : ensureText(report));
+  return report.reached ? 0 : 1;
+}
+
+/** Everything an `--ensure` run found and did, as both reports print it. */
+interface EnsureReport {
+  readonly options: Options;
+  readonly workspace: string | undefined;
+  readonly wanted: number;
+  readonly reached: boolean;
+  readonly before: number;
+  readonly after: number;
+  readonly repos: RepoState[];
+  readonly machine: MachineItem[];
+}
+
+function ensureJson({ options, workspace, wanted, reached, before, after, repos, machine }: EnsureReport): string {
+  return JSON.stringify(
+    {
+      applied: options.apply,
+      workspace: workspace ?? null,
+      ensure: { wanted, reached },
+      free: { before, after },
+      repos: repos.map(serializeRepo),
+      machine: machine.map(({ apply: _apply, ...item }) => item),
+    },
+    null,
+    2,
+  );
+}
+
+function ensureText({ options, wanted, reached, before, after, repos, machine }: EnsureReport): string {
+  if (repos.length === 0 && machine.length === 0) {
+    const state = `${size(after)} free, ${size(wanted)} wanted`;
+    return reached ? `Space: enough (${state}); nothing cleaned.` : `Space: LOW (${state}); rerun with --apply to clean until it is free.`;
+  }
+  const lines = [`Space cleanup until ${size(wanted)} is free: ${size(before)} free`];
+  const tiers = new Set<Tier>(["caches", "builds"]);
+  for (const repo of repos) {
+    // Most worktrees hold no build output: name only those cleaned or left with some.
+    if (repo.candidates.length === 0 && repo.outcome.status !== "error") continue;
+    const failed = repo.outcome.status === "cleaned" ? repo.outcome.failed : [];
+    const bytes = selected(repo.candidates, tiers).reduce((sum, candidate) => sum + candidate.bytes, 0);
+    lines.push(`  ${size(bytes).padStart(10)}  ${repo.name}${repoStatus(repo.outcome) || " cleaned"}`);
+    for (const failure of failed) lines.push(`    FAILED ${failure.path}: ${failure.error}`);
+  }
+  if (machine.length > 0) {
+    lines.push("developer caches");
+    for (const item of machine) lines.push(`  ${size(item.bytes).padStart(10)}  ${item.description}: ${machineState(item, options.apply) || "not needed"}`);
+  }
+  lines.push(`Free: ${size(before)} -> ${size(after)}, ${reached ? "enough" : `still below ${size(wanted)}`}`);
+  return lines.join("\n");
 }
 
 /** Everything one run found and did, as both reports print it. */
@@ -272,7 +417,7 @@ function listProcesses(discover: () => Proc[], includeBusy: boolean): Proc[] {
   }
 }
 
-/** One repository's candidates, each sized, and the processes/locks/recency holding it back. */
+/** One repository's candidates (only those in `only`, when given), each sized, and the processes/locks/recency holding it back. */
 function scanRepo(
   target: Target,
   targetRoots: readonly string[],
@@ -280,6 +425,7 @@ function scanRepo(
   options: Options,
   loadTable: () => Map<number, ProcessRow>,
   nowMs: number,
+  only?: ReadonlySet<Tier>,
 ): RepoState {
   const liveBusy = workersOf(busy.get(target.root));
   const repo: RepoState = {
@@ -297,7 +443,7 @@ function scanRepo(
 
   let dirty: string[] = [];
   try {
-    const scanned = scanWorkingTree(target.root);
+    const scanned = scanWorkingTree(target.root, only);
     repo.candidates = scanned.candidates;
     dirty = scanned.dirty;
   } catch (error) {
@@ -333,7 +479,7 @@ function scanRepo(
 /** Removes the chosen tiers from every scanned repository that is not busy or recent; returns the number of failed removals. */
 function cleanRepos(
   repos: RepoState[],
-  targets: Target[],
+  targetRoots: readonly string[],
   options: Options,
   discover: () => Proc[],
   quietHarnessMinAgeMs: number | undefined,
@@ -341,7 +487,6 @@ function cleanRepos(
   loadProcessTable: () => Map<number, ProcessRow>,
 ): number {
   let failures = 0;
-  const targetRoots = targets.map(target => target.root);
   for (const repo of repos) {
     if (repo.outcome.status === "error") continue;
     // Scans and earlier removals take a while; judge each repository from a fresh process list.

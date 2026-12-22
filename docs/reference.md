@@ -172,6 +172,7 @@ For repository workflow commands added alongside these interfaces, see
 | `screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]` | Preview by default; link the store's unlinked clones, then run the repository's `screenshots` script under the store's lock and record `capture.json`; exit 1 when it does not finish `complete` |
 | `graph check` | Fail on import cycles and layer violations among the TypeScript sources the `graph` section names; print a JSON report |
 | `space [checkout-or-path...] [--siblings] [--min-age <dur>] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]` | Preview by default; remove regenerable, git-ignored output from the repository, a matrix workspace, or matching sibling clones and worktrees, and with `--machine` developer caches ([disk space](#disk-space)) |
+| `space --ensure <GiB> [--apply] [--json]` | Exit 0 when that much is free, else 1; with `--apply`, clean caches and build output in stages until it is ([disk space](#disk-space)) |
 | `perf serve\|measure\|shot\|diff\|graph ...` | Serve a build as a CDN would, time cold loads and screenshot them through the repository's own Playwright, count differing pixels, or list a module graph ([page performance](#page-performance)) |
 | `seo probe [--page\|--headers\|--links\|--sitemap] <host> [path...]` | Report a website's live search and preview metadata as served before JavaScript runs, for the `seo-optimization` skill; changes nothing, but requests whatever URLs its arguments and the fetched pages name ([SEO probe](#seo-probe)) |
 | `deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]` | Rank tracked source files by simplification leads (duplicated blocks, parametric clones, oversized files, long functions, suppression clusters, thin-wrapper cascades, single-caller micro-files) and optional directory hotspots (`--by-dir`) in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
@@ -316,6 +317,7 @@ agent-tool space --siblings --builds --min-age 8h --apply
 agent-tool space --builds --deps --machine --json
 agent-tool space --apply                  # remove the caches it listed
 agent-tool space app web --deps --apply   # named matrix checkouts, or paths
+agent-tool space --ensure 20 --apply      # before a heavy build: clean only if under 20 GiB is free
 ```
 
 `space` lists git-ignored, untracked paths whose names mark them as
@@ -389,7 +391,22 @@ lsof lists as unreadable (Linux's non-dumpable processes) counts only for the
 repositories its absolute path arguments name. Its Git never takes optional
 locks, and the tracked-file check reads path names literally.
 
-The text report ends with the volume's free space before and after; `--json`
+`--ensure <GiB>` (`20` or `20GiB`) is for the middle of other work. It exits 0
+when that much is free on the volume and 1 when it is not; without `--apply`
+that check is all it does, and it lists no processes and scans nothing when
+enough is free. With `--apply` it cleans caches and build output, never
+dependencies, one repository at a time, and stops as soon as enough is free:
+first the linked worktrees of the repository (or of the workspace and its
+checkouts), then that repository itself, then the matches `--siblings` finds
+that have been idle for 8 hours, as with `--min-age 8h`, and last the
+`--machine` caches. Every busy check and removal check above applies. A
+repository it could not scan or clean is reported but does not change the exit
+status, which says only whether the space is there. It combines with `--apply`
+and `--json` alone; `--json` prints `{ applied, workspace, ensure: { wanted,
+reached }, free: { before, after }, repos, machine }` in bytes, with only the
+repositories and caches it got to.
+
+The text report of the other forms ends with the volume's free space before and after; their `--json`
 prints `{ applied, workspace, tiers, minAgeMs?, free: { before, after }, totals: { caches,
 builds, deps }, repos, machine }`, where `after` comes only with `--apply`,
 `minAgeMs` only with `--min-age`, `machine` only with `--machine`, and each repository is
