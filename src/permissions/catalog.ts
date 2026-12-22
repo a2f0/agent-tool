@@ -7,6 +7,7 @@ export const CLASSES = {
   read: { decision: "allow", description: "Reads local or GitHub state without changing it." },
   local: { decision: "allow", description: "Changes only this checkout: files, local branches, lockfile installs, and versions of declared or already-resolved dependencies." },
   share: { decision: "allow", description: "Publishes work for review without changing a shared branch: pushes a feature branch, opens a PR, answers review threads, or prunes a merged PR's feature branch." },
+  regenerable: { decision: "allow", description: "Removes only caches and build output that a command rebuilds, on this machine, where no other process is working." },
   release: { decision: "ask", description: "Merges into a shared branch, publishes a package, or deletes remote state." },
   intake: { decision: "ask", description: "Brings new third-party code into the repository." },
   policy: { decision: "ask", description: "Changes the permissions agents run with." },
@@ -30,6 +31,9 @@ export const CATALOG: CatalogEntry[] = [
   { command: "deslop", class: "read", applyClass: "local" },
   { command: "permissions install", class: "read", applyClass: "policy" },
   ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve"].map(command => ({ command, class: "share" as const })),
+  // The one form of `space` with a rule: `--ensure` picks what it removes and refuses every option that would widen it
+  // (`--deps`, `--include-busy`, names), so an agent on a full disk can make room and keep working.
+  { command: "space --ensure", class: "regenerable" },
   { command: "pr merge", class: "release" },
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
@@ -49,7 +53,7 @@ export const CATALOG: CatalogEntry[] = [
 // `run`, `run-group`, `push-gate run` and `proc start` execute arbitrary commands, so they stay unclassified and keep the harness default.
 // `seo probe` requests whatever host its arguments name, and public hosts its fetched pages name, like curl, so it keeps the harness default too.
 // So do `perf measure` and `perf shot`, which open any URL in Chrome and evaluate the JavaScript their arguments give,
-// `perf serve`, which serves a directory to every local user, `perf graph`, whose --out overwrites any file, and `space`, whose --apply removes output in other
+// `perf serve`, which serves a directory to every local user, `perf graph`, whose --out overwrites any file, and the rest of `space`, whose --apply removes output in other
 // checkouts and developer caches across the machine, with --include-busy even where other sessions work.
 // `screenshots link` and `screenshots capture` keep it as well: --apply links every clone on the machine with
 // --all and writes the shared store outside the checkout, and capture runs the repository's `screenshots` script.

@@ -28,6 +28,7 @@ out of agent sessions where that matters.
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, and `screenshots status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
 | `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
+| `regenerable` | allow | `space --ensure`, with or without `--apply` |
 | `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
 | `policy` | ask | `permissions install --apply` |
@@ -45,10 +46,15 @@ let an agent send data to any host without a prompt. For the same reason
 `perf measure` and `perf shot`, which open any URL in Chrome and evaluate the
 JavaScript their arguments give, `perf serve`, which serves a directory to
 every local user, and `perf graph`, whose `--out` overwrites whatever file it
-names, keep the default, and so does `space`: its dry run is harmless, but its
-`--apply` removes output in other checkouts and developer caches across the
-machine (with `--include-busy`, even where other sessions are working), and a
-prefix rule cannot tell the two apart. `screenshots link` and
+names, keep the default, and so does `space` in every form but one: its dry run
+is harmless, but its `--apply` removes output in other checkouts and developer
+caches across the machine (with `--include-busy`, even where other sessions are
+working), and a prefix rule cannot tell the two apart. `space --ensure` is
+allowed: it refuses `--deps`, `--include-busy`, and every other option that
+would widen it, removes only caches and build output where no other process is
+working, and stops once enough space is free, so an agent on a full disk can
+make room without waiting for approval. The rule matches that spelling, with
+`--ensure` first. `screenshots link` and
 `screenshots capture` keep it too: with `--apply`, `link --all` links every
 clone on the machine and both write the shared store outside the checkout,
 and `capture` runs the repository's `screenshots` package script, as `bun run`

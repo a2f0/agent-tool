@@ -421,7 +421,8 @@ not be scanned or a removal or machine item failed, and 2 with the message on st
 cannot run: an unknown option, a name that is no checkout or repository, or a
 process list it cannot read. `--apply` reaches other checkouts and
 developer caches across the machine, so `space` keeps the harness's default
-permission decision ([permissions](permissions.md#classes)).
+permission decision, except `space --ensure`, which the generated rules allow
+([permissions](permissions.md#classes)).
 
 ### Page performance
 
