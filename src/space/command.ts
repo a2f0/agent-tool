@@ -352,7 +352,10 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
       machine.push(...env.developerCaches(env.discover()));
       for (const item of machine) {
         if (enough()) break;
-        applyMachine([item], env.discover);
+        if (item.reportOnly) continue;
+        // Listed here for the same reason: applyMachine would report a failed listing as this item's skip.
+        const fresh = env.discover();
+        applyMachine([item], () => fresh);
       }
     }
   } catch (error) {
@@ -411,7 +414,7 @@ function ensureText({ options, wanted, reached, before, after, repos, machine, s
   }
   if (machine.length > 0) {
     lines.push("developer caches");
-    for (const item of machine) lines.push(`  ${size(item.bytes).padStart(10)}  ${item.description}: ${machineState(item, options.apply) || "not needed"}`);
+    for (const item of machine) lines.push(`  ${size(item.bytes).padStart(10)}  ${item.description}: ${machineState(item, options.apply) || (stopped === undefined ? "not needed" : "not cleaned")}`);
   }
   if (stopped !== undefined) lines.push(`Stopped early: ${stopped}`);
   lines.push(`Free: ${size(before)} -> ${size(after)}, ${reached ? "enough" : `still below ${size(wanted)}`}`);

@@ -927,6 +927,13 @@ describe("space cleanup", () => {
       expect(built(worktree)).toBe(false);
       expect(built(app) && built(sibling)).toBe(true);
       expect(output).toMatch(/ app-wt cleaned\n.* app not cleaned\nStopped early: cannot list processes with lsof\nFree: 1\.0 GiB -> 11\.0 GiB, still below 500\.0 GiB$/);
+      // The same at a developer cache: stage and repository for app, stage and repository for app2, then the caches' stage.
+      const atCaches = run(["--ensure", "500", "--apply"], { discover: failingAfter(5) });
+      expect(atCaches.code).toBe(1);
+      expect(built(app) || built(sibling)).toBe(false);
+      expect(atCaches.output).toMatch(/ Bun cache: not cleaned\n.* Docker: review\nStopped early: cannot list processes with lsof\nFree: 11\.0 GiB -> 31\.0 GiB, still below 500\.0 GiB$/);
+      // With every build gone, a failure there has removed nothing.
+      expect(() => run(["--ensure", "500", "--apply"], { discover: failingAfter(3) })).toThrow("cannot list processes");
     }, 30_000);
 
     test("names a repository it could not clean", () => {

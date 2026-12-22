@@ -127,7 +127,7 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
   if (names.length === 0) {
     if (workspace) seed = [{ name: path.basename(workspace), root: workspace }, ...workspaceCheckouts(workspace)];
     else if (here) seed = [{ name: path.basename(here), root: here }];
-    else throw new Error(`${cwd} is not inside a git repository; name one`);
+    else throw new Error(`${cwd} is not inside a git repository; run it from one, or name one`);
   } else {
     const resolved = names.map(name => {
       const root = namedRoot(cwd, workspace, name);
