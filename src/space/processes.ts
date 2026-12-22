@@ -462,7 +462,7 @@ function quietProcesses(procs: Proc[], minAgeMs: number, self: number, ancestors
  * put background jobs there too. A process in a
  * nested root counts only for the deepest root containing it.
  */
-export function busyRoots(procs: Proc[], roots: string[], self = process.pid, options?: BusyOptions): Map<string, Proc[]> {
+export function busyRoots(procs: Proc[], roots: readonly string[], self = process.pid, options?: BusyOptions): Map<string, Proc[]> {
   const ancestors = selfAndAncestors(procs, self);
   const group = procs.find(proc => proc.pid === self)?.pgid;
   const quiet = options?.quietHarnessMinAgeMs !== undefined ? quietProcesses(procs, options.quietHarnessMinAgeMs, self, ancestors) : undefined;

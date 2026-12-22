@@ -8,6 +8,8 @@ export type Target = Checkout;
 export interface ResolveOptions {
   /** Also discover sibling clones (matched by origin remote), sibling matrix workspaces, and linked worktrees. */
   readonly siblings?: boolean;
+  /** Also discover the linked worktrees of the seed repositories alone; `siblings` already includes them. */
+  readonly worktrees?: boolean;
 }
 
 /** Canonical root when `directory` is its own Git repository Git can read, else undefined. */
@@ -117,6 +119,7 @@ function displayName(root: string, parent: string): string {
  * With `siblings: true`, expands to matching clones beside the workspace or
  * repository (by `origin` remote and `matrix.json` / rename aliases), matching
  * checkouts inside sibling matrix workspaces, and linked worktrees.
+ * With `worktrees: true`, expands only to the seed repositories' linked worktrees.
  */
 export function resolveTargets(cwd: string, names: string[], options?: ResolveOptions): { workspace?: string; anchor: string; targets: Target[] } {
   const { here, workspace } = workspaceAt(cwd);
@@ -133,9 +136,14 @@ export function resolveTargets(cwd: string, names: string[], options?: ResolveOp
     seed = resolved.filter((target, index) => resolved.findIndex(other => other.root === target.root) === index);
   }
   const anchor = workspace ?? seed[0]!.root;
-  if (!options?.siblings) return { workspace, anchor, targets: seed };
-
   const primaryParent = path.dirname(anchor);
+  if (!options?.siblings) {
+    if (!options?.worktrees) return { workspace, anchor, targets: seed };
+    const roots = new Set(seed.map(target => target.root));
+    const linked = [...new Set(seed.flatMap(target => linkedWorktrees(target.root)))].filter(root => !roots.has(root));
+    return { workspace, anchor, targets: [...seed, ...linked.map(root => ({ name: displayName(root, primaryParent), root }))] };
+  }
+
   const parents = [...new Set([primaryParent, ...seed.map(target => path.dirname(target.root))])];
   const allowed = new Set<string>();
   for (const target of seed) {

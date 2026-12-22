@@ -114,6 +114,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   seo probe [--page|--headers|--links|--sitemap] <host> [path...]  Live search and preview metadata of a site
   space [checkout-or-path...] [--siblings] [--min-age <duration>] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]
                                         Regenerable, git-ignored output and developer caches; dry run until --apply
+  space --ensure <GiB> [--apply] [--json]  Exit 0 when that much is free; --apply cleans caches and builds until it is
   perf serve <dir> | measure <url> | shot <url> --out <png> | diff <a.png> <b.png> | graph <dir> <entry...>
                                         Page load timing, seeded screenshots, and pixel diffs; perf --help lists options
   init                                  Create agent-tool.json without overwriting
