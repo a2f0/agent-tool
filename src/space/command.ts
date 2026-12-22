@@ -318,7 +318,7 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
   if (!options.apply || before >= wanted) return finish(before);
 
   const cleanStage = (targets: Target[], roots: string[], stage: Options) => {
-    if (enough()) return;
+    if (targets.length === 0 || enough()) return;
     const quietHarnessMinAgeMs = stage.minAgeMs;
     const busy = busyRoots(env.discover(), roots, process.pid, { quietHarnessMinAgeMs });
     const table = lazyTable(env.loadProcessTable);
@@ -326,8 +326,10 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
       if (enough()) return;
       const repo = scanRepo(target, roots, busy, stage, table, env.now(), stage.tiers);
       repos.push(repo);
-      if (repo.outcome.status === "ready" && repo.candidates.length > 0)
-        cleanRepos([repo], roots, stage, env.discover, quietHarnessMinAgeMs, env.now, env.loadProcessTable);
+      if (repo.outcome.status !== "ready" || repo.candidates.length === 0) continue;
+      // Listed here, not in cleanRepos, which would report a failed listing as this repository's error and go on to the next.
+      const fresh = env.discover();
+      cleanRepos([repo], roots, stage, () => fresh, quietHarnessMinAgeMs, env.now, env.loadProcessTable);
     }
   };
 
@@ -354,7 +356,8 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
       }
     }
   } catch (error) {
-    if (repos.length === 0) throw error;
+    const removedAny = repos.some(({ outcome }) => outcome.status === "cleaned" && outcome.removed.length > 0) || machine.some(item => item.result !== undefined);
+    if (!removedAny) throw error;
     stopped = (error as Error).message;
   }
   return finish(env.freeBytes(anchor), stopped);
@@ -399,9 +402,10 @@ function ensureText({ options, wanted, reached, before, after, repos, machine, s
   for (const repo of repos) {
     // Most worktrees hold no build output: name only those cleaned or left with some.
     if (repo.candidates.length === 0 && repo.outcome.status !== "error") continue;
+    // Still "ready" when the run stopped just before cleaning it.
     const { removed, failed } = repo.outcome.status === "cleaned" ? repo.outcome : { removed: [], failed: [] };
     const bytes = selected(repo.candidates, ENSURE_TIERS).reduce((sum, candidate) => sum + candidate.bytes, 0);
-    const cleaned = failed.length === 0 ? " cleaned" : removed.length > 0 ? " partly cleaned" : " not cleaned";
+    const cleaned = removed.length === 0 ? " not cleaned" : failed.length > 0 ? " partly cleaned" : " cleaned";
     lines.push(`  ${size(bytes).padStart(10)}  ${repo.name}${repoStatus(repo.outcome) || cleaned}`);
     for (const failure of failed) lines.push(`    FAILED ${failure.path}: ${failure.error}`);
   }

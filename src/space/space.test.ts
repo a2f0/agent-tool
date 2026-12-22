@@ -907,20 +907,26 @@ describe("space cleanup", () => {
     }, 30_000);
 
     test("reports what it cleaned when processes can no longer be listed, and why it stopped", () => {
-      const { worktree, built, run } = clones();
-      let calls = 0;
-      // One listing for the stage, one just before the first repository; the next repository's check fails.
-      const discover = (): Proc[] => {
-        if (++calls > 3) throw new Error("cannot list processes with lsof");
-        return [];
+      const { app, sibling, worktree, built, run } = clones();
+      /** Lists nothing `listings` times, then fails: one listing opens a stage, and one more precedes each repository it cleans. */
+      const failingAfter = (listings: number) => {
+        let calls = 0;
+        return (): Proc[] => {
+          if (++calls > listings) throw new Error("cannot list processes with lsof");
+          return [];
+        };
       };
-      const { code, output } = run(["--ensure", "500", "--apply"], { discover });
+      // Nothing removed yet, whether the stage or the first repository could not be judged: the run cannot vouch for anything.
+      for (const listings of [0, 1]) {
+        expect(() => run(["--ensure", "500", "--apply"], { discover: failingAfter(listings) })).toThrow("cannot list processes");
+        expect(built(worktree) && built(app)).toBe(true);
+      }
+      // The worktree is cleaned; the repository's own check fails, and nothing after it is tried.
+      const { code, output } = run(["--ensure", "500", "--apply"], { discover: failingAfter(2) });
       expect(code).toBe(1);
       expect(built(worktree)).toBe(false);
-      expect(output).toContain("app-wt cleaned");
-      expect(output).toEndWith("Stopped early: cannot list processes with lsof\nFree: 1.0 GiB -> 21.0 GiB, still below 500.0 GiB");
-      const nothing = () => run(["--ensure", "500", "--apply"], { discover: () => { throw new Error("cannot list processes with lsof"); } });
-      expect(nothing).toThrow("cannot list processes");
+      expect(built(app) && built(sibling)).toBe(true);
+      expect(output).toMatch(/ app-wt cleaned\n.* app not cleaned\nStopped early: cannot list processes with lsof\nFree: 1\.0 GiB -> 11\.0 GiB, still below 500\.0 GiB$/);
     }, 30_000);
 
     test("names a repository it could not clean", () => {

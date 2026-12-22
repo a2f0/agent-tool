@@ -405,8 +405,10 @@ repository it could not scan or clean is reported but does not change the exit
 status, which says only whether the space is there. It combines with `--apply`
 and `--json` alone; `--json` prints `{ applied, workspace, ensure: { wanted,
 reached }, free: { before, after }, repos, machine, stopped? }` in bytes, with only
-the repositories and caches it got to. A process list it cannot read exits 2
-before anything was cleaned; later, the run ends there and `stopped` says why.
+the repositories it got to. `machine` is empty unless it reached the developer
+caches; then it lists all of them, and those it cleaned have a `result`. When it
+cannot list processes it exits 2 if nothing was removed yet; otherwise the run
+ends there, reports what it removed, and `stopped` says why.
 
 The text report of the other forms ends with the volume's free space before and after; their `--json`
 prints `{ applied, workspace, tiers, minAgeMs?, free: { before, after }, totals: { caches,
