@@ -152,7 +152,8 @@ test("late detached descendants remain owned after their leader exits", async ()
     expect(condition()).toBe(true);
   };
   writeFileSync(launch, "");
-  await until(() => existsSync(ready));
+  // The file exists before its pid is written. An empty read is pid 0, and killing group 0 kills this worker.
+  await until(() => existsSync(ready) && readFileSync(ready, "utf8") !== "");
   const descendant = Number(readFileSync(ready, "utf8"));
   groups.push(descendant);
   const snapshot = processTable();

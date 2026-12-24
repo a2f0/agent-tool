@@ -359,7 +359,7 @@ test("refuses a Bun that drops repeated response headers", async () => {
   expect(keepsRepeatedHeaders("1.4.0")).toBe(true);
   expect(keepsRepeatedHeaders("1.4.4")).toBe(true);
   expect(keepsRepeatedHeaders("2.0.0")).toBe(true);
-  expect(seoCommand(["probe", "example.com"], {}, () => {}, "1.3.11")).rejects.toThrow("needs Bun 1.4 or newer");
+  await expect(seoCommand(["probe", "example.com"], {}, () => {}, "1.3.11")).rejects.toThrow("needs Bun 1.4 or newer");
 });
 
 test("the CLI prints usage and exits 2 for a usage error", () => {
