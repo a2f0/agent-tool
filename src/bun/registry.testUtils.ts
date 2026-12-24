@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-/** Real owning-manager fixture; only the registry is local, never Bun or its lockfile writer. */
+/** Real owning-manager fixture; only the registry and GitHub's tarball API are local, never Bun or its lockfile writer. */
 export function registryFixture(manifest: Record<string, unknown>, workspaces: Record<string, Record<string, unknown>> = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "dependency-registry-"));
   const project = path.join(root, "project");
@@ -15,12 +15,15 @@ export function registryFixture(manifest: Record<string, unknown>, workspaces: R
   if (version.status !== 0) throw new Error(`Could not identify fixture manager ${manager}.`);
   const cli = process.env.AGENT_TOOL_TEST_CLI ?? path.resolve(import.meta.dir, "../index.ts");
   const packages = new Map<string, Map<string, { manifest: Record<string, unknown>; archive: Buffer; time: string; integrity: boolean }>>();
+  const github = new Map<string, Buffer>();
   const requests: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(request): Response {
       const name = decodeURIComponent(new URL(request.url).pathname.slice(1));
       requests.push(name);
+      const repository = github.get(name);
+      if (repository) return new Response(new Uint8Array(repository));
       for (const [pkg, versions] of packages) for (const [version, entry] of versions) {
         if (name === `${pkg}/-/${version}.tgz`) return new Response(new Uint8Array(entry.archive));
       }
@@ -47,7 +50,7 @@ export function registryFixture(manifest: Record<string, unknown>, workspaces: R
   writeFileSync(path.join(project, "bunfig.toml"), `[install]\nregistry = "${server.url}"\n[install.cache]\ndir = ${JSON.stringify(path.join(root, "cache"))}\ndisable = true\ndisableManifest = true\n`);
   spawnSync("git", ["init", "-q"], { cwd: project });
   // No fixture can accidentally read credentials, use the public registry, or populate the global cache.
-  const env = { ...process.env, PATH: `${path.dirname(manager)}${path.delimiter}${process.env.PATH}`, BUN_CONFIG_REGISTRY: server.url.toString(), npm_config_registry: server.url.toString(), BUN_INSTALL_CACHE_DIR: path.join(root, "cache"), MISE_DATA_DIR: path.join(root, "absent-mise"), HOME: root };
+  const env = { ...process.env, PATH: `${path.dirname(manager)}${path.delimiter}${process.env.PATH}`, BUN_CONFIG_REGISTRY: server.url.toString(), npm_config_registry: server.url.toString(), GITHUB_API_URL: server.url.origin, BUN_INSTALL_CACHE_DIR: path.join(root, "cache"), MISE_DATA_DIR: path.join(root, "absent-mise"), HOME: root };
   const logs = new Set<string>();
   const execute = async (executable: string, args: string[], options: { cwd?: string; env?: Record<string, string> } = {}) => {
     const child = Bun.spawn([executable, ...args], { cwd: options.cwd ?? project, env: { ...env, ...options.env }, stdout: "pipe", stderr: "pipe" });
@@ -55,6 +58,15 @@ export function registryFixture(manifest: Record<string, unknown>, workspaces: R
     const receipt = stdout.startsWith("{") ? JSON.parse(stdout) : null;
     for (const item of receipt?.runs ?? []) logs.add(path.dirname(item.log));
     return { status, stdout, stderr, receipt };
+  };
+  /** A gzipped tarball holding one package.json in a single top-level directory. */
+  const archive = (top: string, pkg: Record<string, unknown>): Buffer => {
+    const directory = path.join(root, "tar");
+    mkdirSync(path.join(directory, top), { recursive: true });
+    writeFileSync(path.join(directory, top, "package.json"), JSON.stringify(pkg));
+    const tar = spawnSync("tar", ["-czf", "-", top], { cwd: directory });
+    if (tar.status !== 0) throw new Error(tar.stderr.toString());
+    return tar.stdout;
   };
   return {
     root, project, requests, env, write, manager, cli,
@@ -64,14 +76,13 @@ export function registryFixture(manifest: Record<string, unknown>, workspaces: R
     command: (args: string[], options?: { cwd?: string; env?: Record<string, string> }) => execute(process.execPath, [cli, "bun", ...args], options),
     publish(name: string, version: string, fields: Record<string, unknown> = {}, time = "2020-01-01T00:00:00.000Z", integrity = true) {
       const pkg = { name, version, ...fields };
-      const directory = path.join(root, "tar");
-      mkdirSync(path.join(directory, "package"), { recursive: true });
-      writeFileSync(path.join(directory, "package/package.json"), JSON.stringify(pkg));
-      const tar = spawnSync("tar", ["-czf", "-", "package"], { cwd: directory });
-      if (tar.status !== 0) throw new Error(tar.stderr.toString());
       const versions = packages.get(name) ?? new Map();
-      versions.set(version, { manifest: pkg, archive: tar.stdout, time, integrity });
+      versions.set(version, { manifest: pkg, archive: archive("package", pkg), time, integrity });
       packages.set(name, versions);
+    },
+    /** Serve `github:<owner>/<repo>#<ref>` the way GitHub's tarball API does. */
+    publishGithub(repository: string, ref: string, pkg: Record<string, unknown>) {
+      github.set(`repos/${repository}/tarball/${ref}`, archive(`${repository.replace("/", "-")}-${ref}`, pkg));
     },
     close() {
       server.stop(true);
