@@ -22,7 +22,10 @@ test("resolved lock format validation fails closed before any manager call", asy
     null, [], ...[0, 4, "3", 3.5].map(lockfileVersion => ({ ...original, lockfileVersion })),
     ...[null, []].map(packages => ({ ...original, packages })),
     ...[[child[0]], null, [], {}, child.slice(0, 3), [...child, "extra"], [child[0], 3, {}, ""], [child[0], "", null, ""], [child[0], "", [], ""], [child[0], "", {}, {}], [child[0], "", { dependencies: [] }, ""], [child[0], "", { dependencies: { unexpected: 3 } }, ""]].map(tuple => ({ ...original, packages: { ...original.packages, "fixture-child": tuple } })),
-    ...[["x@file:../x"], ["x@link:y", {}, 3], ["pkg@workspace:a", {}], ["@root:"]].map(tuple => ({ ...original, packages: { ...original.packages, "fixture-other": tuple } })),
+    ...[["x@file:../x"], ["x@link:y", {}, 3], ["pkg@workspace:a", {}], ["@root:"],
+      ["x@github:a/x#abc1234", {}, "a-x-abc1234", 3], ["x@github:a/x#abc1234", {}, "a-x-abc1234", null], ["x@github:a/x#abc1234", {}, 3, "sha512-x"], ["x@github:a/x#abc1234", {}, "a-x-abc1234", "sha512-x", "extra"], ["x@github:a/x#abc1234"],
+      ["x@git+ssh://git@localhost/a/x.git#abc1234", {}, "abc1234", 3], ["x@git+ssh://git@localhost/a/x.git#abc1234", {}, "abc1234", "sha512-x", "extra"],
+      ["x@file:../x", {}, "tag", "sha512-x"], ["x@http://localhost/x.tgz", {}, "sha512-x", "extra"]].map(tuple => ({ ...original, packages: { ...original.packages, "fixture-other": tuple } })),
     { ...original, packages: { ...original.packages, "fixture-owner": null } },
     ...[null, [], { "": null }, { "": { dependencies: [] } }].map(workspaces => ({ ...original, workspaces })),
     ...[null, [], { "fixture-owner": { "fixture-child": [] } }, { "fixture-owner": 3 }].map(overrides => ({ ...original, overrides })),
@@ -35,6 +38,16 @@ test("resolved lock format validation fails closed before any manager call", asy
     expect(result.stderr).toMatch(/supported text bun.lock/);
     expect(f.requests).toHaveLength(requests);
     expect(f.read()).toBe(manifest);
+    expect(f.read("bun.lock")).toBe(before);
+  }
+  // Bun records an integrity hash after the resolved tag of both Git forms; the entry itself is still refused.
+  for (const resolution of ["github:a/x#abc1234", "git+ssh://git@localhost/a/x.git#abc1234"]) for (const rest of [["a-x-abc1234"], ["a-x-abc1234", "sha512-x"]]) {
+    f.write("bun.lock", { ...original, packages: { ...original.packages, x: [`x@${resolution}`, {}, ...rest] } });
+    const before = f.read("bun.lock"), requests = f.requests.length;
+    const result = await f.command(["update", "--resolved", "x"]);
+    expect({ resolution, rest, status: result.status, receipt: result.receipt }).toEqual({ resolution, rest, status: 1, receipt: null });
+    expect(result.stderr).toMatch(/x has an alias, ambiguous identity, or non-registry source/);
+    expect(f.requests).toHaveLength(requests);
     expect(f.read("bun.lock")).toBe(before);
   }
 }, 30_000);

@@ -158,7 +158,9 @@ function resolvedPlan(root: string, version: string, requested: Requested[], wor
     if (EXACT.test(resolution)) return value.length === 4 && typeof value[1] === "string" && info(value[2]) && typeof value[3] === "string";
     if (resolution.startsWith("workspace:")) return value.length === 1;
     // Non-registry entries can coexist, but cannot be selected for refresh.
-    return (value.length === 2 || value.length === 3) && info(value[1]) && (value.length === 2 || typeof value[2] === "string");
+    // Only github: and git+ entries hold a resolved tag before the optional integrity.
+    const longest = /^(?:github:|git\+)/.test(resolution) ? 4 : 3;
+    return value.length >= 2 && value.length <= longest && info(value[1]) && value.slice(2).every(item => typeof item === "string");
   };
   const readLock = () => {
     const lock = Bun.JSONC.parse(readFileSync(path.join(root, "bun.lock"), "utf8"));
