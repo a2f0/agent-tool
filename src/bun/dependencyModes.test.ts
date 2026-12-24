@@ -38,11 +38,12 @@ for (const lockfileVersion of [1, 2, 3]) test(`resolved refresh supports Bun-gen
   ]);
 }, 20_000);
 
-test("v3 refresh preserves real file, link, tarball and anonymous-root resolutions", async () => {
-  const f = fixture({ name: undefined, dependencies: { "fixture-owner": "1.0.0", "fixture-file": "file:./vendor/file", "fixture-link": "link:./vendor/link", "fixture-self": "file:." }, overrides: { "fixture-owner": { "@fixture/child": "^1.0.0" } } });
+test("v3 refresh preserves real file, link, tarball, GitHub and anonymous-root resolutions", async () => {
+  const f = fixture({ name: undefined, dependencies: { "fixture-owner": "1.0.0", "fixture-file": "file:./vendor/file", "fixture-link": "link:./vendor/link", "fixture-self": "file:.", "fixture-github": "github:example/fixture-github#abc1234" }, overrides: { "fixture-owner": { "@fixture/child": "^1.0.0" } } });
   f.write("vendor/file/package.json", { name: "fixture-file", version: "1.0.0" });
   f.write("vendor/link/package.json", { name: "fixture-link", version: "1.0.0" });
   f.publish("fixture-tar", "1.0.0");
+  f.publishGithub("example/fixture-github", "abc1234", { name: "fixture-github", version: "1.0.0" });
   const manifest = JSON.parse(f.read());
   manifest.dependencies["fixture-tar"] = `${f.env.BUN_CONFIG_REGISTRY}fixture-tar/-/1.0.0.tgz`;
   f.write("package.json", manifest);
@@ -55,6 +56,7 @@ test("v3 refresh preserves real file, link, tarball and anonymous-root resolutio
   expect(before.packages["fixture-link"]?.[0]).toMatch(/@link:/);
   expect(before.packages["fixture-tar"]?.[0]).toMatch(/@http:/);
   expect(before.packages["fixture-self"]?.[0]).toBe("@root:");
+  expect(before.packages["fixture-github"]).toEqual(["fixture-github@github:example/fixture-github#abc1234", {}, "example-fixture-github-abc1234", expect.stringMatching(/^sha512-/)]);
   f.publish("@fixture/child", "1.0.1");
   const result = await f.command(["update", "--resolved", "@fixture/child"]);
   expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
@@ -62,7 +64,7 @@ test("v3 refresh preserves real file, link, tarball and anonymous-root resolutio
   const after = f.lock();
   expect(after.packages["@fixture/child"]?.[0]).toBe("@fixture/child@1.0.1");
   for (const [key, value] of Object.entries(before.packages)) if (key !== "@fixture/child") expect(JSON.stringify(after.packages[key])).toBe(JSON.stringify(value));
-  for (const name of ["fixture-file", "fixture-link", "fixture-tar", "fixture-self"]) {
+  for (const name of ["fixture-file", "fixture-link", "fixture-tar", "fixture-self", "fixture-github"]) {
     expect((await f.command(["update", "--resolved", name])).stderr).toMatch(/non-registry/);
     expect(f.lock()).toEqual(after);
     expect(f.read()).toBe(bytes);
