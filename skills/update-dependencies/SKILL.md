@@ -39,7 +39,12 @@ After a fetch, branch integration, or dependency pin change, check that the loca
 `agent-tool --version` matches the repository's declared pin before trusting its
 commands or generated skills. A stale CLI can reject newer configuration keys.
 After screening install scripts and hooks as below, run the documented frozen
-install with the repository's pinned runtime. For Bun projects, an already working
+install with the repository's pinned runtime. When the host's default runtime
+differs from `.mise.toml` or another version pin, prepend the pinned tool's
+`bin` directory to `PATH` and print the active version (such as `bun --version`)
+inside install and test commands; count a check only when it ran on the pinned
+runtime, since an older default can silently rewrite lockfiles or pass against
+the wrong binary. For Bun projects, an already working
 CLI can run `agent-tool bun install`; if it is missing or cannot parse the new
 config, run the documented package-manager install directly. A known working
 executable may capture it with `agent-tool --repo <checkout> run --label setup --
@@ -236,6 +241,34 @@ pass. Preserve source pin policy (exact version, digest, full Git SHA) and resol
 immutable pins from verified upstream releases. Preserve intentional runtime
 minimums unless migration requires changing the support contract.
 
+### Runtimes, compilers, and JS/TS tooling
+
+Check developer tools' own dependencies too: a compiler release without its old
+programmatic API may break test/lint runners that import it even when `tsc` passes.
+Action runtime upgrades can require newer self-hosted runners; preserve workflow
+permissions, action inputs/outputs, caching, artifact semantics, and job names.
+
+- **Bun 1.5+**: check behavioral shifts during upgrades: `Bun.serve()` and
+  `Bun.build` default to production mode and newer CSS targets (compare built
+  output before and after, check `cssTarget`, and confirm emitted CSS source
+  maps do not break packaging steps expecting one map); `spyOn` copies the
+  original function's own properties (which can fool property-based wrapper
+  guards); `.rejects` and `.resolves` require `await`; re-mocking an
+  already-loaded module with `mock.module()` can misbehave;
+  `Bun.spawnSync(...).exitCode` can be `null` (handle `null` instead of casting
+  it away); and client `WebSocket` `close` fires on connection drop rather than
+  on receiving a close frame (watch local Workers runtime tests, which can stall
+  waiting for disconnect).
+- **TypeScript 7.1+**: check programmatic compiler-API consumers before bumping:
+  `typescript/sync` crashes under Bun (use `typescript/async` or run
+  compiler-API tooling such as `dependency-cruiser` under Node); Astro projects
+  typecheck with `@astrojs/ts-content-mapper` and `tsc --runExternalCode` rather
+  than `@astrojs/check`; and verify schema/codegen tools (such as
+  `openapi-typescript`) support TypeScript 6 or 7 before upgrading a workspace
+  package.
+
+### Mobile and native toolchains
+
 For React Native, use its version-specific upgrade guide/template diffs and
 repository upgrade skills. Couple React and its renderer, native modules,
 Metro/Babel, CLI, codegen, Hermes/New Architecture, CocoaPods/Bundler/Ruby,
@@ -248,10 +281,34 @@ check the framework's actual supported versions and native implementation.
 An unavailable native toolchain is a reported validation limit; do not claim the
 group verified. See [React Native upgrading](https://reactnative.dev/docs/upgrading).
 
-Check developer tools' own dependencies too: a compiler release without its old
-programmatic API may break test/lint runners that import it even when `tsc` passes.
-Action runtime upgrades can require newer self-hosted runners; preserve workflow
-permissions, action inputs/outputs, caching, artifact semantics, and job names.
+For Capacitor 9+ upgrades, pass `CAP_TELEMETRY_DISABLED=1` on `cap` commands
+without changing machine-wide settings. Gitignore `ios/App/CapApp-SPM/symlinks`
+and exclude it from formatters, linters, and review: `cap sync` creates symlinks
+into `node_modules` that fail review and allow fixers to edit installed packages.
+Rerun `cap sync` after dependency installs that change plugins. Verify Android
+edge-to-edge bar icon contrast across all four `(app light/dark) x (system
+light/dark)` pairs and across live theme changes—avoiding calls such as
+`EdgeToEdge.enable` that overwrite app-chosen bar icon styles on configuration
+change—and check iOS SwiftUI safe-area keyboard behavior. On disposable
+`-read-only` Android emulators started for the test run, disable
+`com.android.vending` (`adb -s <serial> shell pm disable-user --user 0
+com.android.vending`) beforehand to prevent mid-test WebView auto-update kills.
+
+### Ruby gems and Python/uv
+
+For Ruby/Bundler upgrades, prefer targeted named gem updates over unscoped
+`bundle update`. Verify plist and XML serialization compatibility when upgrading
+XML parsers (for example, `rexml` with `CFPropertyList`). Check native-tooling
+security floors alongside test-stub coverage: newer `fastlane` keychain helpers
+call the `security` gem directly, so tests must stub `Security::Command.run`
+(not only shell helpers) and must never touch the machine's real keychain or
+signing identities.
+
+For Python/`uv` lockfiles, run `uv audit --locked` across every supported target
+platform and check controller and linter Python version ceilings (such as
+`ansible-lint`) before bumping `.python-version`.
+
+### Advisories and lockfile audits
 
 Check current advisories with read-only ecosystem audits against the baseline and
 proposed lockfiles, using the repository's configured registry/advisory sources.
@@ -271,6 +328,15 @@ blind audit fixes or use blanket overrides to bypass compatibility constraints.
 Report unresolved advisories and unavailable audit coverage accurately; current
 direct pins or a partial clean audit do not
 establish that the whole dependency graph is safe.
+
+JavaScript audits (such as `bun audit`) do not inspect `Gemfile.lock` or
+`uv.lock`, and lockfile audits alone miss Ruby's built-in default gems
+(`Gem.default_specifications_dir`): upgrading a gem (such as `rdoc`) can drop a
+dependency (such as `psych`) from `Gemfile.lock`, causing Ruby to silently load
+an unpatched built-in copy. Audit both `Gemfile.lock` and unlocked built-in
+default gems against `ruby-advisory-db` using the repository's pinned Ruby, and
+pin affected built-in gems in `Gemfile` with a documented removal condition once
+the pinned Ruby bundles the fixed version.
 
 ## Migrate and validate
 
@@ -336,6 +402,22 @@ publication or deployment. Do not stop at
 an open PR unless the user requested that stopping point or a concrete blocker
 prevents continuing. Check deployment safety again before push/open/merge;
 shipping defaults do not waive the preview gates above.
+
+### Web deployment caching safety
+
+Whenever an upgrade deploys a site or Worker, verify that missing files under
+long-lived asset paths (`/assets/`, `/_astro/`, `/_next/static/`) return `404`
+without `immutable` or a long `max-age` across all three request forms:
+
+- plain `GET` for a nonexistent path under each prefix;
+- navigation requests (`Sec-Fetch-Mode: navigate`), which bypass a Worker script
+  unless configured otherwise (for example, enabling the
+  `assets_navigation_has_no_effect` compatibility flag on Workers); and
+- conditional requests carrying an existing `ETag` in `If-None-Match`, ensuring
+  a `304` cannot renew a long cache rule on a missing path.
+
+Preserve genuine non-asset app routes under those prefixes with short or
+revalidated caching rather than breaking them with overly broad 404 rules.
 
 ## Report
 
