@@ -213,8 +213,10 @@ all three request forms:
   serve directly from static assets) or path-scoped `assets.run_worker_first`
   (such as `["/assets/*"]`, remembering that `_headers` does not apply to
   Worker-generated responses unless the Worker sets or forwards them); and
-- conditional requests carrying an existing `ETag` in `If-None-Match`, ensuring
-  a `304` cannot renew a long cache rule on a missing path.
+- conditional requests sending `If-None-Match` with the `ETag` returned by the
+  missing path itself (or by its fallback document, such as `404.html` or the
+  SPA `index.html`), expecting `404` without a long cache rule rather than a
+  `304` that renews one.
 
 Also confirm that an existing asset under each prefix still returns its expected
 `Cache-Control` and security headers, and preserve genuine non-asset app routes
@@ -334,13 +336,13 @@ com.android.vending`) beforehand to prevent mid-test WebView auto-update kills.
 
 For Ruby/Bundler upgrades, prefer targeted named gem updates
 (`bundle update --conservative <gem>`) over unscoped `bundle update` so shared
-dependencies stay unchanged unless required. Verify plist and XML serialization compatibility when upgrading
-XML parsers (for example, `rexml` 3.4.5+ breaking `CFPropertyList` 3.0.8 plist
-writes; recheck when updating either gem). Check native-tooling security floors
-alongside test-stub coverage: from `fastlane` 2.242.0, keychain helpers call the
-`security` gem directly, so tests must stub `Security::Command.run` (not only
-shell helpers) and must never touch the machine's real keychain or signing
-identities.
+dependencies stay unchanged unless required. Verify plist and XML serialization
+compatibility when upgrading XML parsers (for example, `rexml` 3.4.5+ breaking
+`CFPropertyList` 3.0.8 plist writes; recheck when updating either gem). Check
+native-tooling security floors alongside test-stub coverage: from `fastlane`
+2.242.0, keychain helpers call the `security` gem directly, so tests must stub
+`Security::Command.run` (not only shell helpers) and must never touch the
+machine's real keychain or signing identities.
 
 For Python/`uv` lockfiles, run `uv audit --locked` across every supported target
 platform and check controller and linter Python version ceilings (such as
