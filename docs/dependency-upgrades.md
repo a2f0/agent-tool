@@ -42,7 +42,10 @@ does not waive preview gates or authorize standalone infrastructure applies,
 deployments, or global tool changes.
 For Wrangler, the skill treats remote D1 migration listing as potentially
 mutating and holds deployment when a migration is pending or the upload cannot
-be proven to match the validated preview artifacts.
+be proven to match the validated preview artifacts. For site and Worker
+deployments, it also checks before and after deploy that missing files under
+long-lived asset paths return `404` without `immutable` or long `max-age`
+caching while real assets keep their expected headers.
 
 For a full refreshed Terraform saved plan, export its private JSON and screen it:
 
