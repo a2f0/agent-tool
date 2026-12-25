@@ -194,6 +194,31 @@ Sources: [Wrangler command documentation](https://developers.cloudflare.com/work
 [migration table initialization](https://github.com/cloudflare/workers-sdk/blob/e3d186776fcc2e4b5cc4cfd7155591778a375957/packages/wrangler/src/d1/migrations/helpers.ts),
 and [Wrangler custom builds](https://developers.cloudflare.com/workers/wrangler/custom-builds/).
 
+### Web deployment caching safety
+
+Whenever an upgrade deploys a site or Worker, verify before merging or deploying
+to production (against a local preview such as `wrangler dev` or a
+non-production tier), and repeat against the live site after deployment, that
+missing files under long-lived asset paths (`/assets/`, `/_astro/`,
+`/_next/static/`) return `404` without `immutable` or a long `max-age` across
+all three request forms:
+
+- plain `GET` for a nonexistent path under each prefix;
+- navigation requests (`Sec-Fetch-Mode: navigate`): on Cloudflare Workers with
+  `not_found_handling` set to `single-page-application` or `404-page` and
+  compatibility date `2025-04-01` or later (or
+  `assets_navigation_prefers_asset_serving`), unmatched navigations bypass the
+  Worker script unless routed through it via the
+  `assets_navigation_has_no_effect` compatibility flag (for misses) or
+  path-scoped `assets.run_worker_first` (such as `["/assets/*"]`); and
+- conditional requests carrying an existing `ETag` in `If-None-Match`, ensuring
+  a `304` cannot renew a long cache rule on a missing path.
+
+Preserve genuine non-asset app routes under those prefixes with short or
+revalidated caching rather than breaking them with overly broad 404 rules.
+
+Source: [Cloudflare Workers static assets routing](https://developers.cloudflare.com/workers/static-assets/routing/).
+
 ### Ansible
 
 Check controller Python, ansible-core, collections/roles, and target Python support
@@ -239,33 +264,37 @@ framework first or keep its compatible toolchain pinned; do not force peer
 resolution, drop compatibility checks, or add blanket overrides to make installs
 pass. Preserve source pin policy (exact version, digest, full Git SHA) and resolve
 immutable pins from verified upstream releases. Preserve intentional runtime
-minimums unless migration requires changing the support contract.
+minimums unless migration requires changing the support contract. Action runtime
+upgrades can require newer self-hosted runners; preserve workflow permissions,
+action inputs/outputs, caching, artifact semantics, and job names.
 
 ### Runtimes, compilers, and JS/TS tooling
 
 Check developer tools' own dependencies too: a compiler release without its old
 programmatic API may break test/lint runners that import it even when `tsc` passes.
-Action runtime upgrades can require newer self-hosted runners; preserve workflow
-permissions, action inputs/outputs, caching, artifact semantics, and job names.
+Verify whether each version-bound caveat below still applies to the target
+release before keeping or dropping a workaround.
 
-- **Bun 1.5+**: check behavioral shifts during upgrades: `Bun.serve()` and
-  `Bun.build` default to production mode and newer CSS targets (compare built
-  output before and after, check `cssTarget`, and confirm emitted CSS source
-  maps do not break packaging steps expecting one map); `spyOn` copies the
-  original function's own properties (which can fool property-based wrapper
+- **Bun 1.5+**: check behavioral shifts observed from Bun 1.5.0: `Bun.serve()`
+  and `Bun.build` default to production mode and newer CSS targets (compare
+  built output before and after, check `cssTarget`, and confirm emitted CSS
+  source maps do not break packaging steps expecting one map); `spyOn` copies
+  the original function's own properties (which can fool property-based wrapper
   guards); `.rejects` and `.resolves` require `await`; re-mocking an
-  already-loaded module with `mock.module()` can misbehave;
+  already-loaded module with `mock.module()` can misbehave (see
+  [oven-sh/bun#51349](https://github.com/oven-sh/bun/issues/51349));
   `Bun.spawnSync(...).exitCode` can be `null` (handle `null` instead of casting
   it away); and client `WebSocket` `close` fires on connection drop rather than
   on receiving a close frame (watch local Workers runtime tests, which can stall
   waiting for disconnect).
-- **TypeScript 7.1+**: check programmatic compiler-API consumers before bumping:
-  `typescript/sync` crashes under Bun (use `typescript/async` or run
-  compiler-API tooling such as `dependency-cruiser` under Node); Astro projects
-  typecheck with `@astrojs/ts-content-mapper` and `tsc --runExternalCode` rather
-  than `@astrojs/check`; and verify schema/codegen tools (such as
-  `openapi-typescript`) support TypeScript 6 or 7 before upgrading a workspace
-  package.
+- **TypeScript 7.1+**: check programmatic compiler-API consumers before bumping
+  (observed on TypeScript 7.1.2): `typescript/sync` crashes under Bun (see
+  [oven-sh/bun#39747](https://github.com/oven-sh/bun/issues/39747); use
+  `typescript/async` or run compiler-API tooling such as `dependency-cruiser`
+  under Node); Astro projects typecheck with `@astrojs/ts-content-mapper` and
+  `tsc --runExternalCode` rather than `@astrojs/check`; and verify
+  schema/codegen tools (such as `openapi-typescript`) support TypeScript 6 or 7
+  before upgrading a workspace package.
 
 ### Mobile and native toolchains
 
@@ -298,11 +327,12 @@ com.android.vending`) beforehand to prevent mid-test WebView auto-update kills.
 
 For Ruby/Bundler upgrades, prefer targeted named gem updates over unscoped
 `bundle update`. Verify plist and XML serialization compatibility when upgrading
-XML parsers (for example, `rexml` with `CFPropertyList`). Check native-tooling
-security floors alongside test-stub coverage: newer `fastlane` keychain helpers
-call the `security` gem directly, so tests must stub `Security::Command.run`
-(not only shell helpers) and must never touch the machine's real keychain or
-signing identities.
+XML parsers (for example, `rexml` 3.4.5+ breaking `CFPropertyList` 3.0.8 plist
+writes; recheck when updating either gem). Check native-tooling security floors
+alongside test-stub coverage: from `fastlane` 2.242.0, keychain helpers call the
+`security` gem directly, so tests must stub `Security::Command.run` (not only
+shell helpers) and must never touch the machine's real keychain or signing
+identities.
 
 For Python/`uv` lockfiles, run `uv audit --locked` across every supported target
 platform and check controller and linter Python version ceilings (such as
@@ -402,22 +432,6 @@ publication or deployment. Do not stop at
 an open PR unless the user requested that stopping point or a concrete blocker
 prevents continuing. Check deployment safety again before push/open/merge;
 shipping defaults do not waive the preview gates above.
-
-### Web deployment caching safety
-
-Whenever an upgrade deploys a site or Worker, verify that missing files under
-long-lived asset paths (`/assets/`, `/_astro/`, `/_next/static/`) return `404`
-without `immutable` or a long `max-age` across all three request forms:
-
-- plain `GET` for a nonexistent path under each prefix;
-- navigation requests (`Sec-Fetch-Mode: navigate`), which bypass a Worker script
-  unless configured otherwise (for example, enabling the
-  `assets_navigation_has_no_effect` compatibility flag on Workers); and
-- conditional requests carrying an existing `ETag` in `If-None-Match`, ensuring
-  a `304` cannot renew a long cache rule on a missing path.
-
-Preserve genuine non-asset app routes under those prefixes with short or
-revalidated caching rather than breaking them with overly broad 404 rules.
 
 ## Report
 
