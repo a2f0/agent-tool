@@ -209,13 +209,20 @@ all three request forms:
   compatibility date `2025-04-01` or later (or
   `assets_navigation_prefers_asset_serving`), unmatched navigations bypass the
   Worker script unless routed through it via the
-  `assets_navigation_has_no_effect` compatibility flag (for misses) or
-  path-scoped `assets.run_worker_first` (such as `["/assets/*"]`); and
+  `assets_navigation_has_no_effect` compatibility flag (which still lets hits
+  serve directly from static assets) or path-scoped `assets.run_worker_first`
+  (such as `["/assets/*"]`, remembering that `_headers` does not apply to
+  Worker-generated responses unless the Worker sets or forwards them); and
 - conditional requests carrying an existing `ETag` in `If-None-Match`, ensuring
   a `304` cannot renew a long cache rule on a missing path.
 
-Preserve genuine non-asset app routes under those prefixes with short or
-revalidated caching rather than breaking them with overly broad 404 rules.
+Also confirm that an existing asset under each prefix still returns its expected
+`Cache-Control` and security headers, and preserve genuine non-asset app routes
+under those prefixes with short or revalidated caching rather than breaking them
+with overly broad 404 rules. If a pre-deploy check fails because of the upgrade,
+fix or hold the affected deployment group; report a pre-existing failure clearly
+or fix it separately, and repair any live-site regression before considering the
+deployment complete.
 
 Source: [Cloudflare Workers static assets routing](https://developers.cloudflare.com/workers/static-assets/routing/).
 
@@ -325,8 +332,9 @@ com.android.vending`) beforehand to prevent mid-test WebView auto-update kills.
 
 ### Ruby gems and Python/uv
 
-For Ruby/Bundler upgrades, prefer targeted named gem updates over unscoped
-`bundle update`. Verify plist and XML serialization compatibility when upgrading
+For Ruby/Bundler upgrades, prefer targeted named gem updates
+(`bundle update --conservative <gem>`) over unscoped `bundle update` so shared
+dependencies stay unchanged unless required. Verify plist and XML serialization compatibility when upgrading
 XML parsers (for example, `rexml` 3.4.5+ breaking `CFPropertyList` 3.0.8 plist
 writes; recheck when updating either gem). Check native-tooling security floors
 alongside test-stub coverage: from `fastlane` 2.242.0, keychain helpers call the
