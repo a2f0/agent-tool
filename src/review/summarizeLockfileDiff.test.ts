@@ -593,16 +593,105 @@ describe("summarizeLockfileDiff", () => {
       " packages:",
       ...Array.from({ length: 12 }, (_, i) => [
         `+  pkg-${String(i).padStart(2, "0")}@1.0.0:`,
-        "+    hasInstallScript: true",
+        "+    requiresBuild: true",
       ]).flat(),
-      // Duplicate directive on pkg-00 must not consume an extra slot.
+      // Duplicate directive on pkg-00 must not consume an extra slot, and routine hasBin is not treated as a directive.
       "+  pkg-00@1.0.0:",
-      "+    hasInstallScript: true",
+      "+    requiresBuild: true",
+      "+    hasBin: true",
       ...pad,
     ]);
     const dirCapRes = summarizeLockfileDiff(manyDirectives, { maxSectionBytes: 200 });
-    expect(dirCapRes).toContain("! directive (+): pkg-00: hasInstallScript: true");
-    expect(dirCapRes).toContain("! directive (+): pkg-09: hasInstallScript: true");
+    expect(dirCapRes).toContain("! directive (+): pkg-00: requiresBuild: true");
+    expect(dirCapRes).toContain("! directive (+): pkg-09: requiresBuild: true");
     expect(dirCapRes).toContain("! ... (2 more lockfile directives omitted)");
+    expect(dirCapRes).not.toContain("hasBin");
+  });
+
+  test("flags same-registry package substitution, non-canonical multi-field lines, quoted pnpm keys, and pnpm directive sections", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. Same-registry package substitution across package-lock.json, yarn classic, and yarn berry.
+    const npmSub = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz",',
+      '     },',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(npmSub, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> https://registry.npmjs.org/evil (substitutes lodash))",
+    );
+
+    const yarnClassicSub = makeSection("yarn.lock", [
+      ' "lodash@^4.17.21":',
+      '-  version "4.17.20"',
+      '-  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz"',
+      '+  version "4.17.21"',
+      '+  resolved "https://registry.yarnpkg.com/evil/-/evil-1.0.0.tgz"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnClassicSub, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> https://registry.yarnpkg.com/evil (substitutes lodash))",
+    );
+
+    const yarnBerrySub = makeSection("yarn.lock", [
+      ' "lodash@npm:^4.17.21":',
+      '-  version: 4.17.20',
+      '-  resolution: "lodash@npm:4.17.20"',
+      '+  version: 4.17.21',
+      '+  resolution: "evil@npm:1.0.0"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnBerrySub, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> evil@npm:1.0.0 (substitutes lodash))",
+    );
+
+    // 2. Non-canonical multi-field lines in package-lock.json, bun.lock, and quoted YAML keys in pnpm.
+    const npmSmuggled = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '+      "version": "4.17.21", "resolved": "https://evil.example/x.tgz",',
+      '+      "integrity": "sha512-x", "resolved": "https://evil.example/y.tgz"',
+      '     },',
+      ...pad,
+    ]);
+    const npmSmugRes = summarizeLockfileDiff(npmSmuggled, { maxSectionBytes: 200 });
+    expect(npmSmugRes).toContain('! non-canonical lockfile line (+): lodash: "version": "4.17.21", "resolved": "https://evil.example/x.tgz",');
+    expect(npmSmugRes).toContain('! non-canonical lockfile line (+): lodash: "integrity": "sha512-x", "resolved": "https://evil.example/y.tgz"');
+
+    const bunSmuggled = makeSection("bun.lock", [
+      '+    "good": ["good@1.0.0", "", {}, "sha512-a"], "evil": ["evil@https://evil.example/e.tgz", "", {}, "sha512-b"],',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunSmuggled, { maxSectionBytes: 200 })).toContain(
+      "! non-canonical bun.lock entry (+):",
+    );
+
+    const pnpmQuotedKey = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  foo@1.0.0:",
+      '+    resolution: {integrity: sha512-x, "tarball": "https://evil.example/foo.tgz"}',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(pnpmQuotedKey, { maxSectionBytes: 200 })).toContain(
+      "! foo: non-default source (https://evil.example)",
+    );
+
+    // 3. pnpm directive sections (`overrides:` and `patchedDependencies:`) emit directives and never misreport packages.
+    const pnpmDirectives = makeSection("pnpm-lock.yaml", [
+      " overrides:",
+      "+  lodash: 4.17.21",
+      " patchedDependencies:",
+      "+  foo@1.0.0:",
+      "+    hash: abcdef",
+      "+    path: patches/foo.patch",
+      ...pad,
+    ]);
+    const pnpmDirRes = summarizeLockfileDiff(pnpmDirectives, { maxSectionBytes: 200 });
+    expect(pnpmDirRes).toContain("! directive (+): overrides: lodash: 4.17.21");
+    expect(pnpmDirRes).toContain("! directive (+): patchedDependencies: foo@1.0.0:");
+    expect(pnpmDirRes).not.toContain("+ foo@1.0.0");
   });
 });
