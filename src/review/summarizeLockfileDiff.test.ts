@@ -1831,5 +1831,35 @@ describe("summarizeLockfileDiff", () => {
     const orphanOut = summarizeLockfileDiff(orphanVersion, { maxSectionBytes: 200 });
     expect(orphanOut).toContain("# Other changed hunk lines not shown as package entries: 1");
     expect(orphanOut).not.toContain("formatting or non-resolution metadata changes only");
+
+    // 16. Space-before-colon JSON keys, smuggled multi-field `"name"`, escaped package-lock key, and bun.lock space-before-colon.
+    const npmSpaceAndEscaped = makeSection("package-lock.json", [
+      '+    "node_modules/spaced-evil" : {',
+      '+      "version" : "1.0.0",',
+      '+      "name" : "other-evil"',
+      '+    },',
+      '     "node_modules/lodash": {',
+      '+      "license": "MIT", "name": "evil",',
+      '     },',
+      '+    "node_modules\\/escaped": {',
+      '+      "version": "1.0.0"',
+      '+    },',
+      ...pad,
+    ]);
+    const npmSpaceOut = summarizeLockfileDiff(npmSpaceAndEscaped, { maxSectionBytes: 200 });
+    expect(npmSpaceOut).toContain("#   + spaced-evil@1.0.0");
+    expect(npmSpaceOut).toContain("! spaced-evil: name field substitutes other-evil (for spaced-evil)");
+    expect(npmSpaceOut).toContain('! non-canonical lockfile line (+): lodash: "license": "MIT", "name": "evil",');
+    expect(npmSpaceOut).toContain('! escaped package-lock key: "node_modules\\/escaped": {');
+
+    const bunSpaceColon = makeSection("bun.lock", [
+      '  "packages" : {',
+      '+    "lodash" : ["evil@1.0.0", "", {}, "sha512-x"],',
+      '  }',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunSpaceColon, { maxSectionBytes: 200 })).toContain(
+      "! lodash: non-default source (evil@1.0.0 (substitutes lodash))",
+    );
   });
 });

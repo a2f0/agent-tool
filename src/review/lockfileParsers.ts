@@ -84,12 +84,12 @@ const NOTABLE_DIRECTIVE_PATTERN =
 const SINGLE_BENIGN_METADATA_LINE =
   /^\s*(?:"(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme)":\s*(?:"(?:[^"\\]|\\.)*"|true|false|null|\d+),?|(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme):\s*(?:'[^']*'|"[^"]*"|[^\s{][^{]*))$/;
 
-/** Detects smuggled/non-canonical resolution, integrity, URL, or JSON-escaped lines inside package entries. */
+/** Detects smuggled/non-canonical resolution, integrity, URL, multi-field JSON, or JSON-escaped lines inside package entries. */
 const NON_CANONICAL_SECURITY_HINT =
-  /(?:(?<![\w-])["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=\s]|https?:\/\/|git\+|file:|\\u[0-9a-f]{4})/i;
+  /(?:(?<![\w-])["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=\s]|(?:["'\d\]}]|true|false|null)\s*,\s*"[^"]*"\s*:|https?:\/\/|git\+|file:|\\u[0-9a-f]{4})/i;
 
 const BUN_DIRECTIVE_BLOCK_OPENER =
-  /^(\s*)"(trustedDependencies|overrides|patchedDependencies)":\s*([\[{])(.*)$/;
+  /^(\s*)"(trustedDependencies|overrides|patchedDependencies)"\s*:\s*([\[{])(.*)$/;
 
 const BENIGN_DELIMITER_LINE = /^\s*(?:[\]{},]+)?$/;
 
@@ -509,10 +509,10 @@ function buildBunHunkContexts(
 }
 
 export function transitionBunSection(current: BunSection, body: string): BunSectionTransition {
-  if (/^\s{0,4}"packages":\s*\{\s*$/.test(body)) {
+  if (/^\s{0,4}"packages"\s*:\s*\{\s*$/.test(body)) {
     return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true };
   }
-  if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(body)) {
+  if (/^\s{0,4}"workspaces"\s*:\s*\{\s*$/.test(body)) {
     return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true };
   }
   if (current.status === "packages") {
@@ -554,7 +554,7 @@ function parseBunLockHunks(
   headLines: readonly string[] | null,
   baseLines: readonly string[] | null,
 ): void {
-  const entryPattern = /^\s*"([^"]+)":\s*(\[\s*"([^"]+)"(.*))$/;
+  const entryPattern = /^\s*"((?:[^"\\]|\\.)+)"\s*:\s*(\[\s*"((?:[^"\\]|\\.)+)"(.*))$/;
   const oldStarts: number[] = [];
   const newStarts: number[] = [];
   if (headLines || baseLines) {
@@ -616,7 +616,7 @@ function parseBunLockHunks(
     if (!match) {
       // Flag multi-line package openers (`"lodash": [`) or any non-canonical line inside `"packages"`.
       if (
-        /^\s*"[^"]+":\s*\[/.test(body) ||
+        /^\s*"(?:[^"\\]|\\.)+"\s*:\s*\[/.test(body) ||
         (nextSection.status === "packages" && !BENIGN_DELIMITER_LINE.test(body) && !/^\s*\/\//.test(body))
       ) {
         acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
@@ -626,7 +626,7 @@ function parseBunLockHunks(
       continue;
     }
     const tupleWithBracket = match[2]!;
-    if (!isSingleCompleteBunTuple(tupleWithBracket.slice(1))) {
+    if (!isSingleCompleteBunTuple(tupleWithBracket.slice(1)) || match[1]!.includes("\\")) {
       acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
       continue;
     }
@@ -847,7 +847,7 @@ function advancePackageLockBlobLine(state: BlockEntryState, rawLine: string): Bl
   const line = rawLine.replace(/\r$/, "");
   if (line.length > MAX_PARSEABLE_LINE_LENGTH) return state;
   const trimmedEnd = line.trimEnd();
-  if (/^\s*"funding":\s*\[$/.test(trimmedEnd)) {
+  if (/^\s*"funding"\s*:\s*\[$/.test(trimmedEnd)) {
     return transitionBlockEntry(state, { type: "openFundingArray" });
   }
   const top = topBlockFrame(state);
@@ -959,7 +959,7 @@ function parseBlockLockfileHunks(
     }
     if (spec.kind === "package-lock.json") {
       const trimmedEnd = body.trimEnd();
-      if (/^\s*"funding":\s*\[$/.test(trimmedEnd)) {
+      if (/^\s*"funding"\s*:\s*\[$/.test(trimmedEnd)) {
         const openEvent: BlockEntryEvent = { type: "openFundingArray" };
         if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, openEvent);
         if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, openEvent);
@@ -1035,7 +1035,7 @@ function parseBlockLockfileHunks(
       newPkgFrame.isNodeModules === true &&
       (prefix === "+" || (prefix === " " && oldPkg !== newPkg))
     ) {
-      const nameMatch = /^\s*"name":\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
+      const nameMatch = /^\s*"name"\s*:\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
       if (nameMatch) {
         const declaredName = nameMatch[1]!;
         const expectedLeaf = expectedPackageLeaf(newPkgFrame.name);
@@ -1105,9 +1105,16 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
   kind: "package-lock.json",
   matchPackageHeader(body, inFundingArray = false) {
     const trimmedEnd = body.trimEnd();
-    const match = /^\s*"([^"]*)":\s*\{$/.exec(trimmedEnd);
+    const match = /^\s*"((?:[^"\\]|\\.)*)"\s*:\s*\{$/.exec(trimmedEnd);
     if (match) {
       const key = match[1]!;
+      if (key.includes("\\")) {
+        return {
+          pkg: null,
+          criticalFlag: `! escaped package-lock key: ${sanitizeToken(body)}`,
+          rawFlag: `! escaped package-lock key: ${sanitizeToken(body)}`,
+        };
+      }
       if (key.length === 0 || key === "packages") return { pkg: null, rawKey: key };
       if (key === "dependencies") return { pkg: null, rawKey: key, containerKind: "depContainer" };
       if (PACKAGE_LOCK_META_KEYS.has(key)) return { pkg: null, rawKey: key, containerKind: "metadata" };
@@ -1124,7 +1131,11 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     }
     // Non-canonical JSON openers (`"node_modules/evil":` on its own line, indented standalone `{`, or non-empty `{ ... }` inline object):
     // reset active package so following fields cannot be misattributed to the previous package, and flag.
-    if (/^\s+\{$/.test(trimmedEnd) || /^\s*"[^"]*":$/.test(trimmedEnd) || /^\s*"[^"]*":\s*\{\s*[^}\s]/.test(trimmedEnd)) {
+    if (
+      /^\s+\{$/.test(trimmedEnd) ||
+      /^\s*"(?:[^"\\]|\\.)*"\s*:$/.test(trimmedEnd) ||
+      /^\s*"(?:[^"\\]|\\.)*"\s*:\s*\{\s*[^}\s]/.test(trimmedEnd)
+    ) {
       return {
         pkg: null,
         rawFlag: `! non-canonical package-lock opener: ${sanitizeToken(body)}`,
@@ -1132,9 +1143,9 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     }
     return undefined;
   },
-  matchVersion: (body) => /^\s*"version":\s*"([^"]+)",?$/.exec(body.trimEnd())?.[1] ?? null,
+  matchVersion: (body) => /^\s*"version"\s*:\s*"([^"]+)",?$/.exec(body.trimEnd())?.[1] ?? null,
   matchMeta(body) {
-    const match = /^\s*"(resolved|integrity)":\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
+    const match = /^\s*"(resolved|integrity)"\s*:\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
     if (!match) return null;
     return {
       detail: `${match[1]}: "${match[2]}"`,
