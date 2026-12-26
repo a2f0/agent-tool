@@ -111,12 +111,14 @@ function collectFlaggedChanges(
     const add = acc.addedSources.get(name);
     if (!add || add.size === 0) continue;
     const newOrigins = [...add].filter((origin) => !rem?.has(origin)).sort();
-    const newNonDefault = newOrigins.filter((origin) => origin !== "default");
+    const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
+    // Moving a registry package to `workspace` IS flagged as a source change; brand-new workspace deps are routine in monorepos.
+    const newNonDefault = newOrigins.filter(
+      (origin) => origin !== "default" && (origin !== "workspace" || oldOrigins.length > 0),
+    );
     if (newNonDefault.length === 0) continue;
     const displayName = sanitizeToken(name);
-    const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
     const hasSubstitution = newNonDefault.some((origin) => origin.includes("(substitutes "));
-    const fromDefault = oldOrigins.includes("default");
     if (oldOrigins.length > 0) {
       const transition = `${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))}`;
       if (hasSubstitution) {
@@ -145,8 +147,7 @@ function collectFlaggedChanges(
       }
       bucket.push(displayName);
     } else if (plainOrigins.length > 1) {
-      const targetSet = fromDefault ? priorityCritical : standardCritical;
-      targetSet.add(`! ${displayName}: non-default source (${sanitizeToken(plainOrigins.join(", "))})`);
+      standardCritical.add(`! ${displayName}: non-default source (${sanitizeToken(plainOrigins.join(", "))})`);
     }
   }
 

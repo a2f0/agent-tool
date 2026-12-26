@@ -1388,6 +1388,74 @@ describe("summarizeLockfileDiff", () => {
         transitionBlockEntry({ status: "none" }, { type: "header", pkg: "lodash" }),
         { type: "version", version: "4.17.21" },
       ),
-    ).toEqual({ status: "package", name: "lodash", version: "4.17.21" });
+    ).toEqual({ status: "package", name: "lodash", version: "4.17.21", inFundingArray: false });
+
+    // 7. package-lock v1 non-semver sources (gitlab:, git://), array-form funding, link:/workspace: hijacks, pnpm v5 _peer keys, and oversized line guard.
+    const npmV1Shorthands = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '+      "version": "gitlab:evil/lodash#deadbeef"',
+      '     },',
+      '     "node_modules/chalk": {',
+      '-      "version": "5.3.0",',
+      '+      "version": "git://evil.example/chalk.git#abc"',
+      '     },',
+      '     "node_modules/postcss": {',
+      '-      "version": "8.4.48",',
+      '+      "version": "8.4.49",',
+      '+      "funding": [',
+      '+        {',
+      '+          "type": "opencollective",',
+      '+          "url": "https://opencollective.com/postcss/"',
+      '+        }',
+      '+      ],',
+      '+      "hasInstallScript": true',
+      '     },',
+      ...pad,
+    ]);
+    const npmV1Res = summarizeLockfileDiff(npmV1Shorthands, { maxSectionBytes: 200 });
+    expect(npmV1Res).toContain("! lodash: non-default source (gitlab:evil/lodash#deadbeef)");
+    expect(npmV1Res).toContain("! chalk: non-default source (git://evil.example/chalk.git#abc)");
+    expect(npmV1Res).not.toContain("non-canonical package-lock opener");
+    expect(npmV1Res).toContain('! directive (+): postcss: "hasInstallScript": true');
+
+    const linkWorkspaceHijacks = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies:",
+      "       lodash:",
+      "-        version: 4.17.21",
+      "+        version: link:../evil",
+      " packages:",
+      "+  /react-dom/17.0.2_react@17.0.2:",
+      "+    resolution: {tarball: https://npm.corp.internal/react-dom/-/react-dom-17.0.2.tgz}",
+      "+  /@acme/ui/1.0.0_react@17.0.2:",
+      "+    resolution: {tarball: https://npm.corp.internal/@acme/ui/-/@acme/ui-1.0.0.tgz}",
+      ...pad,
+    ]);
+    const lwRes = summarizeLockfileDiff(linkWorkspaceHijacks, { maxSectionBytes: 200 });
+    expect(lwRes).toContain("! lodash: source changed (default -> link:../evil)");
+    expect(lwRes).toContain("#   + react-dom@17.0.2");
+    expect(lwRes).toContain("#   + @acme/ui@1.0.0");
+    expect(lwRes).not.toContain("substitutes");
+
+    const bunWorkspaceHijack = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.21", "", {}, "sha512-old"],',
+      '+    "lodash": ["lodash@workspace:../evil", "", {}, "sha512-new"],',
+      '+    "my-monorepo-pkg": ["my-monorepo-pkg@workspace:packages/my-monorepo-pkg", "", {}, "sha512-ws"],',
+      ...pad,
+    ]);
+    const bunWsRes = summarizeLockfileDiff(bunWorkspaceHijack, { maxSectionBytes: 200 });
+    expect(bunWsRes).toContain("! lodash: source changed (default -> workspace)");
+    expect(bunWsRes).not.toContain("! my-monorepo-pkg:");
+
+    // Oversized line (>8192 chars) is flagged immediately without catastrophic regex backtracking.
+    const hugeSpacesLine = makeSection("package-lock.json", [
+      `+      "version": "1.0.0"${" ".repeat(9000)}X`,
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(hugeSpacesLine, { maxSectionBytes: 200 })).toContain(
+      "! oversized lockfile line (+,",
+    );
   });
 });
