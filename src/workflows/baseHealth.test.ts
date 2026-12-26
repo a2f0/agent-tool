@@ -451,4 +451,16 @@ test("CLI repo base-health --wait settles on green, red, no-ci, expect-tip, and 
     tip: { oid: older, hasRuns: true },
     notes: [expect.stringContaining(`Expected tip ${tip}`)],
   });
+
+  // --expect-tip treats a GitHub compare 404 (commit not propagated yet) as waiting rather than throwing,
+  // and does not cache the 404 so a later poll succeeds once the tip catches up.
+  f = githubFixture({
+    sequence: [
+      { tip: older, runs: [run(1, 1, "CI", older, "success", "2026-11-01T00:00:00Z")], compareStatus: { [`${tip}...${older}`]: "404" } },
+      { tip, runs: [run(2, 1, "CI", tip, "success", "2026-11-02T00:00:00Z")] },
+    ],
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--interval", "1", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
 }, 60_000);

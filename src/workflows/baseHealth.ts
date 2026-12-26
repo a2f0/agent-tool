@@ -1,7 +1,7 @@
 import { loadConfig, type RequiredCheck } from "../config";
 import { runRead } from "../git/prContext";
 import { TransientGitHubError } from "../system/githubRetry";
-import { assert, flag, json, nativeBranch, oid, option, output, pollUntil, repository } from "./core";
+import { assert, flag, json, nativeBranch, oid, option, output, pollUntil, repository, timeoutOptions } from "./core";
 
 /** The health of a branch's tip: one of four closed states. */
 export type BaseHealthStatus = "green" | "red" | "pending" | "no-ci";
@@ -275,21 +275,14 @@ export async function baseHealthCommand(args: string[]): Promise<number> {
   const branchOption = option(args, "--branch");
   const limitOption = option(args, "--limit");
   const wait = flag(args, "--wait");
-  const timeoutOption = option(args, "--timeout");
-  const intervalOption = option(args, "--interval");
+  const hasWaitTiming = args.includes("--timeout") || args.includes("--interval");
+  const timing = timeoutOptions(args, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_WAIT_INTERVAL_SECONDS);
   const expectTipOption = option(args, "--expect-tip");
   assert(!args.length, "Usage: repo base-health [--branch <name>] [--limit <n>] [--wait] [--timeout <seconds>] [--interval <seconds>] [--expect-tip <oid>]");
-  assert(wait || (timeoutOption === undefined && intervalOption === undefined && expectTipOption === undefined), "--timeout, --interval, and --expect-tip require --wait.");
+  assert(wait || (!hasWaitTiming && expectTipOption === undefined), "--timeout, --interval, and --expect-tip require --wait.");
   const limit = Number(limitOption ?? DEFAULT_LIMIT);
   assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100, "--limit must be an integer from 1 to 100.");
   const expectTip = expectTipOption === undefined ? null : oid(expectTipOption).toLowerCase();
-  const timeoutSeconds = Number(timeoutOption ?? DEFAULT_WAIT_TIMEOUT_SECONDS);
-  const intervalSeconds = Number(intervalOption ?? DEFAULT_WAIT_INTERVAL_SECONDS);
-  assert(
-    Number.isFinite(timeoutSeconds) && timeoutSeconds >= 0 && timeoutSeconds <= 86400
-      && Number.isFinite(intervalSeconds) && intervalSeconds >= 1 && intervalSeconds <= 60,
-    "Timeout must be 0–86400 seconds and interval 1–60 seconds.",
-  );
   const repo = repository();
   const branch = branchOption ?? repo.defaultBranchRef.name;
   assert(nativeBranch(branch), `Invalid branch name '${branch}'.`);
@@ -303,8 +296,7 @@ export async function baseHealthCommand(args: string[]): Promise<number> {
   const settled = await waitForBaseHealth(
     () => observeBaseHealth(name, branch, limit, required),
     {
-      timeoutMs: timeoutSeconds * 1000,
-      intervalMs: intervalSeconds * 1000,
+      ...timing,
       expectTip,
       isTipReached: (tipOid, expected) => isExpectedTipReached(name, tipOid, expected, compareCache),
     },
