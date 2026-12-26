@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -319,35 +321,154 @@ describe("readReviewContextFile", () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  test("reads regular UTF-8 files up to 64 KiB and rejects missing, symlinks, directories, oversized, NUL, and invalid UTF-8", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "agent-tool-context-file-"));
-    dirs.push(dir);
-    const valid = path.join(dir, "valid.md");
+  function createRepoFixture() {
+    const base = mkdtempSync(path.join(tmpdir(), "agent-tool-context-file-"));
+    dirs.push(base);
+    const repo = path.join(base, "repo");
+    const outside = path.join(base, "outside");
+    mkdirSync(repo);
+    mkdirSync(outside);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const git = (...args: string[]) =>
+      execFileSync(
+        "git",
+        ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args],
+        { cwd: repo, env, encoding: "utf8" },
+      );
+    git("init", "-q", "-b", "main");
+    return { base, repo, outside, env, git };
+  }
+
+  test("reads regular non-ignored non-secret UTF-8 files inside repo up to 64 KiB and rejects unsafe paths", () => {
+    const { base, repo, outside, env, git } = createRepoFixture();
+    const valid = path.join(repo, "valid.md");
     writeFileSync(valid, "a".repeat(MAX_CONTEXT_FILE_BYTES));
-    expect(readReviewContextFile(valid)).toHaveLength(MAX_CONTEXT_FILE_BYTES);
+    // Accepts both absolute (even un-canonicalized on macOS) and repo-relative paths.
+    expect(readReviewContextFile(valid, repo, env)).toHaveLength(MAX_CONTEXT_FILE_BYTES);
+    expect(readReviewContextFile("valid.md", repo, env)).toHaveLength(MAX_CONTEXT_FILE_BYTES);
+    expect(readReviewContextFile(valid, realpathSync(repo), env)).toHaveLength(MAX_CONTEXT_FILE_BYTES);
 
-    const tooLarge = path.join(dir, "too-large.md");
+    // Ordinary docs/source files with words like secrets/env/key in their names are allowed.
+    mkdirSync(path.join(repo, "docs"));
+    for (const allowed of ["docs/secrets.md", "docs/key-management.md", "docs/env.ts"]) {
+      writeFileSync(path.join(repo, allowed), `ok:${allowed}`);
+      expect(readReviewContextFile(allowed, repo, env)).toBe(`ok:${allowed}`);
+    }
+
+    // Oversized, missing, trailing slash, non-regular, NUL, and invalid UTF-8 rejections.
+    const tooLarge = path.join(repo, "too-large.md");
     writeFileSync(tooLarge, "a".repeat(MAX_CONTEXT_FILE_BYTES + 1));
-    expect(() => readReviewContextFile(tooLarge)).toThrow(`${MAX_CONTEXT_FILE_BYTES}-byte limit`);
+    expect(() => readReviewContextFile(tooLarge, repo, env)).toThrow(`${MAX_CONTEXT_FILE_BYTES}-byte limit`);
 
-    const link = path.join(dir, "link.md");
-    symlinkSync(valid, link);
-    expect(() => readReviewContextFile(link)).toThrow("symbolic link");
-
-    const sub = path.join(dir, "subdir");
+    const sub = path.join(repo, "subdir");
     mkdirSync(sub);
-    expect(() => readReviewContextFile(sub)).toThrow("non-regular file");
+    expect(() => readReviewContextFile(sub, repo, env)).toThrow("non-regular file");
+    expect(() => readReviewContextFile(".", repo, env)).toThrow("non-regular file");
+    expect(() => readReviewContextFile("valid.md/", repo, env)).toThrow("non-regular file");
+    expect(() => readReviewContextFile("", repo, env)).toThrow("Invalid --context-file");
+    expect(() => readReviewContextFile("valid.md\0", repo, env)).toThrow("Invalid --context-file");
+    expect(() => readReviewContextFile(path.join(repo, "missing.md"), repo, env)).toThrow("does not exist");
+    expect(() => readReviewContextFile("valid.md/child.md", repo, env)).toThrow("does not exist");
 
-    expect(() => readReviewContextFile(path.join(dir, "missing.md"))).toThrow("does not exist");
-
-    const nul = path.join(dir, "nul.bin");
+    const nul = path.join(repo, "nul.bin");
     writeFileSync(nul, Buffer.from([0x61, 0x00, 0x62]));
-    expect(() => readReviewContextFile(nul)).toThrow("NUL byte");
+    expect(() => readReviewContextFile(nul, repo, env)).toThrow("NUL byte");
 
-    const badUtf8 = path.join(dir, "bad.bin");
+    const badUtf8 = path.join(repo, "bad.bin");
     writeFileSync(badUtf8, Buffer.from([0xff, 0xfe]));
-    expect(() => readReviewContextFile(badUtf8)).toThrow("valid UTF-8");
-  });
+    expect(() => readReviewContextFile(badUtf8, repo, env)).toThrow("valid UTF-8");
+
+    // Out-of-repo rejections (absolute, relative traversal, and external symlink to repo file).
+    const outsideFile = path.join(outside, "notes.txt");
+    writeFileSync(outsideFile, "outside secret\n");
+    const externalLink = path.join(outside, "link-into-repo.md");
+    symlinkSync(valid, externalLink);
+    expect(() => readReviewContextFile(outsideFile, repo, env)).toThrow("outside the repository root");
+    expect(() => readReviewContextFile("../outside/notes.txt", repo, env)).toThrow("outside the repository root");
+    expect(() => readReviewContextFile("docs/../../outside/notes.txt", repo, env)).toThrow("outside the repository root");
+    expect(() => readReviewContextFile(externalLink, repo, env)).toThrow("outside the repository root");
+
+    // Symlink rejections: final file, dangling link, intermediate symlink escaping repo, and internal symlink dir.
+    const link = path.join(repo, "link.md");
+    symlinkSync(valid, link);
+    expect(() => readReviewContextFile(link, repo, env)).toThrow("symbolic link");
+
+    const dangling = path.join(repo, "dangling.md");
+    symlinkSync(path.join(repo, "does-not-exist.md"), dangling);
+    expect(() => readReviewContextFile(dangling, repo, env)).toThrow("symbolic link");
+
+    const escapeDir = path.join(repo, "escape-dir");
+    symlinkSync(outside, escapeDir);
+    expect(() => readReviewContextFile("escape-dir/notes.txt", repo, env)).toThrow("symbolic link");
+
+    const internalLinkDir = path.join(repo, "docs-link");
+    symlinkSync(path.join(repo, "docs"), internalLinkDir);
+    expect(() => readReviewContextFile("docs-link/secrets.md", repo, env)).toThrow("symbolic link");
+
+    // .git metadata rejections (case-insensitive at any depth).
+    expect(() => readReviewContextFile(".git/config", repo, env)).toThrow(".git");
+    expect(() => readReviewContextFile(".GIT/HEAD", repo, env)).toThrow(".git");
+    expect(() => readReviewContextFile("sub/.git/config", repo, env)).toThrow(".git");
+
+    // Secret filenames/segments (case-insensitive at any depth, even when unignored).
+    const secretPaths = [
+      ".secrets/prod/token",
+      "sub/.SECRETS/notes.txt",
+      ".env",
+      ".env.local",
+      "apps/web/.ENV.Production",
+      ".envrc",
+      "certs/server.pem",
+      "tls/private.KEY",
+      "signing/cert.p12",
+      "signing/cert.pfx",
+      "keys/id_rsa",
+      "keys/id_ed25519",
+      "keys/id_ecdsa",
+      "keys/id_dsa",
+      "ID_ED25519",
+    ];
+    for (const secretRel of secretPaths) {
+      const full = path.join(repo, secretRel);
+      mkdirSync(path.dirname(full), { recursive: true });
+      writeFileSync(full, "secret-value\n");
+      expect(() => readReviewContextFile(secretRel, repo, env)).toThrow("secret");
+    }
+
+    // Gitignore rejections: untracked ignored, ignored directory, tracked-but-ignored (--no-index), and leading-colon path.
+    writeFileSync(
+      path.join(repo, ".gitignore"),
+      ["ignored.md", "ignored-dir/", "forced-ignored.md", ":colon-ignored.md"].join("\n") + "\n",
+    );
+    writeFileSync(path.join(repo, "ignored.md"), "ignored\n");
+    mkdirSync(path.join(repo, "ignored-dir"));
+    writeFileSync(path.join(repo, "ignored-dir", "notes.md"), "ignored dir\n");
+    writeFileSync(path.join(repo, "forced-ignored.md"), "tracked despite gitignore\n");
+    writeFileSync(path.join(repo, ":colon-ignored.md"), "colon ignored\n");
+    git("add", "-f", "forced-ignored.md");
+    git("commit", "-q", "-m", "test: force-add ignored file");
+
+    expect(() => readReviewContextFile("ignored.md", repo, env)).toThrow("gitignored");
+    expect(() => readReviewContextFile("ignored-dir/notes.md", repo, env)).toThrow("gitignored");
+    expect(() => readReviewContextFile("forced-ignored.md", repo, env)).toThrow("gitignored");
+    expect(() => readReviewContextFile(":colon-ignored.md", repo, env)).toThrow("gitignored");
+
+    // Fail closed when rootDir is not a git repository (standalone or nested inside a git repo) or git is unavailable.
+    const nonGitFile = path.join(outside, "plain.md");
+    writeFileSync(nonGitFile, "plain\n");
+    expect(() => readReviewContextFile(nonGitFile, outside, env)).toThrow("failed to verify .gitignore status");
+    expect(() => readReviewContextFile("secrets.md", path.join(repo, "docs"), env)).toThrow("failed to verify .gitignore status");
+
+    const emptyBin = path.join(base, "empty-bin");
+    mkdirSync(emptyBin);
+    expect(() =>
+      readReviewContextFile("valid.md", repo, { ...env, PATH: emptyBin }),
+    ).toThrow("failed to verify .gitignore status");
+  }, 30_000);
 });
 
 describe("generated files in the review prompt", () => {

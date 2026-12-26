@@ -1,11 +1,22 @@
 import { gitEnvironment } from "../git/environment";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  type Stats,
+} from "node:fs";
+import path from "node:path";
 
 import { MAX_BUFFER_BYTES, type PrContext } from "../git/prContext";
 import { PERMISSIONS_MANIFEST } from "../permissions/install";
 import { SKILLS_MANIFEST } from "../skills/manifest";
+import { isolatedGitEnvironment } from "../system/checkouts";
 import { type GeneratedFiles } from "./generatedFiles";
 import { REVIEW_VERDICTS } from "./reviewOutput";
 
@@ -62,36 +73,255 @@ export const MAX_CONTEXT_FILE_BYTES = 64 * 1024;
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
 
 /**
- * Read a caller-supplied `--context-file` as bounded UTF-8 text. Refuses
- * symbolic links, non-regular files, files above `MAX_CONTEXT_FILE_BYTES`,
- * NUL bytes, and invalid UTF-8 through one `O_NOFOLLOW | O_NONBLOCK` file
- * descriptor so the target cannot be swapped or grown past the limit.
+ * Exact path segments (case-insensitive) that commonly hold credentials or
+ * private keys and are never accepted in `--context-file`, even if unignored.
  */
-export function readReviewContextFile(filePath: string): string {
-  let stats;
-  try {
-    stats = lstatSync(filePath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      throw new Error(`Context file '${filePath}' does not exist.`);
-    }
-    throw error;
+const SECRET_EXACT_SEGMENTS = new Set([
+  ".secrets",
+  ".env",
+  ".envrc",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+]);
+
+/** Case-insensitive filename suffixes for keys/certificates refused in `--context-file`. */
+const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx"] as const;
+
+function isSecretPathSegment(segment: string): boolean {
+  const lower = segment.toLowerCase();
+  if (SECRET_EXACT_SEGMENTS.has(lower)) return true;
+  if (lower.startsWith(".env.")) return true;
+  return SECRET_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+function isWithinRoot(relativePath: string): boolean {
+  return (
+    relativePath.length > 0 &&
+    relativePath !== ".." &&
+    !relativePath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativePath)
+  );
+}
+
+/**
+ * Resolve `filePath` strictly inside canonicalized `rootDir` without following
+ * any symlink inside `rootDir`. Symlinked OS ancestors above `rootDir` (such as
+ * `/var` -> `/private/var` on macOS) are handled by walking absolute prefixes
+ * top-down and stopping at the first prefix whose realpath matches `realRoot`.
+ */
+function resolveContextFileInsideRepo(
+  filePath: string,
+  rootDir: string,
+): {
+  readonly realRoot: string;
+  readonly segments: readonly string[];
+  readonly resolvedPath: string;
+} {
+  if (filePath.length === 0 || filePath.includes("\0")) {
+    throw new Error(`Invalid --context-file path: '${filePath}'.`);
   }
-  if (stats.isSymbolicLink()) {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(rootDir);
+  } catch (error) {
     throw new Error(
-      `Refusing to read symbolic link as --context-file: '${filePath}'.`,
+      `Failed to resolve repository root '${rootDir}': ${(error as Error).message}`,
     );
   }
-  if (!stats.isFile()) {
+  const resolvedRoot = path.resolve(rootDir);
+  const candidate = path.isAbsolute(filePath)
+    ? path.resolve(filePath)
+    : path.resolve(realRoot, filePath);
+
+  const relFromReal = path.relative(realRoot, candidate);
+  if (relFromReal === "") {
     throw new Error(
       `Refusing to read non-regular file as --context-file: '${filePath}'.`,
     );
   }
+  if (isWithinRoot(relFromReal)) {
+    const segments = relFromReal.split(path.sep).filter(Boolean);
+    return { realRoot, segments, resolvedPath: path.join(realRoot, ...segments) };
+  }
+
+  const relFromResolved = path.relative(resolvedRoot, candidate);
+  if (relFromResolved === "") {
+    throw new Error(
+      `Refusing to read non-regular file as --context-file: '${filePath}'.`,
+    );
+  }
+  if (isWithinRoot(relFromResolved)) {
+    const segments = relFromResolved.split(path.sep).filter(Boolean);
+    return { realRoot, segments, resolvedPath: path.join(realRoot, ...segments) };
+  }
+
+  const parsed = path.parse(candidate);
+  const allParts = candidate
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter(Boolean);
+  let prefix = parsed.root;
+  for (let i = 0; i < allParts.length; i++) {
+    prefix = path.join(prefix, allParts[i]!);
+    let realPrefix: string;
+    try {
+      realPrefix = realpathSync(prefix);
+    } catch {
+      break;
+    }
+    if (realPrefix === realRoot) {
+      const segments = allParts.slice(i + 1);
+      if (segments.length === 0) {
+        throw new Error(
+          `Refusing to read non-regular file as --context-file: '${filePath}'.`,
+        );
+      }
+      return { realRoot, segments, resolvedPath: path.join(realRoot, ...segments) };
+    }
+  }
+
+  throw new Error(
+    `Refusing to read --context-file outside the repository root: '${filePath}'.`,
+  );
+}
+
+function assertNotGitignored(
+  realRoot: string,
+  relPosixPath: string,
+  filePath: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  const gitEnv = isolatedGitEnvironment(env);
+  const parentDir = path.dirname(realRoot);
+  if (parentDir !== realRoot && !parentDir.includes(path.delimiter)) {
+    gitEnv.GIT_CEILING_DIRECTORIES = parentDir;
+  }
+  // Prefixing with `./` neutralizes leading `:` Git pathspec magic and `--` stops flag parsing.
+  // `--no-index` enforces `.gitignore` rules even if an ignored file was mistakenly tracked.
+  const result = spawnSync(
+    "git",
+    [
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=false",
+      "check-ignore",
+      "-q",
+      "--no-index",
+      "--",
+      `./${relPosixPath}`,
+    ],
+    {
+      cwd: realRoot,
+      env: gitEnv,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  if (result.error) {
+    throw new Error(
+      `Refusing to read --context-file '${filePath}': failed to verify .gitignore status (${result.error.message}).`,
+    );
+  }
+  if (result.status === 0) {
+    throw new Error(
+      `Refusing to read gitignored file as --context-file: '${filePath}'.`,
+    );
+  }
+  if (result.status !== 1) {
+    const detail = (result.stderr ?? "").trim();
+    const reason =
+      result.status === null
+        ? `signal ${result.signal ?? "unknown"}`
+        : `exit code ${result.status}`;
+    throw new Error(
+      `Refusing to read --context-file '${filePath}': failed to verify .gitignore status (git check-ignore failed with ${reason}${detail ? `: ${detail}` : ""}).`,
+    );
+  }
+}
+
+/**
+ * Read a caller-supplied `--context-file` as bounded UTF-8 text scoped to
+ * `rootDir`. Refuses paths outside the repository, `.git/` metadata, secret
+ * path segments, symlinks anywhere along the path, gitignored files (failing
+ * closed if `git check-ignore` fails), non-regular files, files above
+ * `MAX_CONTEXT_FILE_BYTES`, NUL bytes, and invalid UTF-8 through one
+ * `O_NOFOLLOW | O_NONBLOCK` file descriptor verified against the walked stat.
+ */
+export function readReviewContextFile(
+  filePath: string,
+  rootDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const { realRoot, segments, resolvedPath } = resolveContextFileInsideRepo(
+    filePath,
+    rootDir,
+  );
+  for (const segment of segments) {
+    if (segment.toLowerCase() === ".git") {
+      throw new Error(
+        `Refusing to read repository metadata (.git) as --context-file: '${filePath}'.`,
+      );
+    }
+    if (isSecretPathSegment(segment)) {
+      throw new Error(
+        `Refusing to read potential secret path as --context-file: '${filePath}'.`,
+      );
+    }
+  }
+  if (
+    filePath.endsWith("/") ||
+    (path.sep !== "/" && filePath.endsWith(path.sep))
+  ) {
+    throw new Error(
+      `Refusing to read non-regular file as --context-file: '${filePath}'.`,
+    );
+  }
+
+  // Walk every component from `realRoot` down to the leaf so no intermediate
+  // symlink inside the repository can redirect the read or escape the repo.
+  let current = realRoot;
+  let leafStats: Stats | undefined;
+  for (let i = 0; i < segments.length; i++) {
+    current = path.join(current, segments[i]!);
+    let stats: Stats;
+    try {
+      stats = lstatSync(current);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        throw new Error(`Context file '${filePath}' does not exist.`);
+      }
+      throw error;
+    }
+    const isLast = i === segments.length - 1;
+    if (stats.isSymbolicLink()) {
+      throw new Error(
+        isLast
+          ? `Refusing to read symbolic link as --context-file: '${filePath}'.`
+          : `Refusing to read through symbolic link in --context-file path: '${filePath}'.`,
+      );
+    }
+    if (isLast) {
+      if (!stats.isFile()) {
+        throw new Error(
+          `Refusing to read non-regular file as --context-file: '${filePath}'.`,
+        );
+      }
+      leafStats = stats;
+    } else if (!stats.isDirectory()) {
+      throw new Error(`Context file '${filePath}' does not exist.`);
+    }
+  }
+
+  assertNotGitignored(realRoot, segments.join("/"), filePath, env);
+
   let fd: number;
   try {
     fd = openSync(
-      filePath,
+      resolvedPath,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
   } catch (error) {
@@ -111,6 +341,14 @@ export function readReviewContextFile(filePath: string): string {
     if (!opened.isFile()) {
       throw new Error(
         `Refusing to read non-regular file as --context-file: '${filePath}'.`,
+      );
+    }
+    if (
+      leafStats !== undefined &&
+      (opened.dev !== leafStats.dev || opened.ino !== leafStats.ino)
+    ) {
+      throw new Error(
+        `Refusing to read --context-file that changed during validation: '${filePath}'.`,
       );
     }
     if (opened.size > MAX_CONTEXT_FILE_BYTES) {

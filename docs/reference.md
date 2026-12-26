@@ -216,8 +216,12 @@ coordinate that work.
 Review prompts include the PR title (when open) and up to 50 commit subjects
 from `base..HEAD` inside a randomized untrusted metadata envelope, never as
 trusted instructions. Optional `--context-file <file>` reads a regular,
-non-symlink UTF-8 file of at most 64 KiB (resolved relative to the invoking
-directory) and wraps it in its own untrusted context envelope. Optional
+non-gitignored, non-secret UTF-8 file of at most 64 KiB inside the repository
+(resolved relative to the invoking directory, rejecting paths outside the
+repository, symlinks anywhere along the path, `.git/`, secret segments such as
+`.secrets`, `.env`, `.env.*`, `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, and
+standard SSH private keys, and `.gitignore` matches) and wraps it in its own
+untrusted context envelope. Optional
 `--since-review <commit>` validates that `<commit>` is a strict ancestor of
 `HEAD` and includes the incremental diff since that commit in an untrusted
 envelope alongside the full PR diff (scoped to PR-touched paths with a note

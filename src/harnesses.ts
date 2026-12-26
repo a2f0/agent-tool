@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
-import path from "node:path";
 import { type AgentToolConfig, loadConfig } from "./config";
 import { type PrContext, resolveReviewContext, run } from "./git/prContext";
 import { activeCooldowns, clearCooldown, type CooldownMap, isCooldownReason, loadCooldowns, recordCooldown } from "./review/cooldowns";
@@ -442,7 +441,7 @@ export async function review(
   const candidates = selection.candidates.map(reviewer => harnessNamed(reviewer, harnesses));
   const contextFileContent =
     options.contextFile !== undefined
-      ? readReviewContextFile(path.resolve(rootDir, options.contextFile))
+      ? readReviewContextFile(options.contextFile, rootDir, env)
       : undefined;
   const effortSource: ReviewEffortSource =
     effortArg !== undefined && effortArg.trim().length > 0 ? "cli" : "default";
