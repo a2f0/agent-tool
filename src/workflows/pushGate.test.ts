@@ -190,8 +190,9 @@ test("steps resolve through package scripts, shell strings, and run-group plans 
   expect(resolveStep(wrapped, ["agent-tool", "run-group", "--on-fail", "full", "scripts/fast.json"])).toMatchObject({ errors: [], findings: [{ runner: "bun test" }] });
   expect(resolveStep(wrapped, ["agent-tool", "run-group", "--on-fail", "bogus", "scripts/fast.json"]).errors[0]).toContain("Invalid run-group invocation");
   expect(resolveStep(wrapped, ["agent-tool", "run-group", "scripts/fast.json", "extra.json"]).errors[0]).toContain("Invalid run-group invocation");
-  // `--repo` moves the command into that package.
+  // `--repo` moves the command into that package, and repeated `--repo` flags each resolve from the invoking directory.
   expect(resolveStep(root, ["agent-tool", "--repo", "packages/api", "run", "--", "bun", "run", "test"]).findings.map(finding => finding.runner)).toEqual(["jest"]);
+  expect(resolveStep(root, ["agent-tool", "--repo", "scripts", "--repo", "packages/api", "run", "--", "bun", "run", "test"]).findings.map(finding => finding.runner)).toEqual(["jest"]);
   expect(resolveStep(root, ["agent-tool", "run-group", "scripts/missing.json"]).errors[0]).toContain("Cannot read run-group plan scripts/missing.json");
 });
 

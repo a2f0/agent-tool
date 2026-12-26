@@ -18,8 +18,12 @@ export function git(rootDir: string, args: readonly string[]): string {
 /** The version commit runs the project's hooks like any other commit, with any installed `.mise.toml` Bun pin first on PATH. */
 export function commitWithHooks(rootDir: string, message: string): void {
   let env: NodeJS.ProcessEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
-  if (misePin(rootDir) !== null) {
-    try { env = pinnedBunEnv(pinnedBun(rootDir, rootDir), env); } catch {}
+  try {
+    if (misePin(rootDir) !== null) env = pinnedBunEnv(pinnedBun(rootDir, rootDir), env);
+  } catch (error) {
+    process.stderr.write(
+      `Warning: could not resolve pinned Bun for commit hooks (${error instanceof Error ? error.message : String(error)}); using ambient PATH.\n`,
+    );
   }
   const result = spawnSync("git", ["--literal-pathspecs", "commit", "-m", message], {
     cwd: rootDir,

@@ -771,4 +771,12 @@ test("relative file arguments resolve against the caller's cwd under --repo and 
   result = runFrom(caller, ["--repo", f.root, "logs", "sample.log"]);
   expect(result.status).toBe(0);
   expect(result.stdout).toContain("hello from caller log");
+
+  // Repeated --repo flags each resolve from caller cwd rather than chaining.
+  const other = fixture({ subject: { maxLength: 55 } });
+  const relA = path.relative(caller, f.root);
+  const relB = path.relative(caller, other.root);
+  result = runFrom(caller, ["--repo", relA, "--repo", relB, "config", "show"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).subject.maxLength).toBe(55);
 }, 30_000);

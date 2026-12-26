@@ -163,7 +163,16 @@ export function preflight(expectedHead: string, baseBranch: string, reviewedBase
   }
   const checks = checkSnapshot(identity, expectedHead);
   assert(checks.ok, checks.reason ?? "Checks have not passed.");
-  assert(pr.mergeStateStatus === "CLEAN", notReady(pr, baseBranch, strict));
+  if (pr.mergeStateStatus !== "CLEAN") {
+    // Re-read mergeability after checks pass so a PR that finished transitioning from
+    // UNSTABLE/BLOCKED to CLEAN during checkSnapshot is not rejected on stale state.
+    const latestPr = readyPullRequest(identity);
+    assert(latestPr.headRefOid === expectedHead && latestPr.headRefName === currentBranch(), "PR head changed during preflight.");
+    assert(
+      latestPr.state === "OPEN" && !latestPr.isDraft && latestPr.mergeable === "MERGEABLE" && latestPr.mergeStateStatus === "CLEAN",
+      notReady(latestPr, baseBranch, strict),
+    );
+  }
   // Explicit version policy opts in; unversioned repositories need no manifest.
   if (config.versions.packages !== null) {
     const versionBase = strict ? baseOid : liveBase;

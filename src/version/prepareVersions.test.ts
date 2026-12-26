@@ -340,6 +340,20 @@ writeFileSync(".git/lint-bun-path.log", Bun.which("bun") ?? "");
       expect(missing.stderr).toContain("Bun 0.0.1 from the mise config is not installed");
       expect(git(rootDir, ["rev-parse", "HEAD"])).toBe(beforeMissing);
       expect(git(rootDir, ["status", "--porcelain"])).toBe("");
+
+      // With lockfile: null and no bun validator, an unsupported .mise.toml pin warns for commit hooks instead of aborting.
+      write(rootDir, "agent-tool.json", `${JSON.stringify({ schemaVersion: 1, versions: { lockfile: null } })}\n`);
+      write(rootDir, ".mise.toml", `[tools]\nbun = "latest"\n`);
+      git(rootDir, ["rm", "-q", "bun.lock"]);
+      write(rootDir, ".git/hooks/pre-commit", "#!/bin/sh\nexit 0\n");
+      const nullBase = commitAll(rootDir, "chore: drop lockfile with unsupported bun pin");
+      git(rootDir, ["branch", "-f", "main", "HEAD"]);
+      write(rootDir, "packages/windowing/src/app.ts", "export const a = 3;\n");
+      commitAll(rootDir, "feat: change without bun lockfile");
+      const warned = fixture.run(["versions", "prepare", nullBase], rootDir, { MISE_DATA_DIR: miseData });
+      expect(warned.code).toBe(0);
+      expect(warned.stderr).toContain("Warning: could not resolve pinned Bun for commit hooks");
+      expect(JSON.parse(warned.stdout)).toMatchObject({ committed: true, lockfileChanged: false });
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

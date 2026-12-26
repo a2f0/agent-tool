@@ -21,13 +21,15 @@ try {
   for (const file of ["gallery.ts", "gallery.css", "manifest.ts"]) assert.ok(packed.includes(`package/src/screenshots/${file}`), `the package ships screenshots/${file}`);
   const repoDocs = readdirSync(path.join(root, "docs")).filter(file => file.endsWith(".md")).sort();
   assert.ok(repoDocs.includes("permissions.md"), "docs/permissions.md exists in the repository");
-  for (const doc of repoDocs) assert.ok(packed.includes(`package/docs/${doc}`), `the package ships docs/${doc}`);
+  const packedDocs = packed.filter(file => file.startsWith("package/docs/")).sort();
+  assert.deepEqual(packedDocs, repoDocs.map(doc => `package/docs/${doc}`), "the package ships exactly the markdown docs and excludes inventory.json");
+  assert.equal(packed.includes("package/docs/inventory.json"), false, "docs/inventory.json stays out of the published package");
   const allowedPackageEntry = (file: string) =>
     file === "package/package.json"
     || file === "package/README.md"
     || file.startsWith("package/src/")
     || file.startsWith("package/skills/")
-    || file.startsWith("package/docs/");
+    || (file.startsWith("package/docs/") && file.endsWith(".md"));
   const unexpected = packed.filter(file => !allowedPackageEntry(file) || /(?:^|\/)\.DS_Store$/.test(file));
   assert.deepEqual(unexpected, [], "no unwanted files leak into the published package");
   mkdirSync(consumer);
@@ -46,6 +48,7 @@ try {
       `installed consumer package includes docs/${doc}`,
     );
   }
+  assert.equal(existsSync(path.join(consumer, "node_modules", metadata.name, "docs", "inventory.json")), false, "installed consumer package excludes docs/inventory.json");
   const executable = path.join(consumer, "node_modules/.bin/agent-tool");
   const run = (...args: string[]) => execFileSync(executable, args, { cwd: consumer, env, encoding: "utf8" });
   assert.equal(run("--version").trim(), metadata.version);

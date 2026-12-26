@@ -46,7 +46,7 @@ beforeEach(() => {
   head = git("rev-parse", "HEAD");
   git("push", "-q", remote, "feature", "feature:production");
   // The stub gh writes its records here; preflight requires a clean checkout.
-  writeFileSync(path.join(fixture, ".git/info/exclude"), "gh-calls.jsonl\nmutation.json\ncreated.json\ntarget-reads\n");
+  writeFileSync(path.join(fixture, ".git/info/exclude"), "gh-calls.jsonl\nmutation.json\ncreated.json\ntarget-reads\npr-views\n");
   // Git resolves the fake GitHub URL only to this local bare repository.
   git("config", `url.${remote}.insteadOf`, "https://github.com/owner/repo");
   writeFileSync(path.join(tools, "gh"), `#!${process.execPath}
@@ -80,16 +80,20 @@ if (args[0] === "repo" && args[1] === "view") {
   if (fields === "headRefOid,statusCheckRollup") {
     reply({headRefOid:head, statusCheckRollup:[{}]});
   } else if (fields.startsWith("number,url,state")) {
+    const views = (existsSync("pr-views") ? Number(readFileSync("pr-views", "utf8")) : 0) + 1;
+    writeFileSync("pr-views", String(views));
     const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci";
     const mergeStateStatus = scenario === "blocked" || scenario === "blocked-failed-ci"
       ? "BLOCKED"
       : scenario === "unstable-pending-ci"
         ? "UNSTABLE"
-        : scenario === "behind"
-          ? "BEHIND"
-          : isConflicting
-            ? "DIRTY"
-            : "CLEAN";
+        : scenario === "unstable-then-clean"
+          ? (views === 1 ? "UNSTABLE" : "CLEAN")
+          : scenario === "behind"
+            ? "BEHIND"
+            : isConflicting
+              ? "DIRTY"
+              : "CLEAN";
     reply({number:12, url:"https://github.com/owner/repo/pull/12", state:"OPEN", title:"feat: example", headRefName:"feature", headRefOid:head, baseRefName:"production", baseRefOid:head, isDraft:false, mergeable:isConflicting ? "CONFLICTING" : "MERGEABLE", mergeStateStatus, isCrossRepository:false, mergeCommit:null});
   } else if (args.includes("headRefOid")) {
     reply({headRefOid:scenario === "head-drift" ? "b".repeat(40) : head});
@@ -337,6 +341,11 @@ describe("PR CLI flows ported from a2f0.net", () => {
       const behind = invoke("behind", ["pr", "preflight", head, "production", head]);
       expect(behind.status).toBe(1);
       expect(behind.stderr).toContain("GitHub still requires an up-to-date branch (OPEN/MERGEABLE/BEHIND)");
+
+      // If GitHub transitions from UNSTABLE to CLEAN while checks finish, re-reading after checkSnapshot lets preflight pass.
+      const settledClean = invoke("unstable-then-clean", ["pr", "preflight", head, "production", head]);
+      expect(settledClean.status).toBe(0);
+      expect(JSON.parse(settledClean.stdout)).toMatchObject({ ok: true, headOid: head });
     }, 20_000);
   });
 

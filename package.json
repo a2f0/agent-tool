@@ -26,7 +26,8 @@
     "skills",
     "docs",
     "!src/**/*.test.ts",
-    "!src/**/*.testUtils.ts"
+    "!src/**/*.testUtils.ts",
+    "!docs/inventory.json"
   ],
   "engines": {
     "bun": ">=1.3.11"
