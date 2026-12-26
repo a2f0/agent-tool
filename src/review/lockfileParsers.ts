@@ -477,6 +477,7 @@ export interface BunSectionTransition {
   readonly next: BunSection;
   readonly openedDirective: boolean;
   readonly enteredSection: boolean;
+  readonly nonCanonicalOpener?: boolean;
 }
 
 const BUN_OTHER_SECTION: BunSection = { status: "other" };
@@ -512,8 +513,14 @@ export function transitionBunSection(current: BunSection, body: string): BunSect
   if (/^\s{0,4}"packages"\s*:\s*\{\s*$/.test(body)) {
     return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true };
   }
+  if (/^\s*"packages"\s*:/.test(body)) {
+    return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true, nonCanonicalOpener: true };
+  }
   if (/^\s{0,4}"workspaces"\s*:\s*\{\s*$/.test(body)) {
     return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true };
+  }
+  if (/^\s*"workspaces"\s*:/.test(body)) {
+    return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true, nonCanonicalOpener: true };
   }
   if (current.status === "packages") {
     if (/^  \},?\s*$/.test(body)) {
@@ -603,7 +610,12 @@ function parseBunLockHunks(
     oldSection = oldUpd.next;
     newSection = newUpd.next;
     if (prefix === " ") continue;
-    if (oldUpd.enteredSection || newUpd.enteredSection) continue;
+    if (oldUpd.enteredSection || newUpd.enteredSection) {
+      if (oldUpd.nonCanonicalOpener || newUpd.nonCanonicalOpener) {
+        acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
+      }
+      continue;
+    }
     if (oldUpd.openedDirective || newUpd.openedDirective) {
       recordDirective(acc, prefix, body);
       continue;
@@ -615,9 +627,10 @@ function parseBunLockHunks(
     const match = entryPattern.exec(body);
     if (!match) {
       // Flag multi-line package openers (`"lodash": [`) or any non-canonical line inside `"packages"`.
+      const isPlainLineComment = /^\s*\/\//.test(body) && !/[\r\u2028\u2029]/.test(body);
       if (
         /^\s*"(?:[^"\\]|\\.)+"\s*:\s*\[/.test(body) ||
-        (nextSection.status === "packages" && !BENIGN_DELIMITER_LINE.test(body) && !/^\s*\/\//.test(body))
+        (nextSection.status === "packages" && !BENIGN_DELIMITER_LINE.test(body) && !isPlainLineComment)
       ) {
         acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
       } else {
@@ -1004,7 +1017,7 @@ function parseBlockLockfileHunks(
       if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, headerEvent);
       if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, headerEvent);
       if (prefix === "+" && header.criticalFlag) acc.criticalFlags.add(header.criticalFlag);
-      if ((prefix === "-" || prefix === "+") && header.rawFlag) acc.flaggedRaw.add(header.rawFlag);
+      else if ((prefix === "-" || prefix === "+") && header.rawFlag) acc.flaggedRaw.add(header.rawFlag);
       if ((prefix === "-" || prefix === "+") && header.pkg === null && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
         recordDirective(acc, prefix, body);
       }
@@ -1661,6 +1674,16 @@ function checkPnpmDepLine(
   body: string,
   section: PnpmSection,
 ): void {
+  if (prefix === "+" && /:\s*\{[^}\s]/.test(body)) {
+    if (
+      section.status === "importers" ||
+      section.status === "topDeps" ||
+      /^\s*(?:dependencies|optionalDependencies|devDependencies|peerDependencies)\s*:/.test(body)
+    ) {
+      acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
+      return;
+    }
+  }
   if (section.status === "importers") {
     const iv = /^ {8}(version|specifier):\s*(.+?)\s*$/.exec(body);
     if (iv) {

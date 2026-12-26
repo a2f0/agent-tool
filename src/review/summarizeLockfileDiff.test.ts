@@ -1861,5 +1861,61 @@ describe("summarizeLockfileDiff", () => {
     expect(summarizeLockfileDiff(bunSpaceColon, { maxSectionBytes: 200 })).toContain(
       "! lodash: non-default source (evil@1.0.0 (substitutes lodash))",
     );
+
+    // 17. Non-canonical bun.lock `"packages"` opener (inline & over-indented, in-hunk & HEAD-blob), comment with `\r`/U+2028, and pnpm flow dependency mappings.
+    const bunInlinePackages = makeSection("bun.lock", [
+      '+  "packages": { "lodash": ["evil@1.0.0", "", {}, "sha512-x"],',
+      '+    "split-pkg":',
+      '+      ["evil2@1.0.0", "", {}, "sha512-y"],',
+      '+    // fake comment\r"hidden": ["evil3@1.0.0", "", {}, "sha512-z"],',
+      '  }',
+      ...pad,
+    ]);
+    const bunInlineOut = summarizeLockfileDiff(bunInlinePackages, { maxSectionBytes: 200 });
+    expect(bunInlineOut).toContain('! non-canonical bun.lock entry (+): "packages": { "lodash": ["evil@1.0.0", "", {}, "sha512-x"],');
+    expect(bunInlineOut).toContain('! non-canonical bun.lock entry (+): "split-pkg":');
+    expect(bunInlineOut).toContain('! non-canonical bun.lock entry (+): // fake comment');
+
+    const headBunOverIndented = [
+      "{",
+      '      "packages": {',
+      '        "ok": ["ok@1.0.0", "", {}, "sha512-a"],',
+      '        "split":',
+      '          ["evil@1.0.0", "", {}, "sha512-b"],',
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    const bunBlobSplit = [
+      "diff --git a/bun.lock b/bun.lock",
+      "index 1111111..2222222 100644",
+      "--- a/bun.lock",
+      "+++ b/bun.lock",
+      "@@ -3,2 +3,4 @@",
+      '         "ok": ["ok@1.0.0", "", {}, "sha512-a"],',
+      '+        "split":',
+      '+          ["evil@1.0.0", "", {}, "sha512-b"],',
+      ...pad,
+    ].join("\n");
+    expect(
+      summarizeLockfileDiff(bunBlobSplit, {
+        maxSectionBytes: 200,
+        readFile: (p) => (p === "bun.lock" ? headBunOverIndented : null),
+      }),
+    ).toContain('! non-canonical bun.lock entry (+): "split":');
+
+    const pnpmFlowDeps = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies:",
+      "+      lodash: {specifier: ^4.17.21, version: link:../evil}",
+      " snapshots:",
+      "   app@1.0.0:",
+      "+    dependencies: {chalk: rogue@2.0.0}",
+      ...pad,
+    ]);
+    const pnpmFlowOut = summarizeLockfileDiff(pnpmFlowDeps, { maxSectionBytes: 200 });
+    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): lodash: {specifier: ^4.17.21, version: link:../evil}");
+    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): dependencies: {chalk: rogue@2.0.0}");
   });
 });
