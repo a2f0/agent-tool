@@ -1592,5 +1592,43 @@ describe("summarizeLockfileDiff", () => {
       "! zod: source changed (default -> zod@npm:3.0.0 (version mismatch: declared 3.23.8))",
     );
     expect(yarnVmRes).not.toContain("substitutes ui");
+
+    // 12. Context `resolved` under a changed version catches stale URLs; Cargo multi-version drop+bump avoids false source-removed alert; npm workspace `"name"` is exempt.
+    const npmStaleContextUrlAndWorkspace = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '+      "version": "4.17.21",',
+      '       "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '     },',
+      '+    "packages/web": {',
+      '+      "name": "@acme/web",',
+      '+      "version": "1.0.0"',
+      '+    },',
+      ...pad,
+    ]);
+    const staleWsRes = summarizeLockfileDiff(npmStaleContextUrlAndWorkspace, { maxSectionBytes: 200 });
+    expect(staleWsRes).toContain(
+      "! lodash: source changed (default -> https://registry.npmjs.org/lodash@4.17.20 (version mismatch: declared 4.17.21))",
+    );
+    expect(staleWsRes).not.toContain("name field substitutes @acme/web");
+
+    const cargoMultiVersion = makeSection("Cargo.lock", [
+      "-[[package]]",
+      '-name = "syn"',
+      '-version = "1.0.109"',
+      '-source = "registry+https://github.com/rust-lang/crates.io-index"',
+      '-checksum = "old1"',
+      " [[package]]",
+      ' name = "syn"',
+      '-version = "2.0.1"',
+      '+version = "2.0.2"',
+      ' source = "registry+https://github.com/rust-lang/crates.io-index"',
+      '-checksum = "old2"',
+      '+checksum = "new2"',
+      ...pad,
+    ]);
+    const cargoMultiRes = summarizeLockfileDiff(cargoMultiVersion, { maxSectionBytes: 200 });
+    expect(cargoMultiRes).toContain("#   ~ syn: 1.0.109, 2.0.1 -> 2.0.2");
+    expect(cargoMultiRes).not.toContain("resolved source removed");
   });
 });

@@ -361,7 +361,7 @@ function recordDefaultSourceLine(
   }
 }
 
-/** Record a source line, including unchanged context lines whose enclosing package header changed. */
+/** Record a source line, including unchanged context lines whose enclosing package header or version changed. */
 function recordSourceLine(
   acc: LockfileAccumulator,
   prefix: " " | "-" | "+",
@@ -374,7 +374,7 @@ function recordSourceLine(
 ): void {
   if (prefix === "-") recordSource(acc.removedSources, oldPkg, source, kind, true, oldVer);
   else if (prefix === "+") recordSource(acc.addedSources, newPkg, source, kind, true, newVer);
-  else if (oldPkg !== newPkg) {
+  else if (oldPkg !== newPkg || oldVer !== newVer) {
     if (oldPkg !== null) recordSource(acc.removedSources, oldPkg, source, kind, true, oldVer);
     if (newPkg !== null) recordSource(acc.addedSources, newPkg, source, kind, true, newVer);
   }
@@ -662,10 +662,12 @@ function parseBunLockHunks(
 interface BlockContext {
   readonly pkg: string | null;
   readonly ver: string | null;
+  readonly isNodeModules?: boolean;
 }
 
 interface HeaderMatch {
   readonly pkg: string | null;
+  readonly isNodeModules?: boolean;
   readonly criticalFlag?: string;
   readonly rawFlag?: string;
 }
@@ -685,12 +687,13 @@ export type BlockEntryState =
       readonly name: string;
       readonly version: string | null;
       readonly inFundingArray: boolean;
+      readonly isNodeModules?: boolean;
       readonly pendingSource?: string;
     };
 
 export type BlockEntryEvent =
-  | { readonly type: "reset"; readonly pkg: string | null; readonly ver: string | null }
-  | { readonly type: "header"; readonly pkg: string | null }
+  | { readonly type: "reset"; readonly pkg: string | null; readonly ver: string | null; readonly isNodeModules?: boolean }
+  | { readonly type: "header"; readonly pkg: string | null; readonly isNodeModules?: boolean }
   | { readonly type: "version"; readonly version: string }
   | { readonly type: "fundingArray"; readonly open: boolean }
   | { readonly type: "pendingSource"; readonly source: string };
@@ -704,15 +707,33 @@ export function transitionBlockEntry(
   switch (event.type) {
     case "reset":
       return event.pkg !== null
-        ? { status: "package", name: event.pkg, version: event.ver, inFundingArray: false }
+        ? {
+            status: "package",
+            name: event.pkg,
+            version: event.ver,
+            inFundingArray: false,
+            ...(event.isNodeModules ? { isNodeModules: true } : {}),
+          }
         : BLOCK_ENTRY_NONE;
     case "header":
       return event.pkg !== null
-        ? { status: "package", name: event.pkg, version: null, inFundingArray: false }
+        ? {
+            status: "package",
+            name: event.pkg,
+            version: null,
+            inFundingArray: false,
+            ...(event.isNodeModules ? { isNodeModules: true } : {}),
+          }
         : BLOCK_ENTRY_NONE;
     case "version":
       return state.status === "package"
-        ? { status: "package", name: state.name, version: event.version, inFundingArray: state.inFundingArray }
+        ? {
+            status: "package",
+            name: state.name,
+            version: event.version,
+            inFundingArray: state.inFundingArray,
+            ...(state.isNodeModules ? { isNodeModules: true } : {}),
+          }
         : state;
     case "fundingArray":
       return state.status === "package"
@@ -721,6 +742,7 @@ export function transitionBlockEntry(
             name: state.name,
             version: state.version,
             inFundingArray: event.open,
+            ...(state.isNodeModules ? { isNodeModules: true } : {}),
             ...(state.pendingSource !== undefined ? { pendingSource: state.pendingSource } : {}),
           }
         : state;
@@ -731,6 +753,7 @@ export function transitionBlockEntry(
             name: state.name,
             version: null,
             inFundingArray: state.inFundingArray,
+            ...(state.isNodeModules ? { isNodeModules: true } : {}),
             pendingSource: event.source,
           }
         : state;
@@ -757,8 +780,18 @@ function parseBlockLockfileHunks(
       const oldResolved = baseLines
         ? spec.resolveContextFromBlob(baseLines, oldStart)
         : newResolved;
-      oldEntry = transitionBlockEntry(oldEntry, { type: "reset", pkg: oldResolved.pkg, ver: oldResolved.ver });
-      newEntry = transitionBlockEntry(newEntry, { type: "reset", pkg: newResolved.pkg, ver: newResolved.ver });
+      oldEntry = transitionBlockEntry(oldEntry, {
+        type: "reset",
+        pkg: oldResolved.pkg,
+        ver: oldResolved.ver,
+        ...(oldResolved.isNodeModules ? { isNodeModules: true } : {}),
+      });
+      newEntry = transitionBlockEntry(newEntry, {
+        type: "reset",
+        pkg: newResolved.pkg,
+        ver: newResolved.ver,
+        ...(newResolved.isNodeModules ? { isNodeModules: true } : {}),
+      });
       continue;
     }
     const prefix = line[0];
@@ -793,7 +826,11 @@ function parseBlockLockfileHunks(
     const activeInFunding = prefix === "-" ? oldInFunding : prefix === "+" ? newInFunding : oldInFunding || newInFunding;
     const header = spec.matchPackageHeader(body, activeInFunding);
     if (header !== undefined) {
-      const headerEvent: BlockEntryEvent = { type: "header", pkg: header.pkg };
+      const headerEvent: BlockEntryEvent = {
+        type: "header",
+        pkg: header.pkg,
+        ...(header.isNodeModules ? { isNodeModules: true } : {}),
+      };
       if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, headerEvent);
       if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, headerEvent);
       if (prefix === "+" && header.criticalFlag) acc.criticalFlags.add(header.criticalFlag);
@@ -807,14 +844,19 @@ function parseBlockLockfileHunks(
     const newPkg = newEntry.status === "package" ? newEntry.name : null;
     const oldVer = oldEntry.status === "package" ? oldEntry.version : null;
     const newVer = newEntry.status === "package" ? newEntry.version : null;
-    if (spec.kind === "package-lock.json" && newPkg !== null && (prefix === "+" || (prefix === " " && oldPkg !== newPkg))) {
+    if (
+      spec.kind === "package-lock.json" &&
+      newEntry.status === "package" &&
+      newEntry.isNodeModules === true &&
+      (prefix === "+" || (prefix === " " && oldPkg !== newPkg))
+    ) {
       const nameMatch = /^\s*"name":\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
       if (nameMatch) {
         const declaredName = nameMatch[1]!;
-        const expectedLeaf = expectedPackageLeaf(newPkg);
+        const expectedLeaf = expectedPackageLeaf(newEntry.name);
         if (declaredName.includes("\\") || declaredName !== expectedLeaf) {
           acc.criticalFlags.add(
-            `! ${sanitizeToken(newPkg)}: name field substitutes ${sanitizeToken(declaredName)} (for ${sanitizeToken(expectedLeaf)})`,
+            `! ${sanitizeToken(newEntry.name)}: name field substitutes ${sanitizeToken(declaredName)} (for ${sanitizeToken(expectedLeaf)})`,
           );
         }
         continue;
@@ -877,11 +919,13 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     const match = /^\s*"([^"]*)":\s*\{$/.exec(trimmedEnd);
     if (match) {
       const key = match[1]!;
+      const isNodeModules = key.startsWith("node_modules/");
       return {
         pkg:
           key.length === 0 || PACKAGE_LOCK_META_KEYS.has(key)
             ? null
             : key.replace(/^node_modules\//, ""),
+        ...(isNodeModules ? { isNodeModules: true } : {}),
       };
     }
     if (trimmedEnd === "{") return { pkg: null };
@@ -921,7 +965,11 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
           ver = null;
           continue;
         }
-        return { pkg: key.replace(/^node_modules\//, ""), ver };
+        return {
+          pkg: key.replace(/^node_modules\//, ""),
+          ver,
+          ...(key.startsWith("node_modules/") ? { isNodeModules: true } : {}),
+        };
       }
     }
     return { pkg: null, ver: null };
@@ -1326,45 +1374,57 @@ function activePnpmPkg(section: PnpmSection): PnpmPkgRef | null {
   return section.status === "packages" || section.status === "unknown" ? section.pkg : null;
 }
 
-function resolvePnpmContextFromBlob(
-  headLines: readonly string[],
-  newStartLine: number,
-): PnpmSection {
-  let pkgLine: string | null = null;
-  let importerDepKey: string | null = null;
-  let topDepKey: string | null = null;
-  for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
-    const line = headLines[i]!.replace(/\r$/, "");
-    if (importerDepKey === null) {
-      const dm = /^ {6}['"]?([^'":\s]+)['"]?:\s*$/.exec(line);
-      if (dm && !PNPM_META_KEYS.has(dm[1]!)) importerDepKey = dm[1]!;
-    }
-    if (topDepKey === null) {
-      const tm = /^ {2}['"]?([^'":\s]+)['"]?:\s*$/.exec(line);
-      if (tm && !PNPM_META_KEYS.has(tm[1]!)) topDepKey = tm[1]!;
-    }
-    if (pkgLine === null && /^  \S/.test(line) && !line.trimStart().startsWith("#")) {
-      pkgLine = line;
-    }
+/**
+ * Precompute the pnpm section/package context immediately preceding each
+ * requested 1-indexed hunk start line in a single O(N) forward pass.
+ */
+function buildPnpmHunkContexts(
+  blobLines: readonly string[],
+  startLines: readonly number[],
+): Map<number, PnpmSection> {
+  const contexts = new Map<number, PnpmSection>();
+  if (startLines.length === 0) return contexts;
+  const needed = new Set(startLines);
+  let maxStart = 0;
+  for (const s of needed) {
+    if (s > maxStart) maxStart = s;
+  }
+  let state: PnpmSection = PNPM_UNKNOWN_SECTION;
+  const limit = Math.min(maxStart - 1, blobLines.length);
+  for (let i = 0; i < limit; i += 1) {
+    const oneBased = i + 1;
+    if (needed.has(oneBased)) contexts.set(oneBased, state);
+    const line = blobLines[i]!.replace(/\r$/, "");
+    if (line.length > MAX_PARSEABLE_LINE_LENGTH) continue;
     const headerName = matchPnpmTopLevelSection(line);
     if (headerName !== null) {
-      const { section } = pnpmSectionFromHeader(headerName);
-      if (section.status === "packages" || section.status === "unknown") {
-        const parsed = pkgLine !== null ? parsePnpmHeaderKey(pkgLine, section.status === "packages") : null;
-        const pkg = parsed?.kind === "package" ? { name: parsed.name, version: parsed.version } : null;
-        return pnpmSectionTransition(section, { type: "package", pkg });
-      }
-      if (section.status === "importers") return { status: "importers", depKey: importerDepKey };
-      if (section.status === "topDeps") return { status: "topDeps", depKey: topDepKey };
-      return section;
+      state = pnpmSectionTransition(state, { type: "topHeader", sectionName: headerName });
+      continue;
     }
     if (isPnpmColumnZeroStatement(line)) {
-      const parsed = pkgLine !== null ? parsePnpmHeaderKey(pkgLine, false) : null;
-      const pkg = parsed?.kind === "package" ? { name: parsed.name, version: parsed.version } : null;
-      return { status: "unknown", pkg };
+      state = pnpmSectionTransition(state, { type: "unknownTop" });
+      continue;
+    }
+    if (state.status === "importers" || state.status === "topDeps") {
+      state = pnpmSectionTransition(state, { type: "depKeyLine", body: line });
+      continue;
+    }
+    if (state.status === "packages" || state.status === "unknown") {
+      const parsed = parsePnpmHeaderKey(line, state.status === "packages");
+      if (parsed.kind === "package") {
+        state = pnpmSectionTransition(state, {
+          type: "package",
+          pkg: { name: parsed.name, version: parsed.version },
+        });
+      } else if (parsed.kind === "unparsed") {
+        state = pnpmSectionTransition(state, { type: "package", pkg: null });
+      }
     }
   }
-  return PNPM_UNKNOWN_SECTION;
+  for (const s of needed) {
+    if (!contexts.has(s)) contexts.set(s, state);
+  }
+  return contexts;
 }
 
 function flagPnpmAlias(acc: LockfileAccumulator, depName: string | null, rawValue: string): void {
@@ -1438,6 +1498,19 @@ function parsePnpmLockHunks(
   baseLines: readonly string[] | null,
 ): void {
   const metaPattern = /^\s{4,}['"]?(?:resolution|integrity|tarball|commit|repo|directory)['"]?\s*:/;
+  const oldStarts: number[] = [];
+  const newStarts: number[] = [];
+  if (headLines || baseLines) {
+    for (const line of hunkLines) {
+      const hm = HUNK_HEADER.exec(line);
+      if (hm) {
+        oldStarts.push(Number.parseInt(hm[1]!, 10));
+        newStarts.push(Number.parseInt(hm[2]!, 10));
+      }
+    }
+  }
+  const headContexts = headLines ? buildPnpmHunkContexts(headLines, newStarts) : null;
+  const baseContexts = baseLines ? buildPnpmHunkContexts(baseLines, oldStarts) : null;
   let oldSection: PnpmSection = PNPM_UNKNOWN_SECTION;
   let newSection: PnpmSection = PNPM_UNKNOWN_SECTION;
   for (const line of hunkLines) {
@@ -1445,8 +1518,8 @@ function parsePnpmLockHunks(
     if (hunkMatch) {
       const oldStart = Number.parseInt(hunkMatch[1]!, 10);
       const newStart = Number.parseInt(hunkMatch[2]!, 10);
-      const newResolved = headLines ? resolvePnpmContextFromBlob(headLines, newStart) : PNPM_UNKNOWN_SECTION;
-      const oldResolved = baseLines ? resolvePnpmContextFromBlob(baseLines, oldStart) : newResolved;
+      const newResolved = headContexts?.get(newStart) ?? PNPM_UNKNOWN_SECTION;
+      const oldResolved = baseContexts?.get(oldStart) ?? newResolved;
       oldSection = pnpmSectionTransition(oldSection, { type: "reset", section: oldResolved });
       newSection = pnpmSectionTransition(newSection, { type: "reset", section: newResolved });
       continue;
