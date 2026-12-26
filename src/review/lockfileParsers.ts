@@ -473,11 +473,15 @@ export type BunSection =
       readonly closer: "]" | "}";
     };
 
+export type BunSectionEffect =
+  | "none"
+  | "opened-directive"
+  | "entered-section"
+  | "non-canonical-opener";
+
 export interface BunSectionTransition {
   readonly next: BunSection;
-  readonly openedDirective: boolean;
-  readonly enteredSection: boolean;
-  readonly nonCanonicalOpener?: boolean;
+  readonly effect: BunSectionEffect;
 }
 
 const BUN_OTHER_SECTION: BunSection = { status: "other" };
@@ -510,23 +514,26 @@ function buildBunHunkContexts(
 }
 
 export function transitionBunSection(current: BunSection, body: string): BunSectionTransition {
-  if (/^\s{0,4}"packages"\s*:\s*\{\s*$/.test(body)) {
-    return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true };
-  }
-  if (/^\s*"packages"\s*:/.test(body)) {
-    return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true, nonCanonicalOpener: true };
-  }
-  if (/^\s{0,4}"workspaces"\s*:\s*\{\s*$/.test(body)) {
-    return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true };
-  }
-  if (/^\s*"workspaces"\s*:/.test(body)) {
-    return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true, nonCanonicalOpener: true };
+  const isTupleEntry = /^\s*"(?:packages|workspaces)"\s*:\s*\[/.test(body);
+  if (!isTupleEntry) {
+    if (/^\s{0,4}"packages"\s*:\s*\{\s*$/.test(body)) {
+      return { next: BUN_PACKAGES_SECTION, effect: "entered-section" };
+    }
+    if (/^\s*"packages"\s*:/.test(body)) {
+      return { next: BUN_PACKAGES_SECTION, effect: "non-canonical-opener" };
+    }
+    if (/^\s{0,4}"workspaces"\s*:\s*\{\s*$/.test(body)) {
+      return { next: BUN_OTHER_SECTION, effect: "entered-section" };
+    }
+    if (/^\s*"workspaces"\s*:/.test(body)) {
+      return { next: BUN_OTHER_SECTION, effect: "non-canonical-opener" };
+    }
   }
   if (current.status === "packages") {
     if (/^  \},?\s*$/.test(body)) {
-      return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: false };
+      return { next: BUN_OTHER_SECTION, effect: "none" };
     }
-    return { next: current, openedDirective: false, enteredSection: false };
+    return { next: current, effect: "none" };
   }
   if (current.status === "directive") {
     const trimmed = body.trim();
@@ -536,8 +543,7 @@ export function transitionBunSection(current: BunSection, body: string): BunSect
       (current.closer === "]" && /^],?$/.test(trimmed));
     return {
       next: closesBlock ? BUN_OTHER_SECTION : current,
-      openedDirective: false,
-      enteredSection: false,
+      effect: "none",
     };
   }
   const open = BUN_DIRECTIVE_BLOCK_OPENER.exec(body);
@@ -548,11 +554,10 @@ export function transitionBunSection(current: BunSection, body: string): BunSect
       next: closedInline
         ? BUN_OTHER_SECTION
         : { status: "directive", name: open[2]!, indent: open[1]!.length, closer },
-      openedDirective: true,
-      enteredSection: false,
+      effect: "opened-directive",
     };
   }
-  return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: false };
+  return { next: BUN_OTHER_SECTION, effect: "none" };
 }
 
 function parseBunLockHunks(
@@ -597,26 +602,22 @@ function parseBunLockHunks(
       }
       continue;
     }
-    const oldUpd =
-      prefix !== "+"
-        ? transitionBunSection(oldSection, body)
-        : { next: oldSection, openedDirective: false, enteredSection: false };
-    const newUpd =
-      prefix !== "-"
-        ? transitionBunSection(newSection, body)
-        : { next: newSection, openedDirective: false, enteredSection: false };
+    const oldUpd: BunSectionTransition =
+      prefix !== "+" ? transitionBunSection(oldSection, body) : { next: oldSection, effect: "none" };
+    const newUpd: BunSectionTransition =
+      prefix !== "-" ? transitionBunSection(newSection, body) : { next: newSection, effect: "none" };
     const prevSection = prefix === "-" ? oldSection : newSection;
     const nextSection = prefix === "-" ? oldUpd.next : newUpd.next;
+    const effect = prefix === "-" ? oldUpd.effect : newUpd.effect;
     oldSection = oldUpd.next;
     newSection = newUpd.next;
     if (prefix === " ") continue;
-    if (oldUpd.enteredSection || newUpd.enteredSection) {
-      if (oldUpd.nonCanonicalOpener || newUpd.nonCanonicalOpener) {
-        acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
-      }
+    if (effect === "entered-section") continue;
+    if (effect === "non-canonical-opener") {
+      acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
       continue;
     }
-    if (oldUpd.openedDirective || newUpd.openedDirective) {
+    if (effect === "opened-directive") {
       recordDirective(acc, prefix, body);
       continue;
     }
@@ -1668,49 +1669,75 @@ function recordPnpmDepValueSource(
   }
 }
 
+function isCanonicalPnpmDepSectionLine(body: string, status: "importers" | "topDeps"): boolean {
+  const trimmed = body.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("#") || BENIGN_DELIMITER_LINE.test(body)) return true;
+  if (status === "importers") {
+    return (
+      /^ {2}[^#\s][^:{]*:\s*(?:\{\}\s*)?(?:#.*)?$/.test(body) ||
+      /^ {4}(?:dependencies|devDependencies|optionalDependencies|peerDependencies|peerDependenciesMeta|publishDirectory):\s*(?:\{\}\s*)?(?:#.*)?$/.test(body) ||
+      /^ {6}['"]?[^'":\s]+['"]?:\s*(?:#.*)?$/.test(body) ||
+      /^ {8}(?:optional|publishDirectory):\s*\S/.test(body)
+    );
+  }
+  return /^ {2}['"]?[^'":\s]+['"]?:\s*(?:#.*)?$/.test(body);
+}
+
 function checkPnpmDepLine(
   acc: LockfileAccumulator,
   prefix: "-" | "+",
   body: string,
   section: PnpmSection,
-): void {
-  if (prefix === "+" && /:\s*\{[^}\s]/.test(body)) {
+): boolean {
+  if (prefix === "+" && /:\s*\{\s*[^}\s]/.test(body)) {
     if (
       section.status === "importers" ||
       section.status === "topDeps" ||
       /^\s*(?:dependencies|optionalDependencies|devDependencies|peerDependencies)\s*:/.test(body)
     ) {
       acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
-      return;
+      return true;
     }
   }
   if (section.status === "importers") {
-    const iv = /^ {8}(version|specifier):\s*(.+?)\s*$/.exec(body);
+    const iv = /^ {8}['"]?(version|specifier)['"]?\s*:\s*(.+?)\s*$/.exec(body);
     if (iv) {
       if (prefix === "+") flagPnpmAlias(acc, section.depKey, iv[2]!);
       if (iv[1] === "version") recordPnpmDepValueSource(acc, prefix, section.depKey, iv[2]!);
+      return true;
     }
-    return;
+    if (prefix === "+" && !isCanonicalPnpmDepSectionLine(body, "importers")) {
+      acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
+      return true;
+    }
+    return false;
   }
   if (section.status === "topDeps") {
-    const v6 = /^ {4}(version|specifier):\s*(.+?)\s*$/.exec(body);
+    const v6 = /^ {4}['"]?(version|specifier)['"]?\s*:\s*(.+?)\s*$/.exec(body);
     if (v6) {
       if (prefix === "+") flagPnpmAlias(acc, section.depKey, v6[2]!);
       if (v6[1] === "version") recordPnpmDepValueSource(acc, prefix, section.depKey, v6[2]!);
-      return;
+      return true;
     }
     const v5 = /^ {2}['"]?([^'":\s]+)['"]?:\s*(.+?)\s*$/.exec(body);
     if (v5 && !PNPM_META_KEYS.has(v5[1]!)) {
       if (prefix === "+") flagPnpmAlias(acc, v5[1]!, v5[2]!);
       recordPnpmDepValueSource(acc, prefix, v5[1]!, v5[2]!);
+      return true;
     }
-    return;
+    if (prefix === "+" && !isCanonicalPnpmDepSectionLine(body, "topDeps")) {
+      acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
+      return true;
+    }
+    return false;
   }
   const depMap = /^ {6}['"]?([^'":\s]+)['"]?:\s*(.+?)\s*$/.exec(body);
   if (depMap && !PNPM_META_KEYS.has(depMap[1]!)) {
     if (prefix === "+") flagPnpmAlias(acc, depMap[1]!, depMap[2]!);
     recordPnpmDepValueSource(acc, prefix, depMap[1]!, depMap[2]!);
+    return true;
   }
+  return false;
 }
 
 function parsePnpmLockHunks(
@@ -1848,8 +1875,9 @@ function parsePnpmLockHunks(
     }
     if (prefix === "-" || prefix === "+") {
       const active = activePnpmPkg(activeSection);
-      checkPnpmDepLine(acc, prefix, body, activeSection);
-      recordUnhandledLine(acc, prefix, body, active?.name ?? null, allowPackageParsing);
+      if (!checkPnpmDepLine(acc, prefix, body, activeSection)) {
+        recordUnhandledLine(acc, prefix, body, active?.name ?? null, allowPackageParsing);
+      }
     }
   }
 }

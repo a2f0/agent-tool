@@ -1370,7 +1370,7 @@ describe("summarizeLockfileDiff", () => {
 
     // 6. Direct pure state-machine transition checks.
     const opened = transitionBunSection({ status: "other" }, '  "trustedDependencies": [');
-    expect(opened.openedDirective).toBe(true);
+    expect(opened.effect).toBe("opened-directive");
     expect(opened.next.status).toBe("directive");
     expect(transitionBunSection(opened.next, '  "packages": {').next).toEqual({ status: "packages" });
 
@@ -1908,14 +1908,31 @@ describe("summarizeLockfileDiff", () => {
       " importers:",
       "   .:",
       "     dependencies:",
-      "+      lodash: {specifier: ^4.17.21, version: link:../evil}",
+      "+      lodash: { specifier: ^4.17.21, version: link:../evil }",
+      "       chalk:",
+      "-        version: 5.3.0",
+      "+        'version': link:../evil-chalk",
       " snapshots:",
       "   app@1.0.0:",
-      "+    dependencies: {chalk: rogue@2.0.0}",
+      "+    dependencies: { chalk: rogue@2.0.0 }",
       ...pad,
     ]);
     const pnpmFlowOut = summarizeLockfileDiff(pnpmFlowDeps, { maxSectionBytes: 200 });
-    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): lodash: {specifier: ^4.17.21, version: link:../evil}");
-    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): dependencies: {chalk: rogue@2.0.0}");
+    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): lodash: { specifier: ^4.17.21, version: link:../evil }");
+    expect(pnpmFlowOut).toContain("! chalk: source changed (default -> link:../evil-chalk)");
+    expect(pnpmFlowOut).toContain("! non-canonical pnpm dependency line (+): dependencies: { chalk: rogue@2.0.0 }");
+
+    // Package named `"workspaces"` inside bun.lock `"packages"` is parsed as an entry and never leaves `"packages"`.
+    const bunWorkspacesPkg = makeSection("bun.lock", [
+      '  "packages": {',
+      '+    "workspaces": ["workspaces@1.0.0", "", {}, "sha512-ws"],',
+      '+    "split-after":',
+      '+      ["evil@1.0.0", "", {}, "sha512-x"],',
+      '  }',
+      ...pad,
+    ]);
+    const bunWsPkgOut = summarizeLockfileDiff(bunWorkspacesPkg, { maxSectionBytes: 200 });
+    expect(bunWsPkgOut).toContain("#   + workspaces@1.0.0");
+    expect(bunWsPkgOut).toContain('! non-canonical bun.lock entry (+): "split-after":');
   });
 });
