@@ -18,6 +18,7 @@ import { installSkills } from "../skills/install";
 import { bundledSkillFiles } from "../skills/manifest";
 import {
   buildIncrementalSinceReviewDiff,
+  MAX_COMMIT_SUBJECT_CHARS,
   readCommitSubjects,
   resolveSinceReviewCommit,
   reviewDiff,
@@ -464,6 +465,15 @@ describe("withPinnedReviewInput", () => {
       expect(input.commitSubjects[0]).toBe("feat: commit 4");
       expect(input.commitSubjects[4]).toBe("test: reviewed");
     });
+
+    // Oversized commit subjects are bounded to MAX_COMMIT_SUBJECT_CHARS + "...".
+    const hugeSubject = `feat: ${"x".repeat(MAX_COMMIT_SUBJECT_CHARS + 50)}`;
+    writeFileSync(path.join(rootDir, "tracked.txt"), "huge-subject\n");
+    git(rootDir, "add", "tracked.txt");
+    git(rootDir, "commit", "--quiet", "-m", hugeSubject);
+    const hugeHead = git(rootDir, "rev-parse", "HEAD");
+    const boundedHuge = readCommitSubjects(rootDir, baseCommit, hugeHead, 1);
+    expect(boundedHuge.subjects[0]).toBe(`${hugeSubject.slice(0, MAX_COMMIT_SUBJECT_CHARS)}...`);
   });
 
   test("validates --since-review ancestry and builds a hardened incremental diff", async () => {

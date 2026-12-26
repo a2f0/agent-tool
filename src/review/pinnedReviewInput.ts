@@ -11,6 +11,9 @@ import { summarizeLockfileDiff } from "./summarizeLockfileDiff";
 /** Maximum commit subjects extracted from `baseCommit..headCommit`. */
 export const MAX_COMMIT_SUBJECTS = 50;
 
+/** Maximum characters retained per commit subject so huge subjects cannot push prompts past `agy`'s inline ceiling. */
+export const MAX_COMMIT_SUBJECT_CHARS = 200;
+
 export interface PinnedReviewInputOptions {
   /** Optional commit ref/OID from an earlier review on this branch. */
   readonly sinceReview?: string;
@@ -537,7 +540,10 @@ export function readCommitSubjects(
   const visible = truncated ? lines.slice(0, limit) : lines;
   const subjects = visible.map((line) => {
     const tab = line.indexOf("\t");
-    return (tab >= 0 ? line.slice(tab + 1) : line).replace(/\r/g, "");
+    const text = (tab >= 0 ? line.slice(tab + 1) : line).replace(/\r/g, "");
+    return text.length > MAX_COMMIT_SUBJECT_CHARS
+      ? `${text.slice(0, MAX_COMMIT_SUBJECT_CHARS)}...`
+      : text;
   });
   const total = truncated
     ? Number.parseInt(

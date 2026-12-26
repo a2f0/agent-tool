@@ -292,10 +292,15 @@ export function extractOpencodeJsonEvents(stdout: string): OpencodeJsonEvents {
 
     if (parsed.type === "error") {
       const extracted = extractOpencodeError(parsed);
-      if (extracted.message !== null) error = extracted.message;
       if (extracted.apiErrorStatus !== null) {
         apiErrorStatus = extracted.apiErrorStatus;
       }
+      // Every structured `error` event must populate `error` so exit-0 error streams fail without retry.
+      error =
+        extracted.message ??
+        (extracted.apiErrorStatus !== null
+          ? `OpenCode error (HTTP ${extracted.apiErrorStatus})`
+          : "OpenCode reported an error event");
     }
   }
 

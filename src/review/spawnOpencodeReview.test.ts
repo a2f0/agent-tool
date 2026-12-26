@@ -215,6 +215,26 @@ describe("extractOpencodeJsonEvents", () => {
       error: null,
       apiErrorStatus: null,
     });
+
+    expect(
+      extractOpencodeJsonEvents(
+        JSON.stringify({ type: "error", error: { data: { statusCode: 503 } } }),
+      ),
+    ).toEqual({
+      parsedAnyEvent: true,
+      review: "",
+      actualModel: null,
+      error: "OpenCode error (HTTP 503)",
+      apiErrorStatus: 503,
+    });
+
+    expect(extractOpencodeJsonEvents(JSON.stringify({ type: "error" }))).toEqual({
+      parsedAnyEvent: true,
+      review: "",
+      actualModel: null,
+      error: "OpenCode reported an error event",
+      apiErrorStatus: null,
+    });
   });
 });
 
@@ -374,6 +394,21 @@ describe("spawnOpencodeReview", () => {
     ).toBe(1);
     expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
     expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
+
+    // Status-only error event on exit 0 also fails without retrying and classifies the HTTP status.
+    rmSync(countPath, { force: true });
+    writeFileSync(
+      payloadPath,
+      `${JSON.stringify({ type: "error", error: { data: { statusCode: 503 } } })}\n`,
+    );
+    outcomes.length = 0;
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(1);
+    expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(outcomes).toEqual([{ status: "failed", reason: "service-error" }]);
   });
 
   test("passes through a nonzero plain-text crash and classifies structured JSON errors on nonzero exit", async () => {

@@ -5,6 +5,7 @@ import {
   LOCKFILE_BASENAMES,
   type LockfileAccumulator,
   type LockfileKind,
+  MAX_INDIVIDUAL_INTEGRITY_ALERTS,
   MAX_INDIVIDUAL_PER_ORIGIN,
   MAX_NOTABLE_DIRECTIVES,
   MAX_SECONDARY_RAW_FLAGS,
@@ -98,6 +99,7 @@ function collectFlaggedChanges(
 ): { readonly critical: string[]; readonly secondary: string[] } {
   const critical = new Set<string>(acc.criticalFlags);
   const nonDefaultByOrigin = new Map<string, string[]>();
+  const changedByTransition = new Map<string, string[]>();
 
   // 1. Source changes, substitutions, and non-default sources (even when version changed).
   const sourceNames = [...new Set([...acc.removedSources.keys(), ...acc.addedSources.keys()])].sort();
@@ -110,13 +112,21 @@ function collectFlaggedChanges(
     if (newNonDefault.length === 0) continue;
     const displayName = sanitizeToken(name);
     const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
+    const hasSubstitution = newNonDefault.some((origin) => origin.includes("(substitutes "));
     if (oldOrigins.length > 0) {
-      critical.add(
-        `! ${displayName}: source changed (${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))})`,
-      );
+      const transition = `${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))}`;
+      if (hasSubstitution) {
+        critical.add(`! ${displayName}: source changed (${transition})`);
+      } else {
+        let bucket = changedByTransition.get(transition);
+        if (!bucket) {
+          bucket = [];
+          changedByTransition.set(transition, bucket);
+        }
+        bucket.push(displayName);
+      }
       continue;
     }
-    // Never collapse explicit package substitutions; collapse only repeated identical non-default origins.
     const substitutions = newNonDefault.filter((origin) => origin.includes("(substitutes "));
     const plainOrigins = newNonDefault.filter((origin) => !origin.includes("(substitutes "));
     if (substitutions.length > 0) {
@@ -135,6 +145,15 @@ function collectFlaggedChanges(
     }
   }
 
+  for (const [transition, pkgs] of [...changedByTransition.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
+      const sample = pkgs.slice(0, 3).join(", ");
+      critical.add(`! ${pkgs.length} packages changed source (${transition}; e.g. ${sample}, ...)`);
+    } else {
+      for (const pkg of pkgs) critical.add(`! ${pkg}: source changed (${transition})`);
+    }
+  }
+
   for (const [origin, pkgs] of [...nonDefaultByOrigin.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
       const sample = pkgs.slice(0, 3).join(", ");
@@ -148,7 +167,8 @@ function collectFlaggedChanges(
     }
   }
 
-  // 2. Same-version source/integrity/metadata changes (compared on full untruncated strings).
+  // 2. Same-version source/integrity/metadata changes (compared on full untruncated strings, grouped if bulk).
+  const integrityAlerts: string[] = [];
   const metaKeys = [...new Set([...acc.removedMeta.keys(), ...acc.addedMeta.keys()])].sort();
   for (const metaKey of metaKeys) {
     const remMeta = acc.removedMeta.get(metaKey);
@@ -165,7 +185,16 @@ function collectFlaggedChanges(
     }
     const displayName = sanitizeToken(name);
     const displayVer = version.length > 0 ? `@${sanitizeToken(version)}` : "";
-    critical.add(`! ${displayName}${displayVer}: source/integrity changed`);
+    integrityAlerts.push(`! ${displayName}${displayVer}: source/integrity changed`);
+  }
+  for (const alert of integrityAlerts.slice(0, MAX_INDIVIDUAL_INTEGRITY_ALERTS)) {
+    critical.add(alert);
+  }
+  const omittedIntegrity = integrityAlerts.length - MAX_INDIVIDUAL_INTEGRITY_ALERTS;
+  if (omittedIntegrity > 0) {
+    critical.add(
+      `! ... (${omittedIntegrity} more package${omittedIntegrity === 1 ? "" : "s"} had same-version source/integrity changes)`,
+    );
   }
 
   const secondary: string[] = [];

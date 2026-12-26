@@ -222,7 +222,7 @@ describe("summarizeLockfileDiff", () => {
     const bunRes = summarizeLockfileDiff(bunTampered, { maxSectionBytes: 200, maxListedChanges: 2 });
     expect(bunRes).toContain("2 source/integrity/flagged, 1 added, 0 removed, 0 updated");
     // Both flagged tamper entries appear BEFORE newly added entries even when truncated to 2!
-    expect(bunRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
+    expect(bunRes).toContain("#   ! lodash: source changed (default -> https://evil.example/lodash.tgz)");
     expect(bunRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
     expect(bunRes).toContain("#   ... (1 more package change omitted)");
 
@@ -381,8 +381,8 @@ describe("summarizeLockfileDiff", () => {
       ...pad,
     ]);
     const npmRes = summarizeLockfileDiff(npmHijack, { maxSectionBytes: 200 });
-    expect(npmRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
-    expect(npmRes).toContain("#   ! sneaky: non-default source (https://attacker.invalid)");
+    expect(npmRes).toContain("#   ! lodash: source changed (default -> https://evil.example/lodash-4.17.21.tgz)");
+    expect(npmRes).toContain("#   ! sneaky: non-default source (https://attacker.invalid/sneaky-1.0.0.tgz)");
     expect(npmRes).toContain("#   ~ lodash: 4.17.20 -> 4.17.21");
     expect(npmRes).toContain("#   + sneaky@1.0.0");
 
@@ -523,7 +523,7 @@ describe("summarizeLockfileDiff", () => {
       ...pad,
     ]);
     const bunAtRes = summarizeLockfileDiff(bunAtSpecs, { maxSectionBytes: 200 });
-    expect(bunAtRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
+    expect(bunAtRes).toContain("#   ! lodash: source changed (default -> https://evil.example/@a/lodash.tgz)");
     expect(bunAtRes).toContain("#   ! x: non-default source (git+ssh://git@gitlab.com/o/r#deadbeef)");
 
     // 2. Yarn Berry: npm: locator with custom __archiveUrl host.
@@ -536,7 +536,7 @@ describe("summarizeLockfileDiff", () => {
       ...pad,
     ]);
     const yarnArchiveRes = summarizeLockfileDiff(yarnArchive, { maxSectionBytes: 200 });
-    expect(yarnArchiveRes).toContain("#   ! pkg: source changed (default -> https://evil.example)");
+    expect(yarnArchiveRes).toContain("#   ! pkg: source changed (default -> https://evil.example/pkg-1.0.1.tgz)");
     expect(yarnArchiveRes).toContain("#   ~ pkg: 1.0.0 -> 1.0.1");
 
     // 3. pnpm: packages named after meta keys (os, time, version) and 1-letter names (d, q, @a/b).
@@ -587,7 +587,7 @@ describe("summarizeLockfileDiff", () => {
       readFile: (p) => (p === "pnpm-lock.yaml" ? headPnpm : null),
     });
     expect(pnpmMidRes).toContain("! unparsed pnpm package key (+): gitlab.com/org/repo/deadbeef");
-    expect(pnpmMidRes).toContain("! (unknown package): non-default source (https://gitlab.com)");
+    expect(pnpmMidRes).toContain("! (unknown package): non-default source (https://gitlab.com/org/repo)");
 
     // 5. Directives carry package names, deduplicate before capping, and report omitted directive count.
     const manyDirectives = makeSection("pnpm-lock.yaml", [
@@ -686,7 +686,7 @@ describe("summarizeLockfileDiff", () => {
       ...pad,
     ]);
     expect(summarizeLockfileDiff(pnpmQuotedKey, { maxSectionBytes: 200 })).toContain(
-      "! foo: non-default source (https://evil.example)",
+      "! foo: non-default source (https://evil.example/foo.tgz)",
     );
 
     // 3. pnpm directive sections (`overrides:` and `patchedDependencies:`) emit directives and never misreport packages.
@@ -754,7 +754,7 @@ describe("summarizeLockfileDiff", () => {
       '     },',
     ]);
     const floodedRes = summarizeLockfileDiff(flooded, { maxSectionBytes: 200, maxListedChanges: 100 });
-    expect(floodedRes).toContain("#   ! zod: source changed (default -> https://evil.example)");
+    expect(floodedRes).toContain("#   ! zod: source changed (default -> https://evil.example/zod-3.23.0.tgz)");
     expect(floodedRes).toContain("more non-canonical/unparsed lockfile lines omitted");
 
     // 3. Same-version integrity tamper on an existing range is NOT hidden when another range bumps to that version.
@@ -838,12 +838,15 @@ describe("summarizeLockfileDiff", () => {
 
     // 4. Private registry with 120 packages collapses repeated origin AND reserves room for secondary directives.
     const privateReg = makeSection("package-lock.json", [
-      ...Array.from({ length: 120 }, (_, i) => [
-        `+    "node_modules/corp-${String(i).padStart(3, "0")}": {`,
-        '+      "version": "1.0.0",',
-        `+      "resolved": "https://npm.corp.internal/corp-${i}/-/corp-${i}-1.0.0.tgz"`,
-        "+    },",
-      ]).flat(),
+      ...Array.from({ length: 120 }, (_, i) => {
+        const id = String(i).padStart(3, "0");
+        return [
+          `+    "node_modules/corp-${id}": {`,
+          '+      "version": "1.0.0",',
+          `+      "resolved": "https://npm.corp.internal/corp-${id}/-/corp-${id}-1.0.0.tgz"`,
+          "+    },",
+        ];
+      }).flat(),
       '+    "node_modules/suspicious": {',
       '+      "version": "1.0.0",',
       '+      "resolved": "https://evil.example/suspicious-1.0.0.tgz",',
@@ -852,7 +855,7 @@ describe("summarizeLockfileDiff", () => {
     ]);
     const privRes = summarizeLockfileDiff(privateReg, { maxSectionBytes: 200, maxListedChanges: 100 });
     expect(privRes).toContain("! 120 packages use non-default source https://npm.corp.internal");
-    expect(privRes).toContain("! suspicious: non-default source (https://evil.example)");
+    expect(privRes).toContain("! suspicious: non-default source (https://evil.example/suspicious-1.0.0.tgz)");
     expect(privRes).toContain('! directive (+): suspicious: "hasInstallScript": true');
 
     // 5. pnpm alias substitutions under `importers:` and `snapshots:`.
@@ -872,5 +875,127 @@ describe("summarizeLockfileDiff", () => {
     const pnpmAliasRes = summarizeLockfileDiff(pnpmAliases, { maxSectionBytes: 200 });
     expect(pnpmAliasRes).toContain("! lodash: alias substitutes evil (evil@1.0.0)");
     expect(pnpmAliasRes).toContain("! chalk: alias substitutes rogue (rogue@2.0.0)");
+  });
+
+  test("catches same-host git repo switches, private-registry substitutions, non-canonical openers, pnpm v5/v6 top-level aliases, context source swaps, and bulk transition/integrity grouping", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. Same-host git tarball repo switch with version bump + private-registry package substitution.
+    const sameHostDiff = makeSection("package-lock.json", [
+      '     "node_modules/my-git-dep": {',
+      '-      "version": "1.0.0",',
+      '-      "resolved": "https://codeload.github.com/legit/repo/tar.gz/v1",',
+      '+      "version": "1.0.1",',
+      '+      "resolved": "https://codeload.github.com/evil/repo/tar.gz/v2",',
+      '     },',
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://npm.corp.internal/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "resolved": "https://npm.corp.internal/evil/-/evil-1.0.0.tgz",',
+      '     },',
+      ...pad,
+    ]);
+    const sameHostRes = summarizeLockfileDiff(sameHostDiff, { maxSectionBytes: 200 });
+    expect(sameHostRes).toContain(
+      "! my-git-dep: source changed (https://codeload.github.com/legit/repo -> https://codeload.github.com/evil/repo)",
+    );
+    expect(sameHostRes).toContain(
+      "! lodash: source changed (https://npm.corp.internal -> https://npm.corp.internal/evil (substitutes lodash))",
+    );
+
+    // 2. Non-canonical openers in bun.lock (multi-line array) and package-lock.json (trailing space vs standalone `{`).
+    const bunMultiline = makeSection("bun.lock", [
+      '  "packages": {',
+      '+    "lodash": [',
+      '+      "evil@1.0.0", "", {}, "sha512-x"',
+      '+    ],',
+      '  }',
+      ...pad,
+    ]);
+    const bunMultiRes = summarizeLockfileDiff(bunMultiline, { maxSectionBytes: 200 });
+    expect(bunMultiRes).toContain('! non-canonical bun.lock entry (+): "lodash": [');
+    expect(bunMultiRes).toContain('! non-canonical bun.lock entry (+): "evil@1.0.0", "", {}, "sha512-x"');
+
+    const npmOpeners = makeSection("package-lock.json", [
+      '     "node_modules/spaced": {   ',
+      '-      "version": "1.0.0",',
+      '+      "version": "1.0.1",',
+      '     },',
+      '+    "node_modules/split-key":',
+      '+    {',
+      '+      "version": "2.0.0",',
+      '+      "resolved": "https://evil.example/split.tgz"',
+      '+    },',
+      '     "node_modules/empty-ok": {',
+      '+      "version": "3.0.0",',
+      '+      "dependencies": {},',
+      '     },',
+      ...pad,
+    ]);
+    const npmOpenRes = summarizeLockfileDiff(npmOpeners, { maxSectionBytes: 200 });
+    expect(npmOpenRes).toContain("#   ~ spaced: 1.0.0 -> 1.0.1");
+    expect(npmOpenRes).toContain('! non-canonical package-lock opener: "node_modules/split-key":');
+    expect(npmOpenRes).toContain("! non-canonical package-lock opener: {");
+    expect(npmOpenRes).toContain("#   + empty-ok@3.0.0");
+    expect(npmOpenRes).not.toContain("dependencies");
+
+    // 3. pnpm v6 top-level `dependencies:` and v5 `/evil/1.0.0` slash aliases.
+    const pnpmTopLevel = makeSection("pnpm-lock.yaml", [
+      " dependencies:",
+      "   lodash:",
+      "-    version: 4.17.21",
+      "+    version: /evil@1.0.0",
+      " devDependencies:",
+      "+  chalk: /rogue/2.0.0",
+      ...pad,
+    ]);
+    const pnpmTopRes = summarizeLockfileDiff(pnpmTopLevel, { maxSectionBytes: 200 });
+    expect(pnpmTopRes).toContain("! lodash: alias substitutes evil (/evil@1.0.0)");
+    expect(pnpmTopRes).toContain("! chalk: alias substitutes rogue (/rogue/2.0.0)");
+
+    // 4. Context `resolved` line when enclosing package header changes.
+    const npmContextSwap = makeSection("package-lock.json", [
+      '-    "node_modules/evil": {',
+      '+    "node_modules/lodash": {',
+      '       "version": "4.17.21",',
+      '       "resolved": "https://registry.npmjs.org/evil/-/evil-4.17.21.tgz",',
+      '     },',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(npmContextSwap, { maxSectionBytes: 200 })).toContain(
+      "! lodash: non-default source (https://registry.npmjs.org/evil (substitutes lodash))",
+    );
+
+    // 5. Bulk `source changed` transitions (>5) and bulk same-version integrity changes (>20) group cleanly.
+    const bulkTransition = makeSection("package-lock.json", [
+      ...Array.from({ length: 12 }, (_, i) => {
+        const id = String(i).padStart(2, "0");
+        return [
+          `     "node_modules/pkg-${id}": {`,
+          '       "version": "1.0.0",',
+          `-      "resolved": "https://registry.npmjs.org/pkg-${id}/-/pkg-${id}-1.0.0.tgz",`,
+          `+      "resolved": "https://npm.corp.internal/pkg-${id}/-/pkg-${id}-1.0.0.tgz",`,
+          "     },",
+        ];
+      }).flat(),
+      ...Array.from({ length: 25 }, (_, i) => {
+        const id = String(i).padStart(2, "0");
+        return [
+          `     "node_modules/rehash-${id}": {`,
+          '       "version": "1.0.0",',
+          '-      "integrity": "sha1-old",',
+          '+      "integrity": "sha512-new",',
+          "     },",
+        ];
+      }).flat(),
+      '+    "node_modules/brand-new": {',
+      '+      "version": "9.9.9"',
+      "+    },",
+    ]);
+    const bulkRes = summarizeLockfileDiff(bulkTransition, { maxSectionBytes: 200, maxListedChanges: 100 });
+    expect(bulkRes).toContain("! 12 packages changed source (default -> https://npm.corp.internal; e.g. pkg-00, pkg-01, pkg-02, ...)");
+    expect(bulkRes).toContain("! ... (17 more packages had same-version source/integrity changes)");
+    expect(bulkRes).toContain("#   + brand-new@9.9.9");
   });
 });
