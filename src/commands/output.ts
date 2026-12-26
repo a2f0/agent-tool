@@ -3,6 +3,26 @@ import { stripVTControlCharacters } from "node:util";
 
 export interface OutputLimits { maxBytes: number; tailLines: number }
 export const DEFAULT_LIMITS: OutputLimits = { maxBytes: 4096, tailLines: 40 };
+export const FULL_FAILURE_LIMITS: OutputLimits = { maxBytes: 512 * 1024, tailLines: Infinity };
+export const RUN_NESTED_ENV = "AGENT_TOOL_RUN_NESTED";
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no" && normalized !== "off";
+}
+
+export function isCi(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env.CI);
+}
+
+export function isGitHubActions(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env.GITHUB_ACTIONS);
+}
+
+export function isNestedRun(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env[RUN_NESTED_ENV]);
+}
 
 export function outputLimit(flag: string, value: string | undefined): number {
   const maximum = flag === "--max-bytes" ? 65536 : 1000;
@@ -23,11 +43,17 @@ export function logTail(file: string, limits: OutputLimits): { text: string; byt
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("Log inspection requires a regular file.");
     const buffer = Buffer.alloc(Math.min(stat.size, limits.maxBytes));
-    const size = readSync(fd, buffer, 0, buffer.length, Math.max(0, stat.size - buffer.length));
+    const start = Math.max(0, stat.size - buffer.length);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = readSync(fd, buffer, size, buffer.length - size, start + size);
+      if (read === 0) break;
+      size += read;
+    }
     let text = plainText(buffer.subarray(0, size).toString("utf8"));
     const lines = text.replace(/\n$/, "").split("\n");
     let truncated = stat.size > size || lines.length > limits.tailLines;
-    text = lines.slice(-limits.tailLines).join("\n");
+    text = Number.isFinite(limits.tailLines) ? lines.slice(-limits.tailLines).join("\n") : lines.join("\n");
     // Invalid UTF-8 can expand to replacement characters; enforce the byte cap
     // after decoding and terminal-control removal as well.
     const encoded = Buffer.from(text);

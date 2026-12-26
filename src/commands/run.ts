@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, fstatSync, writeSync } from "node:fs";
 import { constants } from "node:os";
-import { DEFAULT_LIMITS, outputLimit, plainText, printLogTail } from "./output";
+import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, RUN_NESTED_ENV, isCi, isNestedRun, outputLimit, plainText, printLogTail, type OutputLimits } from "./output";
 import { createLog } from "./logFile";
 
 export const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -29,13 +29,18 @@ export function processGroupExists(group: number): boolean {
  * A caller that must record the interruption before exiting passes
  * `reraiseInterrupt: false` and re-raises the signal itself.
  */
-export async function runCommand(args: string[], record?: (receipt: RunReceipt) => void, options: { quiet?: boolean; reraiseChildSignal?: boolean; reraiseInterrupt?: boolean } = {}): Promise<number> {
-  const limits = { ...DEFAULT_LIMITS };
+export async function runCommand(
+  args: string[],
+  record?: (receipt: RunReceipt) => void,
+  options: { quiet?: boolean; reraiseChildSignal?: boolean; reraiseInterrupt?: boolean; printFailureTail?: boolean; failureLimits?: OutputLimits } = {},
+): Promise<number> {
+  let maxBytes: number | undefined;
+  let tailLines: number | undefined;
   let label: string | undefined;
   while (args[0] !== "--" && args.length) {
     const flag = args.shift();
-    if (flag === "--max-bytes") limits.maxBytes = outputLimit(flag, args.shift());
-    else if (flag === "--tail-lines") limits.tailLines = outputLimit(flag, args.shift());
+    if (flag === "--max-bytes") maxBytes = outputLimit(flag, args.shift());
+    else if (flag === "--tail-lines") tailLines = outputLimit(flag, args.shift());
     else if (flag === "--label") {
       label = args.shift();
       if (!label || label.length > 120) throw new Error("--label requires 1 to 120 characters.");
@@ -43,6 +48,9 @@ export async function runCommand(args: string[], record?: (receipt: RunReceipt) 
     } else throw new Error(`Unknown run argument '${flag}'.`);
   }
   if (args.shift() !== "--" || !args[0]) throw new Error("Usage: agent-tool run [--label text] [--max-bytes N] [--tail-lines N] -- <command> [args...]");
+  const explicitLimits = maxBytes !== undefined || tailLines !== undefined;
+  const baseLimits = options.failureLimits ?? (!explicitLimits && (isCi() || isNestedRun()) ? FULL_FAILURE_LIMITS : DEFAULT_LIMITS);
+  const limits: OutputLimits = { maxBytes: maxBytes ?? baseLimits.maxBytes, tailLines: tailLines ?? baseLimits.tailLines };
   const { log, fd } = createLog();
   const started = performance.now();
   let interrupted: NodeJS.Signals | null = null;
@@ -54,7 +62,7 @@ export async function runCommand(args: string[], record?: (receipt: RunReceipt) 
   let signal: NodeJS.Signals | null = null;
   try {
     const child = spawn(args[0], args.slice(1), {
-      stdio: ["inherit", fd, fd], detached: grouped, env: process.env,
+      stdio: ["inherit", fd, fd], detached: grouped, env: { ...process.env, [RUN_NESTED_ENV]: "1" },
     });
     const forward = (value: NodeJS.Signals) => {
       if (!child.pid) return;
@@ -109,7 +117,7 @@ export async function runCommand(args: string[], record?: (receipt: RunReceipt) 
     record?.(receipt);
     if (!options.quiet) writeSync(1, `${JSON.stringify(receipt)}\n`);
     if (leftover) writeSync(2, `Processes this command started are still running in its process group ${leftover} (\`kill -TERM -${leftover}\`). Stop them, or start long-running processes with \`agent-tool proc start\`.\n`);
-    if (exitCode !== 0) printLogTail(log, limits, 2);
+    if (exitCode !== 0 && options.printFailureTail !== false) printLogTail(log, limits, 2);
   } finally {
     if (timer) clearTimeout(timer);
     for (const [value, handler] of handlers) process.removeListener(value, handler);

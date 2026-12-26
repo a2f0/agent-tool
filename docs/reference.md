@@ -282,8 +282,14 @@ receipt with `status`, `exitCode`, `signal`, `durationMs`, `outputBytes`, and
 environment are not copied to the receipt. A success emits no log content;
 failure adds a terminal-control-stripped tail on stderr. The default tail is at
 most 4096 bytes and 40 lines, with explicit limits up to 65536 bytes and 1000
-lines. Limits bound the excerpt after decoding too, including one huge line or
-invalid UTF-8; receipt metadata is additional. A command's numeric status is
+lines. When neither `--max-bytes` nor `--tail-lines` is passed, CI environments
+(`CI` set to a truthy value) and nested invocations inside an outer `run` or
+`run-group` (`AGENT_TOOL_RUN_NESTED=1`, exported to children by `run`) default
+to up to 512 KiB of sanitized output without the 40-line cap so ephemeral CI
+runners and outer captures preserve failure details; explicit `--max-bytes` or
+`--tail-lines` options always take precedence. Limits bound the excerpt after
+decoding too, including one huge line or invalid UTF-8; receipt metadata is
+additional. A command's numeric status is
 preserved, missing executables return 127, and other launch failures return 126.
 On macOS/Linux, SIGINT, SIGTERM, and SIGHUP are forwarded to the child process
 group, with SIGKILL escalation after five seconds; the runner then terminates by

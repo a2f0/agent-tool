@@ -3,17 +3,32 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { FULL_FAILURE_LIMITS, RUN_NESTED_ENV } from "./output";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
 const temporary: string[] = [];
 afterEach(() => { for (const file of temporary.splice(0)) rmSync(file, { recursive: true, force: true }); });
-function run(...args: string[]) {
-  const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 15000 });
+function cleanEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.CI;
+  delete env.GITHUB_ACTIONS;
+  delete env[RUN_NESTED_ENV];
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}
+function runWithEnv(env: NodeJS.ProcessEnv, ...args: string[]) {
+  const result = spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 15000, env, maxBuffer: 4 * 1024 * 1024 });
   if (result.stdout.startsWith("{")) {
     const receipt = JSON.parse(result.stdout.split("\n")[0]);
     if (receipt.log?.includes("agent-tool-run-")) temporary.push(path.dirname(receipt.log));
   }
   return result;
+}
+function run(...args: string[]) {
+  return runWithEnv(process.env, ...args);
 }
 function command(source: string, ...options: string[]) {
   return run("run", ...options, "--", process.execPath, "-e", source);
@@ -160,3 +175,48 @@ test("cancellation waits out a process group that holds only an unreaped zombie"
     expect(receipt).toMatchObject({ exitCode: 143, signal: "SIGTERM" });
   } finally { child.kill("SIGKILL"); }
 }, 15000);
+
+test("run expands failure logs in CI or nested capture while staying compact locally and honoring explicit limits", () => {
+  const noisy = [
+    'console.error("\\x1b[31mEARLY_ERROR\\x1b[0m");',
+    'for (let i = 1; i <= 100; i++) console.log("line-" + i + "-" + "z".repeat(80));',
+    'console.error("END_ERROR");',
+    'process.exit(5);',
+  ].join(" ");
+
+  // Local non-nested: compact 4 KiB / 40-line default tail.
+  const local = runWithEnv(cleanEnv({ CI: "0" }), "run", "--", process.execPath, "-e", noisy);
+  expect(local.status).toBe(5);
+  expect(local.stderr).toContain("END_ERROR");
+  expect(local.stderr).not.toContain("EARLY_ERROR");
+  expect(JSON.parse(local.stderr.split("\n")[0]!).truncated).toBe(true);
+
+  // CI and nested capture emit full sanitized output up to FULL_FAILURE_LIMITS.
+  for (const overrides of [{ CI: "true" }, { [RUN_NESTED_ENV]: "1" }]) {
+    const expanded = runWithEnv(cleanEnv(overrides), "run", "--", process.execPath, "-e", noisy);
+    expect(expanded.status).toBe(5);
+    expect(expanded.stderr).toContain("EARLY_ERROR");
+    expect(expanded.stderr).toContain("END_ERROR");
+    expect(expanded.stderr).not.toContain("\x1b");
+    expect(JSON.parse(expanded.stderr.split("\n")[0]!).truncated).toBe(false);
+  }
+
+  // Explicit --max-bytes / --tail-lines always override CI and nested defaults.
+  const explicit = runWithEnv(cleanEnv({ CI: "true", [RUN_NESTED_ENV]: "1" }), "run", "--tail-lines", "2", "--", process.execPath, "-e", noisy);
+  expect(explicit.status).toBe(5);
+  expect(explicit.stderr).toContain("END_ERROR");
+  expect(explicit.stderr).not.toContain("EARLY_ERROR");
+  expect(JSON.parse(explicit.stderr.split("\n")[0]!).truncated).toBe(true);
+
+  // Runaway output in CI stays bounded to FULL_FAILURE_LIMITS.
+  const runaway = runWithEnv(cleanEnv({ CI: "1" }), "run", "--", process.execPath, "-e", 'process.stdout.write("B".repeat(2 * 1024 * 1024) + "\\nLAST\\n"); process.exit(3);');
+  expect(runaway.status).toBe(3);
+  expect(JSON.parse(runaway.stderr.split("\n")[0]!).truncated).toBe(true);
+  expect(runaway.stderr).toContain("LAST");
+  expect(Buffer.byteLength(runaway.stderr)).toBeLessThanOrEqual(FULL_FAILURE_LIMITS.maxBytes + 512);
+
+  // Child processes receive AGENT_TOOL_RUN_NESTED=1 so nested captures know they are nested.
+  const marker = runWithEnv(cleanEnv(), "run", "--", process.execPath, "-e", `console.log(process.env[${JSON.stringify(RUN_NESTED_ENV)}])`);
+  expect(marker.status).toBe(0);
+  expect(readFileSync(JSON.parse(marker.stdout).log, "utf8").trim()).toBe("1");
+}, 30_000);

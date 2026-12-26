@@ -44,7 +44,7 @@ export const HELP = `agent-tool ${metadata.version}
 Usage: agent-tool [--repo <directory>] [--config <file>] <command>
 
   run [--label text] [--max-bytes N] [--tail-lines N] -- <command> [args...]
-  run-group <plan.json>                  Sequential checks with durable source-bound receipts
+  run-group <plan.json> [--on-fail tail|full]  Sequential checks with durable source-bound receipts
   proc start [--label text] [--keep] -- <command> [args...]  Recorded long-running process
   proc list | stop <id...>|--all [--grace-ms N]
   teardown [--apply]                     What this checkout still runs; --apply stops recorded processes

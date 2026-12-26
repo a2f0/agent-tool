@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseRunGroupArgs } from "../commands/group";
 import { packageDirectories } from "../system/workspace";
 
 /** A test run, build, or dependency install that a push-gate step reaches, with the chain that led to it. */
@@ -677,10 +678,13 @@ function agentTool(context: Context, input: string[], invokedIn: string, chain: 
   let cwd = invokedIn, repo: string | null = null;
   while (args[0] === "--repo" || args[0] === "--config") { if (args[0] === "--repo" && args[1]) { cwd = path.resolve(cwd, args[1]); repo = cwd; } args.splice(0, 2); }
   const text = display(["agent-tool", ...args]);
-  if (args[0] === "run-group" && args[1]) {
+  if (args[0] === "run-group" && args.length > 1) {
     // Like the CLI, resolve the plan and run its steps from the root of the checkout `--repo` names.
+    let planArg: string;
+    try { planArg = parseRunGroupArgs(args.slice(1)).planFile; }
+    catch (error) { context.errors.push(`Invalid run-group invocation (${chain.join(" -> ")}): ${(error as Error).message}`); return; }
     const checkout = repo ? checkoutOf(context, repo) : context.root;
-    const plan = path.resolve(checkout, args[1]);
+    const plan = path.resolve(checkout, planArg);
     const relative = path.relative(context.root, plan);
     let steps: { label: string; command: string[] }[];
     try {

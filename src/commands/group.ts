@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
+import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, isCi, isGitHubActions, isNestedRun, plainText, printLogTail } from "./output";
 import { FORWARDED_SIGNALS, runCommand, type RunReceipt } from "./run";
 import { assert, git, head, oid, option, output } from "../workflows/core";
 import { gitEnvironment } from "../git/environment";
@@ -124,7 +125,7 @@ export function groupTransition(record: GroupRecord, event: GroupEvent): GroupRe
     }
     case "failed":
       if (record.status !== "running") return record;
-      return { ...record, steps: record.steps.map(item => item.status === "running" ? { label: item.label, status: "failed", receipt: null } : item), error: event.error };
+      return { ...record, steps: record.steps.map(item => item.status === "running" ? { label: item.label, status: "failed", receipt: null } : item), error: record.error ?? event.error };
     case "interrupted":
       return record.status === "running" && record.error === null ? { ...record, error: `Interrupted by ${event.signal}.` } : record;
     case "finished":
@@ -140,10 +141,55 @@ export function groupTransition(record: GroupRecord, event: GroupEvent): GroupRe
 
 function assertNever(value: never): never { throw new Error(`Unhandled run-group event: ${JSON.stringify(value)}`); }
 
+const SOURCE_STATE_CHANGED_ERROR = "Source state changed during validation; results do not establish the current checkout.";
+
+export type FailureLogMode = "tail" | "full";
+
+export function parseRunGroupArgs(args: string[]): { planFile: string; onFail?: FailureLogMode } {
+  const usage = "Usage: run-group <plan.json> [--on-fail tail|full]";
+  let planFile: string | undefined;
+  let onFail: FailureLogMode | undefined;
+  const rest = [...args];
+  while (rest.length) {
+    const arg = rest.shift()!;
+    if (arg === "--on-fail") {
+      assert(onFail === undefined, "Duplicate --on-fail.");
+      const value = rest.shift();
+      assert(value === "tail" || value === "full", "--on-fail requires 'tail' or 'full'.");
+      onFail = value;
+    } else {
+      assert(!arg.startsWith("-") && planFile === undefined, usage);
+      planFile = arg;
+    }
+  }
+  assert(planFile !== undefined, usage);
+  return { planFile, onFail };
+}
+
+function sameSourceState(a: SourceState, b: SourceState): boolean {
+  return a.headOid === b.headOid && a.treeOid === b.treeOid && a.branch === b.branch && a.fingerprint === b.fingerprint;
+}
+
+function emitFailedStepLogs(record: GroupRecord): void {
+  const wrapInGitHubGroup = isGitHubActions() && !isNestedRun();
+  for (const step of record.steps) {
+    if (step.status !== "failed" || !step.receipt) continue;
+    const label = plainText(step.label).replace(/\n/g, " ");
+    if (wrapInGitHubGroup) writeSync(2, `::group::Failed step log: ${label}\n`);
+    try {
+      printLogTail(step.receipt.log, FULL_FAILURE_LIMITS, 2);
+    } catch (error) {
+      writeSync(2, `Unable to read log for failed step '${label}' (${step.receipt.log}): ${(error as Error).message}\n`);
+    } finally {
+      if (wrapInGitHubGroup) writeSync(2, "::endgroup::\n");
+    }
+  }
+}
+
 export async function runGroup(args: string[]): Promise<number> {
-  assert(args.length === 1, "Usage: run-group <plan.json>");
-  const plan = parseGroup(readFileSync(args[0]!, "utf8"));
-  const result = await executeGroup(plan, (record, report) => output({ ...record, report }));
+  const { planFile, onFail } = parseRunGroupArgs(args);
+  const plan = parseGroup(readFileSync(planFile, "utf8"));
+  const result = await executeGroup(plan, (record, report) => output({ ...record, report }), { onFail });
   return reraiseGroupSignal(result);
 }
 
@@ -162,7 +208,8 @@ export async function reraiseGroupSignal({ code, signal }: Pick<GroupResult, "co
  * final, while signals still reach the group's handlers (which then ignore
  * them), so publishing cannot be cut short. The caller re-raises `signal`.
  */
-export async function executeGroup(plan: { label: string; steps: PlanStep[] }, publish: (record: GroupRecord, report: string) => void): Promise<GroupResult> {
+export async function executeGroup(plan: { label: string; steps: PlanStep[] }, publish: (record: GroupRecord, report: string) => void, options: { onFail?: FailureLogMode } = {}): Promise<GroupResult> {
+  const onFail: FailureLogMode = options.onFail ?? (isCi() || isNestedRun() ? "full" : "tail");
   const before = sourceState();
   const directory = reportsDirectory(); mkdirSync(directory, { recursive: true, mode: 0o700 });
   const id = `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID()}`;
@@ -174,9 +221,11 @@ export async function executeGroup(plan: { label: string; steps: PlanStep[] }, p
   // to the step and returns, the group stops, and the signal is raised again once the report is saved.
   // Only a running group is interrupted; a signal handled after it finished changes nothing.
   const interrupt: { signal: NodeJS.Signals | null } = { signal: null };
+  let lastAfter: SourceState | null = null;
   const handlers = FORWARDED_SIGNALS.map(value => [value, () => {
     if (record.status !== "running") return;
     interrupt.signal ??= value;
+    lastAfter = null;
     send({ type: "interrupted", signal: value });
   }] as const);
   for (const [value, handler] of handlers) process.on(value, handler);
@@ -190,20 +239,48 @@ export async function executeGroup(plan: { label: string; steps: PlanStep[] }, p
       for (const [index, step] of plan.steps.entries()) {
         await handleSignals();
         if (interrupt.signal) break;
+        lastAfter = null;
         send({ type: "stepStarted", index }); save(report, record);
-        code = await runCommand(["--label", step.label, "--", ...step.command], receipt => { send({ type: "stepFinished", index, receipt }); save(report, record); }, { quiet: true, reraiseChildSignal: false, reraiseInterrupt: false });
+        code = await runCommand(
+          ["--label", step.label, "--", ...step.command],
+          receipt => { send({ type: "stepFinished", index, receipt }); save(report, record); },
+          { quiet: true, reraiseChildSignal: false, reraiseInterrupt: false, printFailureTail: onFail !== "full", failureLimits: DEFAULT_LIMITS },
+        );
         const after = sourceState();
-        assert(JSON.stringify(after) === JSON.stringify(before), "Source state changed during validation; results do not establish the current checkout.");
-        if (code !== 0) break;
+        lastAfter = after;
+        const drifted = !sameSourceState(after, before);
+        if (code !== 0) {
+          if (drifted) {
+            const receipt = record.steps[index]?.receipt;
+            const detail = receipt?.signal ? `${receipt.signal}, exit ${code}` : `exit ${code}`;
+            send({ type: "failed", error: `Step '${step.label}' failed (${detail}) and changed source state during validation.` });
+          }
+          break;
+        }
+        assert(!drifted, SOURCE_STATE_CHANGED_ERROR);
       }
-    } catch (error) { code = 1; send({ type: "failed", error: (error as Error).message }); }
+    } catch (error) {
+      const message = (error as Error).message;
+      const failedStep = code !== 0 ? record.steps.find(item => item.status === "failed") : undefined;
+      if (code === 0) code = 1;
+      const detail = failedStep?.receipt?.signal ? `${failedStep.receipt.signal}, exit ${code}` : `exit ${code}`;
+      send({
+        type: "failed",
+        error: failedStep
+          ? `Step '${failedStep.label}' failed (${detail}); unable to read source state: ${message}`
+          : message,
+      });
+    }
     const endedAt = new Date().toISOString(), durationMs = Math.round(performance.now() - started);
+    await handleSignals();
     let settle: GroupEvent;
-    try { settle = { type: "settled", after: sourceState() }; } catch (error) { code = 1; settle = { type: "settleFailed", error: (error as Error).message }; }
+    try { settle = { type: "settled", after: lastAfter ?? sourceState() }; }
+    catch (error) { if (code === 0) code = 1; settle = { type: "settleFailed", error: (error as Error).message }; }
     await handleSignals();
     send({ type: "finished", passed: code === 0, endedAt, durationMs }); send(settle);
     save(report, record);
     publish(record, report);
+    if (onFail === "full") emitFailedStepLogs(record);
     // Signals that arrived while publishing reach the handlers, which ignore them now.
     await handleSignals();
   } finally {
