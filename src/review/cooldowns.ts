@@ -296,7 +296,7 @@ function tryReclaimStaleLock(lockPath: string, token: string): boolean {
 }
 
 function withCooldownLock<T>(realTarget: string, work: () => T): T {
-  const lockPath = `${realTarget}.lock`;
+  const lockPath = `${realTarget}.agent-tool-lock`;
   const token = randomUUID();
   let acquired = false;
   for (let attempt = 0; attempt <= LOCK_RETRY_COUNT; attempt += 1) {

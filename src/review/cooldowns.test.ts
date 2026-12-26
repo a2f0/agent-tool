@@ -273,16 +273,22 @@ describe("recordCooldown, activeCooldowns, and clearCooldown", () => {
   test("recovers stale lockfiles and serializes concurrent multi-process updates without losing entries", async () => {
     const root = tempDir();
     const filePath = path.join(root, "cooldowns.json");
-    const lockPath = `${filePath}.lock`;
+    const lockPath = `${filePath}.agent-tool-lock`;
+    const unrelatedLock = `${filePath}.lock`;
+    writeFileSync(unrelatedLock, "keep-me\n", { mode: 0o600 });
     writeFileSync(lockPath, '{"pid":999999,"at":0}\n', { mode: 0o600 });
     const oldTime = new Date(Date.now() - 30_000);
     utimesSync(lockPath, oldTime, oldTime);
+    utimesSync(unrelatedLock, oldTime, oldTime);
 
     const warnings: string[] = [];
     const recovered = recordCooldown("codex", "quota", { filePath, warn: (m) => warnings.push(m) });
     expect(recovered?.reason).toBe("quota");
     expect(warnings).toEqual([]);
     expect(existsSync(lockPath)).toBe(false);
+    // An unrelated `<target>.lock` file is never touched or removed by stale-lock recovery.
+    expect(readFileSync(unrelatedLock, "utf8")).toBe("keep-me\n");
+    rmSync(unrelatedLock);
 
     // Spawn concurrent writers updating distinct reviewers in the same cooldowns file.
     const modulePath = path.join(import.meta.dir, "cooldowns.ts");

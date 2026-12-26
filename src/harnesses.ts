@@ -335,38 +335,42 @@ async function runCandidateReview(params: {
   // Flush terminal review output before writing stderr receipts/cooldowns so a stderr
   // failure (such as EPIPE/EAGAIN) can never discard a completed review, while still
   // finalizing the ledger/receipt if stdout itself fails (e.g., EPIPE from `| head`).
+  type FlushResult =
+    | { readonly status: "deferred" }
+    | { readonly status: "flushed" }
+    | { readonly status: "failed"; readonly error: unknown };
   const canDeferOutput =
     mayFallback &&
     runResult.kind === "completed" &&
     runResult.outcome.status === "failed" &&
     isFallbackEligible(runResult.outcome.reason);
-  let flushError: unknown;
-  let hasFlushError = false;
+  let flushResult: FlushResult = { status: "deferred" };
   if (!canDeferOutput) {
     try {
       flushOutput(runResult.output);
+      flushResult = { status: "flushed" };
     } catch (error) {
-      flushError = error;
-      hasFlushError = true;
+      flushResult = { status: "failed", error };
     }
   }
 
   const finishedAt = new Date().toISOString();
   const durationMs = Math.max(0, Math.round(performance.now() - startedMono));
-  const terminalEvent: ReviewLifecycleEvent = hasFlushError
-    ? { type: "internalError", at: finishedAt, durationMs }
-    : runResult.kind === "interrupted"
-      ? { type: "interrupt", at: finishedAt, durationMs }
-      : runResult.kind === "error"
-        ? { type: "internalError", at: finishedAt, durationMs }
-        : runResult.kind === "head-moved"
-          ? { type: "headMoved", at: finishedAt, durationMs }
-          : { type: "complete", at: finishedAt, durationMs, outcome: runResult.outcome };
+  const terminalEvent: ReviewLifecycleEvent =
+    flushResult.status === "failed"
+      ? { type: "internalError", at: finishedAt, durationMs }
+      : runResult.kind === "interrupted"
+        ? { type: "interrupt", at: finishedAt, durationMs }
+        : runResult.kind === "error"
+          ? { type: "internalError", at: finishedAt, durationMs }
+          : runResult.kind === "head-moved"
+            ? { type: "headMoved", at: finishedAt, durationMs }
+            : { type: "complete", at: finishedAt, durationMs, outcome: runResult.outcome };
 
   state = reviewLifecycleTransition(state, terminalEvent);
   finalizeReviewRun({ ledger, machineId, id, state, reviewer: harness.name, model, effort, baseCommit: input.baseCommit, headCommit: input.headCommit, env, warnCooldown });
-  if (hasFlushError) throw flushError;
-  return canDeferOutput ? runResult : { ...runResult, output: "" };
+  if (flushResult.status === "failed") throw flushResult.error;
+  return flushResult.status === "deferred" ? runResult : { ...runResult, output: "" };
 }
 
 function flushOutput(text: string): void {

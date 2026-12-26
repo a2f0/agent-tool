@@ -244,8 +244,10 @@ never inside a Git repository). Finishing with `quota` (30m), `auth` (15m), or
 `reviewer-unavailable` (5m) records a cooldown; finishing with `status:
 "reviewed"` clears it. `review auto` and `--fallback` skip cooling-down
 candidates unless `--ignore-cooldown` is passed (explicitly named primary
-reviewers are always attempted); if every eligible `review auto` candidate is
-cooling down, it fails fast listing each reason and expiry. Malformed or
+reviewers always run regardless of cooldown, so `--exclude` and
+`--ignore-cooldown` take effect only when `review auto` or `--fallback` selects
+candidates); if every eligible `review auto` candidate is cooling down, it fails
+fast listing each reason and expiry. Malformed or
 unreadable cooldown files warn on stderr and degrade safely to empty.
 
 #### Local review ledger
