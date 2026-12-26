@@ -325,7 +325,7 @@ function textPatch(rootDir: string, revisions: string[], pathspecs: string[]): s
   ]);
 }
 
-const literal = (assets: Asset[], magic: string) =>
+const literal = (assets: readonly Asset[], magic: string) =>
   assets.map(({ path }) => `:(top,literal${magic})${path}`);
 
 const literalPaths = (paths: readonly string[]) =>
@@ -340,6 +340,49 @@ function tryMergeBase(rootDir: string, left: string, right: string): string | nu
   } catch {
     return null;
   }
+}
+
+function tryReadCommitFile(rootDir: string, commit: string, filePath: string): string | null {
+  try {
+    return gitOutput(rootDir, ["show", `${commit}:${filePath}`]);
+  } catch {
+    return null;
+  }
+}
+
+function selectExactBinaryPaths(
+  rootDir: string,
+  revisions: string[],
+  changed: readonly RawChange[],
+  listed: readonly Asset[],
+  leftBase: string,
+  emptyTree: string,
+  rightCommit: string,
+  removed: readonly Asset[],
+  added: readonly Asset[],
+  mainPathspecs: string[],
+): boolean {
+  if (listed.length === 0) return true;
+  const keysOf = (assets: readonly Asset[]) =>
+    assets.map(({ path }) => pathKey(Buffer.from(path, "utf8")));
+  const listedKeys = new Set(keysOf(listed));
+  const selects = (revs: string[], pathspecs: string[], expected: string[]) => {
+    const selected = rawChanges(rootDir, [...revs, "--", ...pathspecs])
+      .map(({ path }) => pathKey(path))
+      .sort();
+    return selected.join("\0") === [...expected].sort().join("\0");
+  };
+  return (
+    selects(
+      revisions,
+      mainPathspecs,
+      changed.map(({ path }) => pathKey(path)).filter((key) => !listedKeys.has(key)),
+    ) &&
+    (removed.length === 0 ||
+      selects([leftBase, emptyTree], literal(removed, ""), keysOf(removed))) &&
+    (added.length === 0 ||
+      selects([emptyTree, rightCommit], literal(added, ""), keysOf(added)))
+  );
 }
 
 /**
@@ -360,18 +403,12 @@ function buildSafeDiff(
   threeDot: boolean,
   scopedPaths?: readonly string[],
 ): string {
-  if (scopedPaths !== undefined && scopedPaths.length === 0) {
-    return "";
-  }
-  const revisions = threeDot
-    ? [`${leftCommit}...${rightCommit}`]
-    : [leftCommit, rightCommit];
-  const scopeArgs =
-    scopedPaths !== undefined ? ["--", ...literalPaths(scopedPaths)] : [];
+  if (scopedPaths !== undefined && scopedPaths.length === 0) return "";
+  const revisions = threeDot ? [`${leftCommit}...${rightCommit}`] : [leftCommit, rightCommit];
+  const scopeArgs = scopedPaths !== undefined ? ["--", ...literalPaths(scopedPaths)] : [];
   const changed = rawChanges(rootDir, [...revisions, ...scopeArgs]);
-  if (changed.length === 0) {
-    return "";
-  }
+  if (changed.length === 0) return "";
+
   const listed = binaryAssets(rootDir, changed);
   const readable = (value: Side | null) =>
     value !== null && !(value.kind === "blob" && value.binary);
@@ -387,54 +424,40 @@ function buildSafeDiff(
       : threeDot
         ? git(rootDir, ["merge-base", leftCommit, rightCommit])
         : leftCommit;
-  const keysOf = (assets: Asset[]) =>
-    assets.map(({ path }) => pathKey(Buffer.from(path, "utf8")));
-  const listedKeys = new Set(keysOf(listed));
-  const selects = (revs: string[], pathspecs: string[], expected: string[]) => {
-    const selected = rawChanges(rootDir, [...revs, "--", ...pathspecs])
-      .map(({ path }) => pathKey(path))
-      .sort();
-    return selected.join("\0") === [...expected].sort().join("\0");
-  };
   const mainPathspecs =
     scopedPaths !== undefined
       ? [...literalPaths(scopedPaths), ...literal(listed, ",exclude")]
       : literal(listed, ",exclude");
-  const exact =
-    listed.length === 0 ||
-    (selects(
-      revisions,
-      mainPathspecs,
-      changed.map(({ path }) => pathKey(path)).filter((key) => !listedKeys.has(key)),
-    ) &&
-      (removed.length === 0 ||
-        selects([leftBase, emptyTree], literal(removed, ""), keysOf(removed))) &&
-      (added.length === 0 ||
-        selects([emptyTree, rightCommit], literal(added, ""), keysOf(added))));
+  const exact = selectExactBinaryPaths(
+    rootDir, revisions, changed, listed, leftBase, emptyTree, rightCommit, removed, added, mainPathspecs,
+  );
+  const summarizeOptions = {
+    readFile: (filePath: string) => tryReadCommitFile(rootDir, rightCommit, filePath),
+  };
   if (!exact) {
     return summarizeLockfileDiff(
       textPatch(rootDir, revisions, scopedPaths !== undefined ? literalPaths(scopedPaths) : []),
+      summarizeOptions,
     );
   }
   return [
     // One argument per asset: past roughly ten thousand, the OS argument
     // limit (E2BIG) fails the review rather than patching their bytes.
-    summarizeLockfileDiff(textPatch(rootDir, revisions, mainPathspecs)),
+    summarizeLockfileDiff(textPatch(rootDir, revisions, mainPathspecs), summarizeOptions),
     assetSummary(listed),
-    removed.length === 0
-      ? ""
-      : textPatch(rootDir, [leftBase, emptyTree], literal(removed, "")),
+    removed.length === 0 ? "" : textPatch(rootDir, [leftBase, emptyTree], literal(removed, "")),
     added.length === 0 ? "" : textPatch(rootDir, [emptyTree, rightCommit], literal(added, "")),
   ]
     .filter((part) => part.length > 0)
     .join("\n\n");
 }
 
-function buildIncrementalSinceReviewDiff(
+export function buildIncrementalSinceReviewDiff(
   rootDir: string,
   baseCommit: string,
   sinceCommit: string,
   headCommit: string,
+  maxScopedPaths = MAX_SCOPED_INCREMENTAL_PATHS,
 ): IncrementalReviewDiff {
   const headMergeBase = tryMergeBase(rootDir, baseCommit, headCommit);
   const sinceMergeBase = tryMergeBase(rootDir, baseCommit, sinceCommit);
@@ -446,6 +469,7 @@ function buildIncrementalSinceReviewDiff(
     return {
       baseCommit: sinceCommit,
       diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
+      scope: "all",
     };
   }
   // Base commits were merged after `sinceCommit`. Scope the incremental diff to
@@ -466,20 +490,18 @@ function buildIncrementalSinceReviewDiff(
     }
     decoded.add(textPath);
   }
-  if (allExactUtf8 && decoded.size <= MAX_SCOPED_INCREMENTAL_PATHS) {
+  if (allExactUtf8 && decoded.size <= maxScopedPaths) {
     const scoped = [...decoded].sort();
     return {
       baseCommit: sinceCommit,
       diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false, scoped),
-      includesBaseMerge: true,
-      scopedToPrPaths: true,
+      scope: "base-merged-scoped",
     };
   }
   return {
     baseCommit: sinceCommit,
     diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
-    includesBaseMerge: true,
-    scopedToPrPaths: false,
+    scope: "base-merged-unscoped",
   };
 }
 

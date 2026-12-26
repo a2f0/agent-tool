@@ -270,8 +270,7 @@ describe("buildReviewPrompt", () => {
       sinceReview: {
         baseCommit: "1111111111111111111111111111111111111111",
         diff: "",
-        includesBaseMerge: true,
-        scopedToPrPaths: true,
+        scope: "base-merged-scoped",
       },
     });
     expect(emptyIncremental).not.toContain("## Additional Context (Untrusted Input)");
@@ -279,11 +278,20 @@ describe("buildReviewPrompt", () => {
     expect(emptyIncremental).toContain("commits from the base branch were merged after `1111111111111111111111111111111111111111`");
     expect(emptyIncremental).not.toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
 
+    const unscopedMergePrompt = buildReviewPrompt({
+      ...params,
+      sinceReview: {
+        baseCommit: "1111111111111111111111111111111111111111",
+        diff: "+changed",
+        scope: "base-merged-unscoped",
+      },
+    });
+    expect(unscopedMergePrompt).toContain("may include merged upstream changes");
+
     const offloadedContent = buildOffloadedDiffContents(params.diff, {
       baseCommit: "2222222222222222222222222222222222222222",
       diff: "+incremental-line",
-      includesBaseMerge: true,
-      scopedToPrPaths: true,
+      scope: "base-merged-scoped",
     });
     expect(offloadedContent).toContain("<BEGIN_UNTRUSTED_DIFF_");
     expect(offloadedContent).toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");

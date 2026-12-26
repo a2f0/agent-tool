@@ -211,16 +211,17 @@ describe("summarizeLockfileDiff", () => {
   test("flags same-version source, registry, or integrity changes first across all five lockfile formats", () => {
     const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
 
-    // 1. bun.lock: same version, changed registry URL / integrity hash.
+    // 1. bun.lock: same version, changed registry URL & integrity hash.
     const bunTampered = makeSection("bun.lock", [
       '-    "lodash": ["lodash@4.17.21", "", {}, "sha512-good"],',
       '+    "lodash": ["lodash@4.17.21", "https://evil.example/lodash.tgz", {}, "sha512-evil"],',
       '+    "aaa-added": ["aaa-added@1.0.0", "", {}, "sha512-add"],',
       ...pad,
     ]);
-    const bunRes = summarizeLockfileDiff(bunTampered, { maxSectionBytes: 200, maxListedChanges: 1 });
-    expect(bunRes).toContain("1 source/integrity/flagged, 1 added, 0 removed, 0 updated");
-    // Flagged tamper entry appears BEFORE newly added entries even when truncated to 1!
+    const bunRes = summarizeLockfileDiff(bunTampered, { maxSectionBytes: 200, maxListedChanges: 2 });
+    expect(bunRes).toContain("2 source/integrity/flagged, 1 added, 0 removed, 0 updated");
+    // Both flagged tamper entries appear BEFORE newly added entries even when truncated to 2!
+    expect(bunRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
     expect(bunRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
     expect(bunRes).toContain("#   ... (1 more package change omitted)");
 
@@ -334,5 +335,144 @@ describe("summarizeLockfileDiff", () => {
     expect(res).toContain("#   + bar@git+ssh://git@github.com/org/repo.git#abc123");
     expect(res).toContain("#   + baz@file:../local-pkg");
     expect(res).toContain("#   + foo@https://codeload.github.com/org/repo/tar.gz/deadbeef");
+  });
+
+  test("compares full untruncated metadata when >160 chars precede the hash (e.g. bun.lock inline dependencies)", () => {
+    const longDeps = Array.from({ length: 12 }, (_, i) => `"dep-${String(i).padStart(2, "0")}": "^1.0.0"`).join(", ");
+    expect(longDeps.length).toBeGreaterThan(200);
+    const pad = Array.from({ length: 8 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`);
+
+    const bunLongHashSwap = makeSection("bun.lock", [
+      `-    "happy-dom": ["happy-dom@21.0.4", "", { "dependencies": { ${longDeps} } }, "sha512-GOODHASH"],`,
+      `+    "happy-dom": ["happy-dom@21.0.4", "", { "dependencies": { ${longDeps} } }, "sha512-EVILHASH"],`,
+      ...pad,
+    ]);
+    const res = summarizeLockfileDiff(bunLongHashSwap, { maxSectionBytes: 200 });
+    expect(res).toContain("#   ! happy-dom@21.0.4: source/integrity changed");
+    expect(res).not.toContain("none parsed from hunk lines");
+
+    // Identical long line (reordered) still cancels out cleanly.
+    const bunLongReorder = makeSection("bun.lock", [
+      `-    "happy-dom": ["happy-dom@21.0.4", "", { "dependencies": { ${longDeps} } }, "sha512-SAMEHASH"],`,
+      `+    "happy-dom": ["happy-dom@21.0.4", "", { "dependencies": { ${longDeps} } }, "sha512-SAMEHASH"],`,
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunLongReorder, { maxSectionBytes: 200 })).not.toContain(
+      "happy-dom@21.0.4: source/integrity changed",
+    );
+  });
+
+  test("flags source host/type changes during version bumps and new packages from non-default registries", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`);
+
+    // Version bump + hijack to non-default registry in package-lock.json, plus new package from non-default URL.
+    const npmHijack = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "resolved": "https://evil.example/lodash-4.17.21.tgz",',
+      '     },',
+      '+    "node_modules/sneaky": {',
+      '+      "version": "1.0.0",',
+      '+      "resolved": "https://attacker.invalid/sneaky-1.0.0.tgz"',
+      '+    },',
+      ...pad,
+    ]);
+    const npmRes = summarizeLockfileDiff(npmHijack, { maxSectionBytes: 200 });
+    expect(npmRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
+    expect(npmRes).toContain("#   ! sneaky: non-default source (https://attacker.invalid)");
+    expect(npmRes).toContain("#   ~ lodash: 4.17.20 -> 4.17.21");
+    expect(npmRes).toContain("#   + sneaky@1.0.0");
+
+    // Routine default-registry bump produces no false source alert.
+    const npmNormal = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",',
+      '     },',
+      ...pad,
+    ]);
+    const npmNormalRes = summarizeLockfileDiff(npmNormal, { maxSectionBytes: 200 });
+    expect(npmNormalRes).toContain("#   ~ lodash: 4.17.20 -> 4.17.21");
+    expect(npmNormalRes).not.toContain("source");
+  });
+
+  test("parses pnpm v5/v6 git and file keys, flags unmatched keys under packages:, and resets active package on context unparsed keys", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => `   # pad ${i} ${"p".repeat(50)}`);
+    const pnpmV5 = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  /legit@1.0.0:",
+      "+    resolution: {integrity: sha512-legit}",
+      "+  github.com/evil/backdoor/deadbeef:",
+      "+    resolution: {tarball: https://codeload.github.com/evil/backdoor/tar.gz/deadbeef}",
+      "+  file:../sneaky-local:",
+      "+  weird-unmatched-key:",
+      "   '@context-unparsed':",
+      "-    resolution: {integrity: sha512-old}",
+      "+    resolution: {integrity: sha512-new}",
+      ...pad,
+    ]);
+    const res = summarizeLockfileDiff(pnpmV5, { maxSectionBytes: 200 });
+    expect(res).toContain("#   + github.com/evil/backdoor@deadbeef");
+    expect(res).toContain("#   ! github.com/evil/backdoor: non-default source (");
+    expect(res).toContain("#   + file:../sneaky-local@(direct)");
+    expect(res).toContain("#   ! unparsed pnpm package key (+): weird-unmatched-key");
+    // Context unparsed key reset active package so the resolution edit wasn't credited to weird-unmatched-key or legit.
+    expect(res).toContain("#   ! (unknown package): source/integrity changed");
+  });
+
+  test("resolves Yarn Berry checksum context from the HEAD blob and reports notable directives and unparsed lines", () => {
+    const headYarn = [
+      '"lodash@npm:^4.17.21":',
+      '  version: 4.17.21',
+      '  resolution: "lodash@npm:4.17.21"',
+      '  dependencies:',
+      '    a: ^1.0.0',
+      '    b: ^1.0.0',
+      '    c: ^1.0.0',
+      '    d: ^1.0.0',
+      '  checksum: new-evil-hash',
+      '  languageName: node',
+      '  linkType: hard',
+      "",
+    ].join("\n");
+    const yarnDiff = [
+      "diff --git a/yarn.lock b/yarn.lock",
+      "index 1111111..2222222 100644",
+      "--- a/yarn.lock",
+      "+++ b/yarn.lock",
+      "@@ -6,6 +6,6 @@",
+      "     b: ^1.0.0",
+      "     c: ^1.0.0",
+      "     d: ^1.0.0",
+      "-  checksum: old-good-hash",
+      "+  checksum: new-evil-hash",
+      "   languageName: node",
+      ...Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`),
+    ].join("\n");
+    const yarnRes = summarizeLockfileDiff(yarnDiff, {
+      maxSectionBytes: 200,
+      readFile: (filePath) => (filePath === "yarn.lock" ? headYarn : null),
+    });
+    expect(yarnRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
+    expect(yarnRes).not.toContain("(unknown package)");
+
+    // Notable directives and unparsed changed lines are surfaced rather than dropped silently.
+    const directivesDiff = makeSection("bun.lock", [
+      '+    "trustedDependencies": ["evil-pkg"],',
+      '+    "overrides": { "foo": "1.0.0" },',
+      '+    "hasInstallScript": true,',
+      '+    "foo": ["foo@1.0.0", "", {}, "sha512-x"],',
+      '+    "customSetting": "unexpected-value",',
+      ...Array.from({ length: 10 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`),
+    ]);
+    const dirRes = summarizeLockfileDiff(directivesDiff, { maxSectionBytes: 200 });
+    expect(dirRes).toContain('! directive (+): "trustedDependencies": ["evil-pkg"],');
+    expect(dirRes).toContain('! directive (+): "overrides": { "foo": "1.0.0" },');
+    expect(dirRes).toContain('! directive (+): "hasInstallScript": true,');
+    expect(dirRes).toContain("# Other changed hunk lines not shown as package entries: 1");
   });
 });

@@ -17,11 +17,14 @@ import { installPermissions } from "../permissions/install";
 import { installSkills } from "../skills/install";
 import { bundledSkillFiles } from "../skills/manifest";
 import {
+  buildIncrementalSinceReviewDiff,
   readCommitSubjects,
   resolveSinceReviewCommit,
   reviewDiff,
   withPinnedReviewInput,
 } from "./pinnedReviewInput";
+import { NO_GENERATED_FILES } from "./generatedFiles";
+import { buildReviewPrompt, CLAUDE_ACCESS_NOTE } from "./reviewPrompt";
 
 const repositories: string[] = [];
 
@@ -495,7 +498,7 @@ describe("withPinnedReviewInput", () => {
       featureContext,
       (input) => {
         expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
-        expect(input.sinceReview?.includesBaseMerge).toBeUndefined();
+        expect(input.sinceReview?.scope).toBe("all");
         expect(input.sinceReview?.diff).toContain("-reviewed");
         expect(input.sinceReview?.diff).toContain("+repaired");
         expect(input.sinceReview?.diff).toContain('# Binary files: 1 changed');
@@ -527,8 +530,7 @@ describe("withPinnedReviewInput", () => {
       featureContext,
       (input) => {
         expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
-        expect(input.sinceReview?.includesBaseMerge).toBe(true);
-        expect(input.sinceReview?.scopedToPrPaths).toBe(true);
+        expect(input.sinceReview?.scope).toBe("base-merged-scoped");
         expect(input.sinceReview?.diff).toContain("+after-merge-repair");
         // Unrelated upstream file merged from main is excluded from the incremental diff.
         expect(input.sinceReview?.diff).not.toContain("upstream-only.txt");
@@ -536,6 +538,36 @@ describe("withPinnedReviewInput", () => {
       },
       { sinceReview: firstReviewHead },
     );
+
+    // Exceeding maxScopedPaths OR encountering a non-UTF-8 path falls back to unscoped base-merged mode.
+    const mainHead = git(rootDir, "rev-parse", "main");
+    const currentHead = git(rootDir, "rev-parse", "HEAD");
+    const overLimit = buildIncrementalSinceReviewDiff(rootDir, mainHead, firstReviewHead, currentHead, 1);
+    expect(overLimit.scope).toBe("base-merged-unscoped");
+    expect(overLimit.diff).toContain("upstream-only.txt");
+    const promptWithUnscoped = buildReviewPrompt({
+      context: featureContext,
+      diff: "+after-merge-repair",
+      reviewInstructions: "",
+      accessNote: CLAUDE_ACCESS_NOTE,
+      repositoryRoot: "/snapshot",
+      generatedFiles: NO_GENERATED_FILES,
+      sinceReview: overLimit,
+    });
+    expect(promptWithUnscoped).toContain("may include merged upstream changes");
+
+    const nonUtf8Commit = plumbingCommit(
+      rootDir,
+      [
+        [Buffer.from("tracked.txt"), "after-merge-repair\n"],
+        [Buffer.from("upstream-only.txt"), "upstream change\n"],
+        [Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]), "raw\n"],
+      ],
+      currentHead,
+    );
+    const nonUtf8Fallback = buildIncrementalSinceReviewDiff(rootDir, mainHead, firstReviewHead, nonUtf8Commit);
+    expect(nonUtf8Fallback.scope).toBe("base-merged-unscoped");
+    expect(nonUtf8Fallback.diff).toContain("upstream-only.txt");
   });
 
   test("summarizes oversized lockfile hunks in reviewDiff while keeping code diffs intact and full lockfile in snapshot", async () => {
