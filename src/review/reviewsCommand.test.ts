@@ -18,6 +18,7 @@ import {
   ABANDONED_GRACE_MS,
   parseReviewEvent,
   readReviewLedger,
+  walkReviewLedgerFiles,
 } from "./readLedger";
 import { computeReviewStats, orderedReviewedHeads } from "./stats";
 
@@ -570,6 +571,105 @@ test("CLI reviews list and stats work outside a Git repository with filters, JSO
   );
   expect(badSince.status).not.toBe(0);
   expect(badSince.stderr).toContain("Invalid --since");
+});
+
+test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date directories accurately", () => {
+  const nonGitCwd = makeTempDir("non-git-since-");
+  const ledgerDir = makeTempDir("reviews-since-ledger-");
+  const emptyLedgerDir = makeTempDir("reviews-empty-ledger-");
+  const baseMs = Date.parse("2026-12-18T12:00:00.000Z");
+
+  // Old date directory with both a valid review and a broken file that must not be parsed when pruned.
+  writeEvent(ledgerDir, makeStarted({ id: "old-1", at: "2026-12-10T10:00:00.000Z" }));
+  writeEvent(ledgerDir, makeFinished({ id: "old-1", at: "2026-12-10T10:01:00.000Z" }));
+  writeFileSync(path.join(ledgerDir, "v1", "2026-12-10", "broken.started.json"), "{not-json");
+
+  // Cross-midnight review: started before --since date, finished on --since date.
+  writeEvent(ledgerDir, makeStarted({ id: "mid-1", at: "2026-12-17T23:59:00.000Z" }));
+  writeEvent(
+    ledgerDir,
+    makeFinished({ id: "mid-1", at: "2026-12-18T00:01:00.000Z", durationMs: 120_000 }),
+  );
+
+  // Genuine orphan finished event on 2026-12-18 (still reported in skipped).
+  writeEvent(ledgerDir, makeFinished({ id: "true-orphan", at: "2026-12-18T09:00:00.000Z" }));
+
+  // Current review and carried event on 2026-12-18.
+  writeEvent(ledgerDir, makeStarted({ id: "cur-1", at: "2026-12-18T10:00:00.000Z" }));
+  writeEvent(ledgerDir, makeFinished({ id: "cur-1", at: "2026-12-18T10:01:00.000Z" }));
+  writeEvent(ledgerDir, makeCarried({ id: "carry-1", at: "2026-12-18T10:05:00.000Z" }));
+
+  expect(() =>
+    walkReviewLedgerFiles(ledgerDir, { sinceDate: "2026-12-18T00:00:00Z" }),
+  ).toThrow("Invalid sinceDate");
+
+  const walked = walkReviewLedgerFiles(ledgerDir, { sinceDate: "2026-12-18" });
+  expect(walked.prunedDateDirs).toEqual(["2026-12-10", "2026-12-17"]);
+  expect(walked.skipped).toEqual([]);
+  expect(walked.entries.every((entry) => entry.dateName >= "2026-12-18")).toBe(true);
+
+  const pruned = readReviewLedger(ledgerDir, baseMs, { sinceDate: "2026-12-18" });
+  expect(pruned.reviews.map((r) => r.id)).toEqual(["cur-1"]);
+  expect(pruned.carried.map((c) => c.id)).toEqual(["carry-1"]);
+  // Pruned read skips 2026-12-10/broken.started.json and does not misclassify mid-1.finished.json as an orphan.
+  expect(pruned.skipped).toEqual([
+    {
+      file: path.join("v1", "2026-12-18", "true-orphan.finished.json"),
+      reason: "Orphan finished event without started event 'true-orphan'.",
+    },
+  ]);
+
+  const full = readReviewLedger(ledgerDir, baseMs);
+  expect(full.reviews.map((r) => r.id)).toEqual(["cur-1", "mid-1", "old-1"]);
+  expect(full.skipped.map((s) => path.basename(s.file)).sort()).toEqual([
+    "broken.started.json",
+    "true-orphan.finished.json",
+  ]);
+
+  const env = { ...process.env, AGENT_TOOL_REVIEWS_DIR: ledgerDir };
+  const listJson = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "list", "--since", "2026-12-18T00:00:00Z", "--json"],
+    { cwd: nonGitCwd, env, encoding: "utf8" },
+  );
+  expect(listJson.status).toBe(0);
+  const parsedList = JSON.parse(listJson.stdout);
+  expect(parsedList.reviews.map((r: { id: string }) => r.id)).toEqual(["cur-1"]);
+  expect(parsedList.carried.map((c: { id: string }) => c.id)).toEqual(["carry-1"]);
+  expect(parsedList.skipped).toEqual([
+    {
+      file: path.join("v1", "2026-12-18", "true-orphan.finished.json"),
+      reason: "Orphan finished event without started event 'true-orphan'.",
+    },
+  ]);
+
+  const statsJson = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "stats", "--since", "2026-12-18T00:00:00Z", "--json"],
+    { cwd: nonGitCwd, env, encoding: "utf8" },
+  );
+  expect(statsJson.status).toBe(0);
+  const parsedStats = JSON.parse(statsJson.stdout);
+  expect(parsedStats.totals.runs).toBe(1);
+  expect(parsedStats.totals.carried).toBe(1);
+  expect(parsedStats.skipped).toEqual(parsedList.skipped);
+
+  // When --since prunes all earlier events, text output still distinguishes "No matching reviews" from an empty ledger.
+  const futureList = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "list", "--since", "2026-12-25T00:00:00Z"],
+    { cwd: nonGitCwd, env, encoding: "utf8" },
+  );
+  expect(futureList.status).toBe(0);
+  expect(futureList.stdout).toContain("No matching reviews in ");
+
+  const emptyList = spawnSync(
+    process.execPath,
+    [CLI, "reviews", "list", "--since", "2026-12-25T00:00:00Z"],
+    { cwd: nonGitCwd, env: { ...process.env, AGENT_TOOL_REVIEWS_DIR: emptyLedgerDir }, encoding: "utf8" },
+  );
+  expect(emptyList.status).toBe(0);
+  expect(emptyList.stdout).toContain("No reviews recorded in ");
 });
 
 test("reviews list and reviews stats are classified as read-only allow commands", () => {

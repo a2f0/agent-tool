@@ -156,14 +156,22 @@ function remotePrefixFor(prefix: string): string {
 export function scanLocalEventFiles(
   ledgerDir: string,
   prefix: string,
-): { files: LocalEventFile[]; skipped: readonly SkippedLedgerFile[] } {
-  const walked = walkReviewLedgerFiles(ledgerDir);
+  skipRelPaths?: ReadonlySet<string>,
+): {
+  files: LocalEventFile[];
+  skippedKnown: readonly string[];
+  skipped: readonly SkippedLedgerFile[];
+} {
+  const walked = walkReviewLedgerFiles(
+    ledgerDir,
+    skipRelPaths !== undefined ? { skipRelPaths } : undefined,
+  );
   const files = walked.entries.map((entry) => ({
     relPath: entry.relPath,
     remoteKey: remoteKeyFor(prefix, entry.dateName, entry.fileName),
     contents: `${JSON.stringify(entry.event)}\n`,
   }));
-  return { files, skipped: walked.skipped };
+  return { files, skippedKnown: walked.skippedKnown, skipped: walked.skipped };
 }
 
 function emptyIndex(config: ReviewsSyncConfig): SyncedLedgerIndex {
@@ -316,9 +324,14 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const dryRun = options.dryRun ?? false;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 
-  const { files, skipped } = scanLocalEventFiles(ledgerDir, config.prefix);
   const index = readSyncIndex(ledgerDir, config);
-  const needsClient = full || (!dryRun && files.some((f) => !(f.relPath in index.keys)));
+  const skipRelPaths = full ? undefined : new Set(Object.keys(index.keys));
+  const { files, skippedKnown, skipped } = scanLocalEventFiles(
+    ledgerDir,
+    config.prefix,
+    skipRelPaths,
+  );
+  const needsClient = full || (!dryRun && files.length > 0);
   const deadlineMs =
     options.timeoutMs !== undefined ? Date.now() + options.timeoutMs : Number.POSITIVE_INFINITY;
 
@@ -371,19 +384,19 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
       files.filter((f) => remoteKeys.has(f.remoteKey)).map((f) => f.relPath),
     );
   } else {
-    alreadySyncedKeys = new Set(
-      files.filter((f) => f.relPath in index.keys).map((f) => f.relPath),
-    );
+    alreadySyncedKeys = new Set(skippedKnown);
   }
 
-  const pendingFiles = files.filter((f) => !alreadySyncedKeys.has(f.relPath));
+  const pendingFiles = full
+    ? files.filter((f) => !alreadySyncedKeys.has(f.relPath))
+    : files;
   const summaryBase: SyncSummaryBase = {
     full,
     configPath: loaded.path,
     ledgerDir,
     bucket: config.bucket,
     prefix: config.prefix,
-    totalLocal: files.length,
+    totalLocal: skippedKnown.length + files.length,
     alreadySynced: alreadySyncedKeys.size,
     pending: pendingFiles.length,
     skipped,
@@ -462,7 +475,8 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingFiles.length);
   await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
 
-  if (uploaded > 0 || alreadyRemote > 0 || full) {
+  const prunedKeys = !full && Object.keys(index.keys).length !== alreadySyncedKeys.size;
+  if (uploaded > 0 || alreadyRemote > 0 || full || prunedKeys) {
     try {
       persistIndex();
     } catch (error) {

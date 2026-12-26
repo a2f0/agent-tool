@@ -117,6 +117,102 @@ export function redactUrl(value: string): string {
 
 const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const LIST_TIMEOUT_MS = 60_000;
+const LIST_RETRY_BACKOFF_MS = 1_000;
+const LIST_RETRY_MIN_BUDGET_MS = 5_000;
+
+export interface LsRemoteResult {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly error?: Error;
+}
+
+export interface ListDestinationDeps {
+  readonly lsRemote?: (pushUrl: string, timeoutMs: number) => LsRemoteResult;
+  readonly sleep?: (ms: number) => void;
+  readonly now?: () => number;
+  readonly timeoutMs?: number;
+  readonly backoffMs?: number;
+  readonly minRetryBudgetMs?: number;
+}
+
+const PERMANENT_LS_REMOTE_ERROR =
+  /permission denied|repository not found|authentication failed|could not read username|host key verification failed|does not appear to be a git repository|\bHTTP 4\d\d\b|bad credentials/i;
+
+const TRANSIENT_LS_REMOTE_PATTERNS = [
+  /\bETIMEDOUT\b/i,
+  /\b(?:Operation|Connection) timed out\b/i,
+  /\bConnection to \S+ port \d+ timed out\b/i,
+  /\bConnection reset\b/i,
+  /\bConnection (?:to \S+ )?closed\b/i,
+  /\bBroken pipe\b/i,
+  /\bkex_exchange_identification\b/i,
+  /\bssh_exchange_identification\b/i,
+  /\bCould not resolve hostname\b/i,
+  /\bTemporary failure in name resolution\b/i,
+];
+
+/** Whether a failed `git ls-remote` looks like a transient SSH/network error worth retrying once. */
+export function isTransientLsRemoteFailure(result: LsRemoteResult): boolean {
+  if (!result.error && result.status === 0) return false;
+  const text = `${result.stderr ?? ""}\n${result.error?.message ?? ""}`;
+  if (PERMANENT_LS_REMOTE_ERROR.test(text)) return false;
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT") return true;
+  return TRANSIENT_LS_REMOTE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function defaultLsRemote(pushUrl: string, timeoutMs: number): LsRemoteResult {
+  const result = spawnSync("git", ["ls-remote", pushUrl], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0" },
+    maxBuffer: 256 * 1024 * 1024,
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+  });
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    ...(result.error ? { error: result.error } : {}),
+  };
+}
+
+/**
+ * Run `git ls-remote` with at most one retry (2 total attempts) on transient
+ * SSH/network transport errors, sharing one total deadline budget across attempts.
+ */
+export function runLsRemoteWithRetry(pushUrl: string, deps: ListDestinationDeps = {}): LsRemoteResult {
+  const lsRemote = deps.lsRemote ?? defaultLsRemote;
+  const sleep = deps.sleep ?? sleepSync;
+  const now = deps.now ?? Date.now;
+  const timeoutMs = deps.timeoutMs ?? LIST_TIMEOUT_MS;
+  const backoffMs = deps.backoffMs ?? LIST_RETRY_BACKOFF_MS;
+  const minRetryBudgetMs = deps.minRetryBudgetMs ?? LIST_RETRY_MIN_BUDGET_MS;
+
+  const deadlineMs = now() + timeoutMs;
+  const first = lsRemote(pushUrl, timeoutMs);
+  if ((!first.error && first.status === 0) || !isTransientLsRemoteFailure(first)) {
+    return first;
+  }
+  const remainingBeforeBackoff = deadlineMs - now();
+  if (remainingBeforeBackoff - backoffMs < minRetryBudgetMs) {
+    return first;
+  }
+  sleep(backoffMs);
+  const remainingForRetry = deadlineMs - now();
+  if (remainingForRetry < minRetryBudgetMs) {
+    return first;
+  }
+  return lsRemote(pushUrl, remainingForRetry);
+}
+
 function gitWithInput(args: string[], input: string): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync("git", args, { input, encoding: "utf8", env: gitEnvironment(), maxBuffer: 256 * 1024 * 1024 });
   if (result.error) throw result.error;
@@ -131,7 +227,12 @@ function gitWithInput(args: string[], input: string): { status: number | null; s
  * `git remote set-url`, so subtracting them could skip commits the
  * destination lacks.
  */
-export function listDestination(remote: string, pushUrl: string, list = true): PushDestination & { commits: string[]; head: string | null } {
+export function listDestination(
+  remote: string,
+  pushUrl: string,
+  list = true,
+  deps: ListDestinationDeps = {},
+): PushDestination & { commits: string[]; head: string | null } {
   const configured = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(remote) && spawnSync("git", ["remote", "get-url", remote], { stdio: "ignore", env: gitEnvironment() }).status === 0;
   const name = configured ? remote : null;
   // Only the redacted URL is reported; the real one is used to list refs.
@@ -139,7 +240,7 @@ export function listDestination(remote: string, pushUrl: string, list = true): P
   if (!list) return { name, url, advertised: null, error: null, commits: [], head: null };
   assert(!pushUrl.startsWith("-"), "The push URL must not start with '-'.");
   // Never prompt for credentials or wait forever: a failed listing falls back to the old tip Git reported.
-  const listed = spawnSync("git", ["ls-remote", pushUrl], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 256 * 1024 * 1024, timeout: LIST_TIMEOUT_MS, killSignal: "SIGKILL" });
+  const listed = runLsRemoteWithRetry(pushUrl, deps);
   if (listed.error || listed.status !== 0) return { name, url, advertised: null, error: redactUrl(listed.stderr || listed.error?.message || "git ls-remote failed").replaceAll(pushUrl, url).trim(), commits: [], head: null };
   const lines = listed.stdout.split("\n").map(line => line.split("\t"));
   const candidates = [...new Set(lines.map(([oid]) => oid!).filter(oid => fullOid.test(oid)))];

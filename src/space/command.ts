@@ -24,7 +24,7 @@ import {
   recordedBusyProcesses,
 } from "./activity";
 import { type Candidate, measure, scanWorkingTree, selected, TIERS, type Tier, unsafeReason } from "./candidates";
-import { applyMachine, type MachineItem, machineItems } from "./machine";
+import { applyMachine, type MachineItem, type MachineItemsOptions, machineItems } from "./machine";
 import { busyRoots, type Proc, processes } from "./processes";
 import { resolveTargets, type Target } from "./targets";
 
@@ -243,7 +243,7 @@ export function space(
   now: () => number = Date.now,
   loadProcessTable: () => Map<number, ProcessRow> = processTable,
   freeBytes: (directory: string) => number = free,
-  developerCaches: (procs: Proc[]) => MachineItem[] = machineItems,
+  developerCaches: (procs: Proc[], options?: MachineItemsOptions) => MachineItem[] = (procs, options) => machineItems(procs, undefined, options),
 ): number {
   if (argv.includes("--help") || argv.includes("-h")) {
     print(SPACE_USAGE);
@@ -284,7 +284,7 @@ interface Environment {
   readonly now: () => number;
   readonly loadProcessTable: () => Map<number, ProcessRow>;
   readonly freeBytes: (directory: string) => number;
-  readonly developerCaches: (procs: Proc[]) => MachineItem[];
+  readonly developerCaches: (procs: Proc[], options?: MachineItemsOptions) => MachineItem[];
 }
 
 /** How long a sibling must have been quiet before `--ensure` cleans it: the scheduled cleanup's rule. */
@@ -349,7 +349,7 @@ function ensure(options: Options, wanted: number, cwd: string, env: Environment)
       );
     }
     if (!enough()) {
-      machine.push(...env.developerCaches(env.discover()));
+      machine.push(...env.developerCaches(env.discover(), { includeReportOnly: false }));
       for (const item of machine) {
         if (enough()) break;
         if (item.reportOnly) continue;

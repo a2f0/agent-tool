@@ -355,6 +355,81 @@ describe("space cleanup", () => {
       expect(ran).toEqual([]);
       expect(existsSync(path.join(home, "Library/Developer/Xcode/DerivedData/App-abc/Build/x"))).toBe(true);
     }, 30_000);
+
+    test("skips report-only probes and directory measurements when includeReportOnly is false", () => {
+      const { home, fake } = host(["bun", "xcrun", "brew", "npm", "pnpm", "tmutil", "docker"]);
+      write(home, {
+        ".npm/_cacache/x": "x",
+        ".cargo/registry/cache/index.crates.io/a.crate": "x",
+        "Library/Caches/ms-playwright/x": "x",
+        "Library/Developer/Xcode/iOS DeviceSupport/x": "x",
+        "Library/Developer/CoreSimulator/Devices/x": "x",
+      });
+      const baseHas = fake.has;
+      const baseOutput = fake.output;
+      const hasCalls: string[] = [];
+      const outputCalls: string[] = [];
+      const measuredPaths: string[] = [];
+      const spied: Host = {
+        ...fake,
+        has: command => {
+          hasCalls.push(command);
+          return baseHas(command);
+        },
+        output: (command, args) => {
+          outputCalls.push(command);
+          return command === "tmutil" ? "com.apple.TimeMachine.1.local\n" : baseOutput(command, args);
+        },
+        measure: paths => {
+          measuredPaths.push(...paths);
+          return new Map(paths.map(entry => [entry, 1024]));
+        },
+      };
+
+      const reclaimable = machineItems([], spied, { includeReportOnly: false });
+      expect(reclaimable.map(item => item.id)).toEqual([
+        "xcode-derived-data",
+        "homebrew-cleanup",
+        "bun-cache",
+        "npm-cache",
+        "pnpm-store",
+        "cargo-registry-cache",
+      ]);
+      expect(reclaimable.every(item => !item.reportOnly)).toBe(true);
+      for (const skippedCmd of ["xcrun", "tmutil", "docker"]) {
+        expect(hasCalls).not.toContain(skippedCmd);
+        expect(outputCalls).not.toContain(skippedCmd);
+      }
+      for (const skippedDir of [
+        path.join(home, ".gradle/caches"),
+        path.join(home, "Library/Caches/ms-playwright"),
+        path.join(home, "Library/Developer/Xcode/iOS DeviceSupport"),
+        path.join(home, "Library/Developer/CoreSimulator/Devices"),
+      ]) {
+        expect(measuredPaths).not.toContain(skippedDir);
+      }
+
+      hasCalls.length = 0;
+      outputCalls.length = 0;
+      measuredPaths.length = 0;
+      const full = machineItems([], spied);
+      expect(full.filter(item => item.reportOnly).map(item => item.id)).toEqual([
+        "unavailable-simulators",
+        "gradle-caches",
+        "playwright-browsers",
+        "ios-device-support",
+        "simulator-devices",
+        "local-snapshots",
+        "docker",
+      ]);
+      expect(hasCalls).toContain("xcrun");
+      expect(hasCalls).toContain("tmutil");
+      expect(hasCalls).toContain("docker");
+      expect(outputCalls).toContain("xcrun");
+      expect(outputCalls).toContain("tmutil");
+      expect(measuredPaths).toContain(path.join(home, ".gradle/caches"));
+      expect(measuredPaths).toContain(path.join(home, "Library/Caches/ms-playwright"));
+    }, 30_000);
   });
 
   test("rechecks machine guards against processes started after the scan", () => {
@@ -962,6 +1037,113 @@ describe("space cleanup", () => {
       expect(() => parseOptions(["--ensure"])).toThrow("--ensure needs a number of GiB");
       expect(parseOptions(["--ensure", "1.5GiB", "--apply"]).ensureBytes).toBe(1.5 * GIB);
     });
+
+    test("skips report-only host probes and directory measurements during --ensure --apply while --machine keeps them", () => {
+      const { app } = clones();
+      const home = tempDir("space-ensure-machine-home");
+      write(home, {
+        ".bun/install/cache/pkg/x": "x",
+        ".gradle/caches/x": "x",
+        "Library/Caches/ms-playwright/x": "x",
+        "Library/Developer/Xcode/iOS DeviceSupport/x": "x",
+        "Library/Developer/CoreSimulator/Devices/x": "x",
+      });
+      const hasCalls: string[] = [];
+      const outputCalls: string[] = [];
+      const measuredPaths: string[] = [];
+      let bunCleaned = false;
+      const fakeHost: Host = {
+        home,
+        has: command => {
+          hasCalls.push(command);
+          return ["bun", "xcrun", "tmutil", "docker"].includes(command);
+        },
+        output: (command, _args) => {
+          outputCalls.push(command);
+          if (command === "bun") return path.join(home, ".bun/install/cache");
+          if (command === "xcrun") return "    iPhone 8 (ABC) (Shutdown) (unavailable, runtime profile not found)\n";
+          if (command === "tmutil") return "com.apple.TimeMachine.1.local\n";
+          return "";
+        },
+        run: (command, args) => {
+          if (command === "bun" && args.join(" ") === "pm cache rm") bunCleaned = true;
+          return "cleaned";
+        },
+        measure: paths => {
+          measuredPaths.push(...paths);
+          return new Map(paths.map(entry => [entry, 4096]));
+        },
+      };
+
+      let ensureOut = "";
+      const ensureCode = space(
+        ["--ensure", "10", "--apply", "--json"],
+        app,
+        () => [],
+        text => {
+          ensureOut += text;
+        },
+        Date.now,
+        undefined,
+        () => (bunCleaned ? 12 : 1) * GIB,
+        (procs, options) => machineItems(procs, fakeHost, options),
+      );
+      expect(ensureCode).toBe(0);
+      expect(bunCleaned).toBe(true);
+      const ensureReport = JSON.parse(ensureOut);
+      expect(ensureReport.machine.map((item: { id: string }) => item.id)).toEqual(["bun-cache"]);
+      expect(ensureReport.machine.every((item: { reportOnly: boolean }) => !item.reportOnly)).toBe(true);
+      for (const skippedCmd of ["xcrun", "tmutil", "docker"]) {
+        expect(hasCalls).not.toContain(skippedCmd);
+        expect(outputCalls).not.toContain(skippedCmd);
+      }
+      for (const skippedDir of [
+        path.join(home, ".gradle/caches"),
+        path.join(home, "Library/Caches/ms-playwright"),
+        path.join(home, "Library/Developer/Xcode/iOS DeviceSupport"),
+        path.join(home, "Library/Developer/CoreSimulator/Devices"),
+      ]) {
+        expect(measuredPaths).not.toContain(skippedDir);
+      }
+
+      // `space --machine` still probes and reports every report-only item unchanged.
+      hasCalls.length = 0;
+      outputCalls.length = 0;
+      measuredPaths.length = 0;
+      let machineOut = "";
+      const machineCode = space(
+        [app, "--machine", "--json"],
+        app,
+        () => [],
+        text => {
+          machineOut += text;
+        },
+        Date.now,
+        undefined,
+        () => 12 * GIB,
+        (procs, options) => machineItems(procs, fakeHost, options),
+      );
+      expect(machineCode).toBe(0);
+      const machineReport = JSON.parse(machineOut);
+      expect(
+        machineReport.machine
+          .filter((item: { reportOnly: boolean }) => item.reportOnly)
+          .map((item: { id: string }) => item.id),
+      ).toEqual([
+        "unavailable-simulators",
+        "gradle-caches",
+        "playwright-browsers",
+        "ios-device-support",
+        "simulator-devices",
+        "local-snapshots",
+        "docker",
+      ]);
+      expect(hasCalls).toContain("xcrun");
+      expect(hasCalls).toContain("tmutil");
+      expect(hasCalls).toContain("docker");
+      expect(measuredPaths).toContain(path.join(home, ".gradle/caches"));
+      expect(measuredPaths).toContain(path.join(home, "Library/Caches/ms-playwright"));
+    }, 30_000);
   });
 
   test("rejects unknown options", () => {

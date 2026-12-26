@@ -22,7 +22,7 @@ import {
   type ReviewStartedEvent,
 } from "./ledger";
 import { buildSignedRequest, sha256Hex } from "./s3SigV4";
-import { nextSyncStopReason, syncReviews, syncReviewsBestEffort } from "./sync";
+import { nextSyncStopReason, scanLocalEventFiles, syncReviews, syncReviewsBestEffort } from "./sync";
 import {
   DEFAULT_ACCESS_KEY_ID_ENV,
   DEFAULT_SECRET_ACCESS_KEY_ENV,
@@ -1172,6 +1172,103 @@ test("buildSignedRequest produces deterministic AWS SigV4 signatures matching th
   expect(encodedEndpointSigned.url).toBe(
     "https://account.r2.cloudflarestorage.com/my%20prefix/example-reviews-bucket?Z-key=1&a-key=2&prefix=reviews%2F",
   );
+});
+
+test("syncReviews skips parsing already-synced files, drops deleted synced files, and scans all files on --full", async () => {
+  const dir = makeTempDir();
+  const ledgerDir = path.join(dir, "ledger");
+  const mock = startMockS3({ bucket: "reviews-bucket" });
+
+  const startedFile = writeEvent(ledgerDir, makeStarted());
+  const finishedFile = writeEvent(ledgerDir, makeFinished());
+  const carriedFile = writeEvent(ledgerDir, makeCarried());
+
+  const configPath = writeTelemetryConfig(dir, {
+    schemaVersion: 1,
+    reviews: {
+      enabled: true,
+      bucket: "reviews-bucket",
+      endpoint: mock.endpoint,
+      prefix: "reviews",
+    },
+  });
+
+  const initial = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(initial.status).toBe("synced");
+  if (initial.status !== "synced") return;
+  expect(initial.uploaded).toBe(3);
+
+  // Corrupt an already-synced regular file's JSON: incremental sync must not read or parse it.
+  writeFileSync(startedFile, "{corrupted-after-sync");
+  mock.putCalls.length = 0;
+
+  const incremental = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(incremental.status).toBe("synced");
+  if (incremental.status !== "synced") return;
+  expect(incremental.totalLocal).toBe(3);
+  expect(incremental.alreadySynced).toBe(3);
+  expect(incremental.pending).toBe(0);
+  expect(incremental.uploaded).toBe(0);
+  expect(incremental.skipped).toEqual([]);
+  expect(mock.putCalls).toEqual([]);
+
+  // Deleting a locally synced file drops it from synced.json even when no new files are uploaded.
+  rmSync(carriedFile);
+  const afterDelete = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(afterDelete.status).toBe("synced");
+  if (afterDelete.status !== "synced") return;
+  expect(afterDelete.totalLocal).toBe(2);
+  expect(afterDelete.alreadySynced).toBe(2);
+  expect(afterDelete.pending).toBe(0);
+  const indexAfterDelete = JSON.parse(readFileSync(path.join(ledgerDir, "synced.json"), "utf8"));
+  expect(Object.keys(indexAfterDelete.keys).sort()).toEqual([
+    "v1/2026-12-18/run-1.finished.json",
+    "v1/2026-12-18/run-1.started.json",
+  ]);
+
+  // Replacing a known synced file with a symlink is still caught, reported in skipped, and pruned from synced.json.
+  const outside = path.join(dir, "outside-finished.json");
+  writeFileSync(outside, `${JSON.stringify(makeFinished())}\n`);
+  rmSync(finishedFile);
+  symlinkSync(outside, finishedFile);
+
+  const scanned = scanLocalEventFiles(
+    ledgerDir,
+    "reviews",
+    new Set(Object.keys(indexAfterDelete.keys)),
+  );
+  expect(scanned.skippedKnown).toEqual(["v1/2026-12-18/run-1.started.json"]);
+  expect(scanned.files).toEqual([]);
+  expect(scanned.skipped.map((item) => item.file)).toEqual(["v1/2026-12-18/run-1.finished.json"]);
+
+  // Adding a new file uploads only the new file without parsing the already-synced corrupted file.
+  writeEvent(ledgerDir, makeCarried({ id: "carry-2", at: "2026-12-19T01:00:00.000Z" }));
+  const withNew = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(withNew.status).toBe("synced");
+  if (withNew.status !== "synced") return;
+  expect(withNew.totalLocal).toBe(2);
+  expect(withNew.alreadySynced).toBe(1);
+  expect(withNew.pending).toBe(1);
+  expect(withNew.uploaded).toBe(1);
+  expect(withNew.skipped.map((item) => item.file)).toEqual(["v1/2026-12-18/run-1.finished.json"]);
+  expect(mock.putCalls).toEqual(["reviews/v1/events/2026-12-19/carry-2.carried.json"]);
+  const indexAfterNew = JSON.parse(readFileSync(path.join(ledgerDir, "synced.json"), "utf8"));
+  expect(Object.keys(indexAfterNew.keys).sort()).toEqual([
+    "v1/2026-12-18/run-1.started.json",
+    "v1/2026-12-19/carry-2.carried.json",
+  ]);
+
+  // --full scans and parses every local file without skipRelPaths, catching the corrupted file.
+  const full = await syncReviews({ full: true, ledgerDir, configPath, env: TEST_CREDS_ENV });
+  expect(full.status).toBe("synced");
+  if (full.status !== "synced") return;
+  expect(full.totalLocal).toBe(1);
+  expect(full.alreadySynced).toBe(1);
+  expect(full.pending).toBe(0);
+  expect(full.skipped.map((item) => [item.file, item.reason])).toEqual([
+    ["v1/2026-12-18/run-1.finished.json", expect.stringContaining("symbolic link")],
+    ["v1/2026-12-18/run-1.started.json", "Malformed JSON."],
+  ]);
 });
 
 test("permissions catalog leaves reviews sync unclassified so repos cannot auto-exfiltrate via .env", () => {

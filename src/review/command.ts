@@ -3,6 +3,7 @@ import { plainText } from "../commands/output";
 import { assert, flag, oid, option, output } from "../workflows/core";
 import { parseRepoSlug } from "./ledger";
 import {
+  hasLedgerEventsBeforeDate,
   readReviewLedger,
   type ReviewRecord,
   type SkippedLedgerFile,
@@ -134,6 +135,12 @@ function parseSince(raw: string | undefined): string | undefined {
   return raw;
 }
 
+function sinceDateFromTimestamp(since: string | undefined): string | undefined {
+  if (since === undefined) return undefined;
+  const date = new Date(Date.parse(since)).toISOString().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined;
+}
+
 function parseRepoFilter(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const slug = parseRepoSlug(raw);
@@ -221,18 +228,29 @@ export function reviewsCommand(args: string[], invokedDir: string = process.cwd(
       ...(head ? { head } : {}),
       ...(since ? { since } : {}),
     };
-    const snapshot = readReviewLedger();
+    const sinceDate = sinceDateFromTimestamp(since);
+    const snapshot = readReviewLedger(
+      undefined,
+      undefined,
+      sinceDate !== undefined ? { sinceDate } : undefined,
+    );
     const reviews = filterReviews(snapshot.reviews, filters);
     const carried = filterCarried(snapshot.carried, filters);
     if (json) {
       output({ dir: snapshot.dir, reviews, carried, skipped: snapshot.skipped });
     } else {
+      const totalRecorded =
+        snapshot.reviews.length > 0
+          ? snapshot.reviews.length
+          : sinceDate !== undefined && hasLedgerEventsBeforeDate(snapshot.dir, sinceDate)
+            ? 1
+            : 0;
       writeSync(
         1,
         formatListText(
           snapshot.dir,
           reviews,
-          snapshot.reviews.length,
+          totalRecorded,
           carried.length,
           snapshot.skipped,
         ),
@@ -251,7 +269,12 @@ export function reviewsCommand(args: string[], invokedDir: string = process.cwd(
       ...(repo ? { repo } : {}),
       ...(since ? { since } : {}),
     };
-    const snapshot = readReviewLedger();
+    const sinceDate = sinceDateFromTimestamp(since);
+    const snapshot = readReviewLedger(
+      undefined,
+      undefined,
+      sinceDate !== undefined ? { sinceDate } : undefined,
+    );
     const reviews = filterReviews(snapshot.reviews, filters);
     const carried = filterCarried(snapshot.carried, filters);
     const stats = computeReviewStats(reviews, carried, {
