@@ -1518,12 +1518,12 @@ export interface PnpmPkgRef {
 }
 
 export type PnpmSection =
-  | { readonly status: "packages"; readonly pkg: PnpmPkgRef | null }
+  | { readonly status: "packages"; readonly pkg: PnpmPkgRef | null; readonly inPeerDeps?: boolean }
   | { readonly status: "importers"; readonly depKey: string | null; readonly inSpecifiers?: boolean }
   | { readonly status: "topDeps"; readonly depKey: string | null }
   | { readonly status: "directive"; readonly name: string }
   | { readonly status: "metadata" }
-  | { readonly status: "unknown"; readonly pkg: PnpmPkgRef | null };
+  | { readonly status: "unknown"; readonly pkg: PnpmPkgRef | null; readonly inPeerDeps?: boolean };
 
 export type PnpmSectionEvent =
   | { readonly type: "reset"; readonly section: PnpmSection }
@@ -1593,6 +1593,13 @@ export function pnpmSectionTransition(
       } else if (section.status === "topDeps") {
         const key = matchPnpmDepKeyLine(event.body, "topDeps");
         if (key !== null) return { status: "topDeps", depKey: key };
+      } else if (section.status === "packages" || section.status === "unknown") {
+        if (/^ {4}(?:peerDependencies|peerDependenciesMeta|engines):\s*(?:#.*)?$/.test(event.body)) {
+          return { status: section.status, pkg: section.pkg, inPeerDeps: true };
+        }
+        if (/^ {4}\S/.test(event.body) && !event.body.trimStart().startsWith("#")) {
+          return { status: section.status, pkg: section.pkg };
+        }
       }
       return section;
     }
@@ -1651,6 +1658,8 @@ function buildPnpmHunkContexts(
         });
       } else if (parsed.kind === "unparsed") {
         state = pnpmSectionTransition(state, { type: "package", pkg: null });
+      } else {
+        state = pnpmSectionTransition(state, { type: "depKeyLine", body: line });
       }
     }
   }
@@ -1682,6 +1691,7 @@ function recordPnpmDepValueSource(
   prefix: "-" | "+",
   depName: string | null,
   rawValue: string,
+  explicitSource = true,
 ): boolean {
   const cleaned = rawValue.trim().replace(/^['"]|['"]$/g, "").trim();
   const withoutPeers = stripTrailingPeerSuffix(cleaned).trim();
@@ -1705,9 +1715,11 @@ function recordPnpmDepValueSource(
       return false;
     }
   }
-  // Fail closed on every unrecognized value (e.g. `github.com/evil/repo/sha`, `link:`, `file:`, `workspace:`, URLs, escapes).
-  recordSource(target, depName, withoutPeers, "pnpm-lock.yaml", true);
-  return true;
+  // Fail closed on unrecognized values (or URL/path/escape tokens when `explicitSource === false`).
+  const origin = classifySourceOrigin(withoutPeers, "pnpm-lock.yaml", depName, explicitSource);
+  if (origin === null) return false;
+  addToMapSet(target, depName ? depName.trim() : UNKNOWN_PACKAGE, origin);
+  return origin !== "default";
 }
 
 function isCanonicalPnpmDepSectionLine(body: string, status: "importers" | "topDeps"): boolean {
@@ -1791,10 +1803,16 @@ function checkPnpmDepLine(
     }
     return false;
   }
+  if (
+    (section.status === "packages" || section.status === "unknown") &&
+    section.inPeerDeps === true
+  ) {
+    return false;
+  }
   const depMap = /^ {6}['"]?([^'":\s]+)['"]?:\s*(\S.*)$/.exec(body);
   if (depMap && !depMap[2]!.startsWith("#") && !PNPM_META_KEYS.has(depMap[1]!)) {
     const aliased = prefix === "+" ? flagPnpmAlias(acc, depMap[1]!, depMap[2]!) : false;
-    const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, depMap[1]!, depMap[2]!);
+    const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, depMap[1]!, depMap[2]!, false);
     return aliased || recordedNonDefault;
   }
   return false;

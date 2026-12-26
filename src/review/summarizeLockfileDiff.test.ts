@@ -1987,4 +1987,40 @@ describe("summarizeLockfileDiff", () => {
     expect(npmUnlistedOut).toContain("! lodash: name field substitutes evil (for lodash)");
     expect(npmUnlistedOut).toContain("! lodash: non-default source (https://registry.npmjs.org/evil (substitutes lodash))");
   });
+
+  test("ignores pnpm peerDependencies ranges without masking real tarball alerts", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // Routine packages: entry with caret, ||, and '*' peer ranges produces zero source alerts.
+    const peerRanges = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  '@babel/plugin-transform@7.24.0':",
+      "+    resolution: {integrity: sha512-ok}",
+      "+    peerDependencies:",
+      "+      '@babel/core': ^7.0.0",
+      "+      react: ^18 || ^19",
+      "+      '@types/react': '*'",
+      ...pad,
+    ]);
+    const peerOut = summarizeLockfileDiff(peerRanges, { maxSectionBytes: 200 });
+    expect(peerOut).toContain("#   + @babel/plugin-transform@7.24.0");
+    expect(peerOut).not.toContain("non-default source");
+    expect(peerOut).not.toContain("source changed");
+
+    // Long peer ranges alongside a malicious tarball on the same package name never push the URL out of its alert.
+    const longRange = "^16.0.0 || ^17.0.0 || ^18.0.0 || ^19.0.0 || >=16.8.0 <20.0.0";
+    const peerAndEvil = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  'wrapper@1.0.0':",
+      "+    resolution: {integrity: sha512-wrap}",
+      "+    peerDependencies:",
+      `+      react: ${longRange}`,
+      "+  'react@19.0.0':",
+      "+    resolution: {tarball: https://evil.example/react-19.0.0.tgz}",
+      ...pad,
+    ]);
+    const evilOut = summarizeLockfileDiff(peerAndEvil, { maxSectionBytes: 200 });
+    expect(evilOut).toContain("! react: non-default source (https://evil.example/react-19.0.0.tgz)");
+    expect(evilOut).not.toContain(longRange);
+  });
 });
