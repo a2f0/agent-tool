@@ -44,6 +44,7 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
       expect({ command: `${invocation} ${command}`, allowed: allowed(rules.allow, `${invocation} ${command}`) }).toEqual({ command: `${invocation} ${command}`, allowed: false });
     }
     expect(allowed(rules.allow, `${invocation} bun update left-pad`)).toBe(true);
+    expect(allowed(rules.allow, `${invocation} toolchain env --json`)).toBe(true);
     expect(allowed(rules.allow, `${invocation} skills install --apply`)).toBe(true);
     // Post-merge cleanup is gated on a confirmed MERGED PR, so it runs without a prompt.
     expect(allowed(rules.allow, `${invocation} repo cleanup 12 abc --apply`)).toBe(true);
@@ -70,6 +71,7 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
     expect(codexAllows(codex, `${invocation} branch prune --apply`)).toBe(false);
     expect(codexAllows(codex, `${invocation} branch abandon fix/x abc --apply`)).toBe(false);
     expect(codexAllows(codex, `${invocation} perf diff a.png b.png`)).toBe(true);
+    expect(codexAllows(codex, `${invocation} toolchain env --json`)).toBe(true);
     expect(codexAllows(codex, `${invocation} screenshots status --all --json`)).toBe(true);
   }
   for (const command of ["gh pr merge 1", "npm publish", "bun publish", "bun add left-pad", "npm install left-pad", "pnpm add left-pad", "yarn add left-pad", "bunx cowsay", "bun x cowsay", "npx cowsay"]) expect(codexAllows(codex, command)).toBe(false);
@@ -516,12 +518,14 @@ test("only routine classified executables receive allow rules", () => {
   expect(projectCommands(root)).toEqual([{ command: "bun x biome", class: "local" }, { command: "bun x tsx", class: "exec" }, { command: "bun x wrangler", class: "release" }]);
   const rules = claudePermissions(projectCommands(root));
   expect(rules.allow).toContain("Bash(bun run agent-tool bun x biome *)");
-  for (const command of ["bun run agent-tool bun x wrangler deploy", "bun run agent-tool bun x tsx script.ts", "bun run agent-tool bun x eslint .", "bunx biome", "bun x biome", "npx biome"]) expect(allowed(rules.allow, command)).toBe(false);
+  expect(allowed(rules.allow, "bun run agent-tool bun x biome --bun -- check src")).toBe(true);
+  for (const command of ["bun run agent-tool bun x wrangler deploy", "bun run agent-tool bun x wrangler --bun -- deploy", "bun run agent-tool bun x tsx script.ts", "bun run agent-tool bun x eslint .", "bunx biome", "bun x biome", "npx biome"]) expect(allowed(rules.allow, command)).toBe(false);
   const codex = codexRules(projectCommands(root));
   expect(codex).not.toContain('decision="prompt"');
   for (const invocation of INVOCATIONS) {
     expect(codexAllows(codex, `${invocation} bun x biome check`)).toBe(true);
-    for (const command of ["bun x tsx script.ts", "bun x wrangler deploy", "bun x eslint ."]) expect(codexAllows(codex, `${invocation} ${command}`)).toBe(false);
+    expect(codexAllows(codex, `${invocation} bun x biome --bun -- check`)).toBe(true);
+    for (const command of ["bun x tsx script.ts", "bun x wrangler deploy", "bun x wrangler --bun -- deploy", "bun x eslint ."]) expect(codexAllows(codex, `${invocation} ${command}`)).toBe(false);
   }
   for (const command of ["bunx biome", "bun x biome", "npx biome"]) expect(codexAllows(codex, command)).toBe(false);
   expect(rules.allow.some(rule => / bun run [^*]/.test(rule.replace("Bash(bun run agent-tool", "Bash(")))).toBe(false);

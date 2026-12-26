@@ -12,7 +12,7 @@ import { workspacePackage } from "../system/workspace";
 
 const USAGE = `Usage:
   agent-tool bun test [--cwd <dir>] [--log] [-- args...]
-  agent-tool bun x <executable> [--cwd <dir>] [--log] [-- args...]`;
+  agent-tool bun x <executable> [--bun] [--cwd <dir>] [--log] [-- args...]`;
 const EXECUTABLE = /^[\w.+-][\w.+-]*$/;
 
 /**
@@ -63,16 +63,25 @@ export function bunExecute(action: "test" | "x", args: string[]): number | Promi
   assert(action === "test" || (name && !name.startsWith("-")), `Name the executable first.\n${USAGE}`);
   const target = path.resolve(option(options, "--cwd") ?? ".");
   const log = flag(options, "--log");
+  const runWithBun = flag(options, "--bun");
+  assert(!runWithBun || action === "x", `--bun applies only to bun x.\n${USAGE}`);
   assert(!options.length, `Unexpected bun ${action} argument '${options[0]}'; pass the command's own arguments after --.\n${USAGE}`);
   const { root, directory } = workspacePackage(target);
   const bun = pinnedBun(directory, root);
   let executable = bun.path, command: string[];
   if (action === "x") {
     assert(EXECUTABLE.test(name!), `Name an installed executable, not a package or version: '${name}'.`);
-    // Run this checkout's own installed binary directly, so neither PATH nor Bun's cache can stand in.
-    executable = installedBinary(root, directory, name!);
+    // Run this checkout's own installed binary directly (or via pinned Bun with --bun),
+    // so neither PATH nor Bun's cache can stand in.
+    const binary = installedBinary(root, directory, name!);
     assertCurrentRules(root, `bun x ${name}`);
-    command = forwarded;
+    if (runWithBun) {
+      executable = bun.path;
+      command = ["--bun", binary, ...forwarded];
+    } else {
+      executable = binary;
+      command = forwarded;
+    }
   } else command = ["test", ...forwarded];
   // Tests and executables that call bun themselves get the pinned version too.
   const env = pinnedBunEnv(bun);

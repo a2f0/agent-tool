@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../config";
 import { remoteBranchHead, resolveFreshBaseRef, resolveRepositoryGitUrl, runRead } from "../git/prContext";
@@ -10,8 +10,9 @@ import { deleteLocalBranch, deleteRemoteBranch, localBranchOid, switchToUpdatedD
 import { pullRequest } from "./pr";
 import { assertStrictBaseFreshness } from "../pr/baseFreshness";
 import { baseHealthCommand } from "./baseHealth";
+import { formatToolchainEnvShell, resolveToolchainEnv } from "./toolchainEnv";
 
-export function repoCommand(args: string[]): number {
+export function repoCommand(args: string[]): number | Promise<number> {
   const action = args.shift();
   if (action === "context") {
     const fetch = flag(args, "--fetch");
@@ -86,7 +87,16 @@ export function policyCommand(args: string[]): number {
 }
 
 export function toolchainCommand(args: string[]): number {
-  assert(args.length === 1 && args[0] === "check", "Usage: toolchain check");
+  const action = args.shift();
+  if (action === "env") {
+    const asJson = flag(args, "--json");
+    assert(!args.length, "Usage: toolchain env [--json]");
+    const report = resolveToolchainEnv(process.cwd());
+    if (asJson) output(report);
+    else writeSync(1, formatToolchainEnvShell(report));
+    return 0;
+  }
+  assert(action === "check" && !args.length, "Usage: toolchain check | toolchain env [--json]");
   const file = path.join(process.cwd(), ".mise.toml");
   assert(existsSync(file), "No .mise.toml in this directory.");
   const config = Bun.TOML.parse(readFileSync(file, "utf8")) as { tools?: Record<string, unknown> };

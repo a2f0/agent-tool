@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -159,6 +159,64 @@ test("the refusal advises regenerating only the recorded scope", () => {
   );
   writeFileSync(path.join(geminiOnly.project, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, permissions: { executables: { wrangler: "release" } } }));
   expect(geminiOnly.run(["x", "wrangler"]).stderr).toContain("delete .gemini/policies/agent-tool.toml and .agent-tool-permissions.json, or run agent-tool permissions install --harness <all|claude|codex> --apply");
+}, 30_000);
+
+test("x --bun invokes the pinned Bun with --bun on the resolved binary, executes node-shebang scripts under Bun, and is rejected on test", () => {
+  const f = fixture();
+  binary(f.project, "linter");
+  const realProjectDir = realpathSync(f.project);
+  const expectedBin = path.join(realProjectDir, "node_modules/.bin/linter");
+  // Stub Bun records exact argv passed to the pinned Bun executable.
+  const direct = f.run(["x", "linter", "--bun", "--", "--check", "src"]);
+  expect(direct.status).toBe(0);
+  expect(JSON.parse(direct.stdout)).toEqual({
+    args: ["--bun", expectedBin, "--check", "src"],
+    cwd: realProjectDir,
+    firstPath: f.bin,
+  });
+  // Works identically with --log through runCommand.
+  const logged = f.run(["x", "linter", "--bun", "--log", "--", "--check"]);
+  expect(logged.status).toBe(0);
+  const receipt = JSON.parse(logged.stdout);
+  directories.push(path.dirname(receipt.log));
+  expect(receipt).toMatchObject({ status: "passed", label: "bun x linter", exitCode: 0 });
+  expect(JSON.parse(readFileSync(receipt.log, "utf8"))).toEqual({
+    args: ["--bun", expectedBin, "--check"],
+    cwd: realProjectDir,
+    firstPath: f.bin,
+  });
+  // Rejects --bun on bun test, and still requires the executable before --bun on bun x.
+  expect(f.run(["test", "--bun"]).stderr).toMatch(/--bun applies only to bun x/);
+  expect(f.run(["x", "--bun", "linter"]).stderr).toMatch(/Name the executable first/);
+  expect(f.run(["x", "missing-tool", "--bun"]).stderr).toMatch(/not installed in this checkout/);
+  // Still enforces permission rules for reclassified executables under --bun.
+  writeFileSync(path.join(f.project, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, permissions: { executables: { linter: "local" } } }));
+  expect(spawnSync(process.execPath, [cli, "permissions", "install", "--apply"], { cwd: f.project, encoding: "utf8" }).status).toBe(0);
+  writeFileSync(path.join(f.project, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, permissions: { executables: { linter: "release" } } }));
+  expect(f.run(["x", "linter", "--bun"]).stderr).toMatch(/Permission rules predate the current class of 'bun x linter'/);
+
+  // Real pinned Bun executes a #!/usr/bin/env node script under the Bun runtime when --bun is passed.
+  const realRoot = mkdtempSync(path.join(tmpdir(), "bun-execute-real-")); directories.push(realRoot);
+  const realData = path.join(realRoot, "mise-data"), realProject = path.join(realRoot, "project");
+  const realBin = path.join(realData, "installs/bun", Bun.version, "bin");
+  mkdirSync(realBin, { recursive: true }); mkdirSync(realProject, { recursive: true });
+  symlinkSync(process.execPath, path.join(realBin, "bun"));
+  writeFileSync(path.join(realProject, ".mise.toml"), `[tools]\nbun = "${Bun.version}"\n`);
+  writeFileSync(path.join(realProject, "package.json"), JSON.stringify({ name: "real-bun-x" }));
+  spawnSync("git", ["init", "-q"], { cwd: realProject });
+  binary(
+    realProject,
+    "node-tool",
+    '#!/usr/bin/env node\nconsole.log(JSON.stringify({ runtime: typeof Bun === "undefined" ? "node" : "bun", version: typeof Bun === "undefined" ? process.version : Bun.version, args: process.argv.slice(2) }));\n',
+  );
+  const executed = spawnSync(process.execPath, [cli, "bun", "x", "node-tool", "--bun", "--", "--version", "src"], {
+    cwd: realProject,
+    env: { ...process.env, MISE_DATA_DIR: realData },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  expect(executed.status).toBe(0);
+  expect(JSON.parse(executed.stdout)).toEqual({ runtime: "bun", version: Bun.version, args: ["--version", "src"] });
 }, 30_000);
 
 test("--cwd cannot reach another checkout, and options must precede --", () => {
