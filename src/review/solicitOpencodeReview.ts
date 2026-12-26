@@ -3,14 +3,27 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_CONFIG, loadConfig } from "../config";
 import { classifyReviewerFailure } from "./failureReason";
+import {
+  isRecord,
+  nonNegativeInt,
+  nonNegativeNumber,
+  parseTokenUsage,
+  sumOptional,
+  sumTokenUsage,
+  validModelId,
+} from "./modelMetadata";
 import type { ReviewEffort } from "./reviewEffort";
+import { reviewOutputProblem } from "./reviewOutput";
 import {
   executeReviewerProcess,
+  type ReviewAttempt,
   type ReviewerEnv,
   type ReviewSpawnOptions,
+  type ReviewUsage,
   relayReviewWithRetry,
   requireReviewerExecutable,
 } from "./runReview";
+import type { ReviewerResult } from "./reviewerProcess";
 
 /**
  * The model every opencode review runs under. Pinned so the review never
@@ -126,9 +139,253 @@ export function buildOpencodeReviewArgs(variant: string, model = OPENCODE_MODEL)
     `${model}#${variant}`,
     "--agent",
     OPENCODE_REVIEW_AGENT,
+    "--format",
+    "json",
     "--standalone",
     "--archived",
   ];
+}
+
+export interface OpencodeJsonEvents {
+  readonly parsedAnyEvent: boolean;
+  readonly review: string;
+  readonly actualModel: string | null;
+  readonly usage?: ReviewUsage;
+  readonly costUsd?: number;
+  readonly error: string | null;
+  readonly apiErrorStatus: number | null;
+  readonly recoveredAfterError?: boolean;
+}
+
+function combineProviderModel(provider: unknown, model: unknown): string | null {
+  if (typeof provider !== "string" || typeof model !== "string") return null;
+  const p = provider.trim();
+  const m = model.trim();
+  if (p.length === 0 || m.length === 0) return null;
+  return validModelId("opencode", `${p}/${m}`);
+}
+
+function extractOpencodeModel(container: Record<string, unknown>): string | null {
+  const direct = validModelId("opencode", container.model);
+  if (direct !== null) return direct;
+  if (isRecord(container.model)) {
+    const nested = combineProviderModel(
+      container.model.providerID ?? container.model.providerId,
+      container.model.modelID ?? container.model.modelId,
+    );
+    if (nested !== null) return nested;
+  }
+  return combineProviderModel(
+    container.providerID ?? container.providerId,
+    container.modelID ?? container.modelId,
+  );
+}
+
+function extractOpencodeError(parsed: Record<string, unknown>): {
+  readonly message: string | null;
+  readonly apiErrorStatus: number | null;
+} {
+  const err = parsed.error;
+  if (typeof err === "string" && err.trim().length > 0) {
+    return { message: err.trim(), apiErrorStatus: null };
+  }
+  if (isRecord(err)) {
+    const data = isRecord(err.data) ? err.data : null;
+    const apiErrorStatus =
+      nonNegativeInt(
+        data?.statusCode ?? data?.status ?? err.statusCode ?? err.status,
+      ) ?? null;
+    const name =
+      typeof err.name === "string" && err.name.trim().length > 0
+        ? err.name.trim()
+        : null;
+    const detail =
+      (data && typeof data.message === "string" && data.message.trim().length > 0
+        ? data.message.trim()
+        : null) ??
+      (typeof err.message === "string" && err.message.trim().length > 0
+        ? err.message.trim()
+        : null);
+    const message = detail
+      ? name && !detail.includes(name)
+        ? `${name}: ${detail}`
+        : detail
+      : name;
+    return { message, apiErrorStatus };
+  }
+  if (typeof parsed.message === "string" && parsed.message.trim().length > 0) {
+    return { message: parsed.message.trim(), apiErrorStatus: null };
+  }
+  return { message: null, apiErrorStatus: null };
+}
+
+function joinTextParts(parts: Iterable<string>): string {
+  let review = "";
+  for (const chunk of parts) {
+    if (chunk.length === 0) continue;
+    if (review.length > 0 && !review.endsWith("\n") && !chunk.startsWith("\n")) {
+      review += "\n";
+    }
+    review += chunk;
+  }
+  return review;
+}
+
+/**
+ * Parse `opencode run --format json` NDJSON events from stdout into review text,
+ * verified model metadata, summed step token usage/cost, and structured errors.
+ * Non-JSON lines are ignored so diagnostic noise cannot hide real events.
+ */
+export function extractOpencodeJsonEvents(stdout: string): OpencodeJsonEvents {
+  let parsedAnyEvent = false;
+  let actualModel: string | null = null;
+  let usage: ReviewUsage | undefined;
+  let costUsd: number | undefined;
+  let error: string | null = null;
+  let apiErrorStatus: number | null = null;
+  const textParts = new Map<string, string>();
+  const postErrorTextParts = new Map<string, string>();
+  let anonIndex = 0;
+
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed) || typeof parsed.type !== "string") continue;
+    parsedAnyEvent = true;
+
+    const part = isRecord(parsed.part) ? parsed.part : null;
+    const foundModel =
+      extractOpencodeModel(parsed) ?? (part ? extractOpencodeModel(part) : null);
+    if (foundModel !== null) actualModel = foundModel;
+
+    if (parsed.type === "text") {
+      const text =
+        typeof part?.text === "string"
+          ? part.text
+          : typeof parsed.text === "string"
+            ? parsed.text
+            : null;
+      if (text !== null) {
+        const key =
+          typeof part?.id === "string" && part.id.length > 0
+            ? part.id
+            : `anon-${anonIndex++}`;
+        textParts.set(key, text);
+        if (error !== null) postErrorTextParts.set(key, text);
+      }
+      continue;
+    }
+
+    if (parsed.type === "step_finish" || part?.type === "step-finish") {
+      const stepUsage = parseTokenUsage(
+        part?.tokens ?? part?.usage ?? parsed.tokens ?? parsed.usage,
+      );
+      if (stepUsage !== undefined) usage = sumTokenUsage(usage, stepUsage);
+      const stepCost = nonNegativeNumber(
+        part?.cost ?? parsed.cost ?? parsed.total_cost_usd,
+      );
+      if (stepCost !== undefined) costUsd = sumOptional(costUsd, stepCost);
+      continue;
+    }
+
+    if (parsed.type === "error") {
+      const extracted = extractOpencodeError(parsed);
+      if (extracted.apiErrorStatus !== null) {
+        apiErrorStatus = extracted.apiErrorStatus;
+      }
+      // Every structured `error` event must populate `error` so exit-0 error streams fail without retry.
+      error =
+        extracted.message ??
+        (extracted.apiErrorStatus !== null
+          ? `OpenCode error (HTTP ${extracted.apiErrorStatus})`
+          : "OpenCode reported an error event");
+      postErrorTextParts.clear();
+    }
+  }
+
+  const review = joinTextParts(textParts.values());
+  const recoveredAfterError =
+    error !== null &&
+    postErrorTextParts.size > 0 &&
+    reviewOutputProblem(joinTextParts(postErrorTextParts.values())) === null;
+
+  return {
+    parsedAnyEvent,
+    review,
+    actualModel,
+    ...(usage !== undefined ? { usage } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    error,
+    apiErrorStatus,
+    ...(recoveredAfterError ? { recoveredAfterError: true } : {}),
+  };
+}
+
+function previewStdout(stdout: string): string {
+  const firstLine = stdout.trim().split("\n", 1)[0] ?? "";
+  return firstLine.length > 120 ? `${firstLine.slice(0, 120)}...` : firstLine;
+}
+
+function buildOpencodeAttempt(
+  result: ReviewerResult & { readonly stderrTail: string },
+  exitCode: number,
+  skippedSpawn: boolean,
+): ReviewAttempt {
+  const events = extractOpencodeJsonEvents(result.stdout ?? "");
+  const metaFields = {
+    actualModel: events.actualModel,
+    ...(events.usage !== undefined ? { usage: events.usage } : {}),
+    ...(events.costUsd !== undefined ? { costUsd: events.costUsd } : {}),
+  };
+  if (exitCode !== 0) {
+    if (events.error) process.stderr.write(`opencode review error: ${events.error}\n`);
+    const relayed = events.parsedAnyEvent
+      ? events.error
+        ? `${events.error}\n`
+        : events.review
+      : result.stdout ?? "";
+    return {
+      exitCode,
+      review: relayed,
+      ...metaFields,
+      ...(skippedSpawn ? { skippedSpawn: true } : {}),
+      failureReason: classifyReviewerFailure("opencode", result, {
+        structuredError: events.error,
+        stderrText: result.stderrTail,
+        stdoutText: events.parsedAnyEvent ? undefined : result.stdout,
+        apiErrorStatus: events.apiErrorStatus,
+      }),
+    };
+  }
+  if (events.error !== null && !events.recoveredAfterError) {
+    process.stderr.write(`opencode review error: ${events.error}\n`);
+    return {
+      exitCode: 1,
+      review: "",
+      ...metaFields,
+      failureReason: classifyReviewerFailure("opencode", result, {
+        structuredError: events.error,
+        stderrText: result.stderrTail,
+        apiErrorStatus: events.apiErrorStatus,
+      }),
+    };
+  }
+  if (!events.parsedAnyEvent) {
+    const raw = result.stdout ?? "";
+    if (raw.trim().length > 0) {
+      process.stderr.write(
+        `opencode review warning: expected JSON events on stdout, got non-JSON (began: ${previewStdout(raw)})\n`,
+      );
+    }
+    return { exitCode: 0, review: "", actualModel: null };
+  }
+  return { exitCode: 0, review: events.review, ...metaFields };
 }
 
 /**
@@ -159,11 +416,13 @@ export function buildOpencodeReviewEnv(env: ReviewerEnv, snapshotRoot: string, d
 }
 
 /**
- * Run `opencode run` over an already-built review prompt and relay whatever it
- * prints to stdout — the final message alone, since run mode keeps its TUI
- * noise on stderr. Exit codes and the verdict gate behave exactly like the
- * Claude and Codex paths: a nonzero CLI exit is returned as-is, and an exit-0
- * run without a verdict-signed review is retried once before failing.
+ * Run `opencode run --format json` over an already-built review prompt, parse
+ * its NDJSON event stream (`text`, `step_finish`, `error`), and relay the
+ * assembled review text to stdout while capturing verified model, token usage,
+ * cost, and structured error metadata. Exit codes and the verdict gate behave
+ * like the Claude and Codex paths: a nonzero CLI exit or structured `error`
+ * event fails without retry, and an exit-0 run without a verdict-signed review
+ * (or with non-JSON output) is retried once before failing.
  *
  * Stdout is captured and stderr is retained in a private file: opencode prints its session transcript — tool
  * call echo, progress lines, and the like — to stderr, and inheriting it
@@ -212,19 +471,7 @@ export async function spawnOpencodeReview(
             env: buildOpencodeReviewEnv(env, snapshotRoot, outDir, model),
           },
         );
-        return {
-          exitCode,
-          review: result.stdout ?? "",
-          ...(skippedSpawn ? { skippedSpawn: true } : {}),
-          ...(exitCode !== 0
-            ? {
-                failureReason: classifyReviewerFailure("opencode", result, {
-                  stderrText: result.stderrTail,
-                  stdoutText: result.stdout,
-                }),
-              }
-            : {}),
-        };
+        return buildOpencodeAttempt(result, exitCode, skippedSpawn);
       },
       options?.onOutcome,
       options?.onAttempt,

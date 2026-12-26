@@ -130,8 +130,8 @@ For repository workflow commands added alongside these interfaces, see
 | `proc start [--label text] [--keep] -- <command> [args...]` | Start a long-running process in its own group, logged privately and recorded for the repository |
 | `proc list` / `proc stop <id...>\|--all [--grace-ms N]` | Show recorded processes with their members and ports; stop them, SIGKILL after the grace period |
 | `teardown [--apply]` | Report what the checkout still runs or holds, and list the agent session's background `-c` shells by pid, age and name, never their arguments (`sessionShells`, never failing or stopped); `--apply` stops recorded processes not started with `--keep` |
-| `review auto [effort] [--base ref] [--exclude r1,r2] [--ignore-cooldown]` | Pick the first available enabled non-self reviewer (per `review.order` and active cooldowns) and fall back across remaining candidates on one pinned raw-file snapshot |
-| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id] [--fallback [r1,r2]] [--exclude r1,r2] [--ignore-cooldown]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables, and with `--fallback` reuses the same snapshot on quota/auth/unavailability/service failures |
+| `review auto [effort] [--base ref] [--exclude r1,r2] [--ignore-cooldown] [--context-file file] [--since-review commit]` | Pick the first available enabled non-self reviewer (per `review.order` and active cooldowns) and fall back across remaining candidates on one pinned raw-file snapshot |
+| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id] [--fallback [r1,r2]] [--exclude r1,r2] [--ignore-cooldown] [--context-file file] [--since-review commit]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables, and with `--fallback` reuses the same snapshot on quota/auth/unavailability/service failures |
 | `review carry <reviewed-head> <new-head> [--base ref]` | Read-only against the repository and GitHub: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not, and records a non-fatal local `carried` ledger event when `ok: true` |
 | `reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]` | Read-only: list paired review runs and carried counts from the local review ledger without requiring a Git checkout ([reviews](workflows.md#reviews)) |
 | `reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]` | Read-only: summarize review runs by `(reviewer, actualModel, effort)`, blocking rates, failure reasons, duration percentiles, and rounds per branch ([reviews](workflows.md#reviews)) |
@@ -184,7 +184,7 @@ For repository workflow commands added alongside these interfaces, see
 | `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled`, `reviewers.disabled`, `reviewers.order`, and active `reviewers.cooldowns` from the [user configuration](#user-configuration) and local cooldown state; exit 1 without Git or a compatible enabled reviewer |
 
 Global options are `--repo <directory>` and `--config <file>`. User-supplied
-relative file arguments (`--config`, `--body-file`, `--message-file`, `ci gate`
+relative file arguments (`--config`, `--body-file`, `--context-file`, `--message-file`, `ci gate`
 files, `dependencies check-terraform-plan`, `logs`) resolve against the
 directory where `agent-tool` was invoked before `--repo` or repository-root
 changes (`run-group` plans, `release plan` manifests, and `images`/`screenshots`
@@ -211,6 +211,24 @@ valid verdict). Valid failure `reason` values are `timeout`, `quota`, `auth`,
 `reviewer-unavailable`, `degenerate-output`, `interrupted`, `head-moved`,
 `reviewer-exit`, and `internal`. The review command does not repair, push, or merge; the shipping skills
 coordinate that work.
+
+Review prompts include the PR title (when open) and up to 50 commit subjects
+from `base..HEAD` inside a randomized untrusted metadata envelope, never as
+trusted instructions. Optional `--context-file <file>` reads a regular,
+non-symlink UTF-8 file of at most 64 KiB (resolved relative to the invoking
+directory) and wraps it in its own untrusted context envelope. Optional
+`--since-review <commit>` validates that `<commit>` is a strict ancestor of
+`HEAD` and includes the incremental diff since that commit in an untrusted
+envelope alongside the full PR diff (scoped to PR-touched paths with a note
+when base commits were merged after `<commit>`, and offloaded together when
+`agy` offloads oversized diffs). Oversized diff sections (over 50,000 bytes)
+for known lockfiles (`bun.lock`, `package-lock.json`, `pnpm-lock.yaml`,
+`yarn.lock`, and `Cargo.lock`) are replaced with a deterministic summary that
+flags same-version source/integrity changes, non-default/changed sources,
+high-risk directives, and unparsed package keys first, followed by added,
+updated, and removed resolved package entries, while leaving the full lockfile
+readable in the immutable snapshot; non-lockfile files and smaller lockfile
+diffs stay byte-for-byte unchanged.
 
 #### Reviewer fallback and local cooldowns
 
@@ -1183,8 +1201,10 @@ Each harness runs with its own read-only protections:
   background service, which would never see the review's configuration; an
   empty directory as its working directory, `PWD`, and config directory, so
   neither the checkout nor the user's global config, plugins, or MCP servers
-  load; project config and Claude Code compatibility turned off; and inline
-  permissions that deny every tool except specific read-only ones.
+  load; project config and Claude Code compatibility turned off; inline
+  permissions that deny every tool except specific read-only ones; and
+  `--format json` NDJSON event capture so `actualModel`, token usage, cost, and
+  structured errors are recorded alongside the verdict gate.
 
 Unknown or unsupported CLI flags fail the run instead of silently dropping a
 protection. These are harness-level protections, not uniform OS isolation:

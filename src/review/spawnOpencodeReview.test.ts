@@ -10,8 +10,16 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import type { ReviewerEnv } from "./runReview";
-import { spawnOpencodeReview } from "./solicitOpencodeReview";
+import type {
+  ReviewAttemptMetadata,
+  ReviewAttemptRecord,
+  ReviewerEnv,
+  ReviewOutcome,
+} from "./runReview";
+import {
+  extractOpencodeJsonEvents,
+  spawnOpencodeReview,
+} from "./solicitOpencodeReview";
 
 /**
  * Exercise the real spawn path against a stub `opencode` that behaves like the
@@ -41,12 +49,27 @@ const configDirPath = path.join(stubDir, "config-dir");
 const argvPath = path.join(stubDir, "argv");
 const isolationPath = path.join(stubDir, "isolation");
 
+function opencodeTextNdjson(
+  text: string,
+  extraEvents: readonly Record<string, unknown>[] = [],
+): string {
+  const events: Record<string, unknown>[] = [
+    {
+      type: "text",
+      timestamp: 1780961222100,
+      sessionID: "ses_test",
+      part: { id: "prt_1", type: "text", text },
+    },
+    ...extraEvents,
+  ];
+  return `${events.map((event) => JSON.stringify(event)).join("\n")}\n`;
+}
+
 /**
- * Install a stub `opencode` that prints `stdout` and exits with `exitCode`. The
- * payload goes through a file rather than an inlined string so newlines survive
- * the shell verbatim — the verdict line is only a verdict line if it is a line.
+ * Install a stub `opencode` that prints raw `stdout` (NDJSON or plain text) and
+ * exits with `exitCode`.
  */
-function stubOpencode(stdout: string, exitCode = 0): void {
+function stubOpencodeRaw(stdout: string, exitCode = 0): void {
   const payloadPath = path.join(stubDir, "payload");
   writeFileSync(payloadPath, stdout);
   const script = [
@@ -66,6 +89,14 @@ function stubOpencode(stdout: string, exitCode = 0): void {
   chmodSync(stubPath, 0o755);
 }
 
+function stubOpencode(
+  text: string,
+  exitCode = 0,
+  extraEvents: readonly Record<string, unknown>[] = [],
+): void {
+  stubOpencodeRaw(opencodeTextNdjson(text, extraEvents), exitCode);
+}
+
 /**
  * Install a stub `opencode` that flakes exactly once — the observed failure
  * mode: a bare intent sentence under a success exit — and reviews properly
@@ -73,9 +104,14 @@ function stubOpencode(stdout: string, exitCode = 0): void {
  */
 function stubFlakyOpencode(review: string): void {
   const payloadPath = path.join(stubDir, "payload");
+  const flakyPath = path.join(stubDir, "flaky-payload");
   const markerPath = path.join(stubDir, "flaked-once");
   rmSync(markerPath, { force: true });
-  writeFileSync(payloadPath, review);
+  writeFileSync(payloadPath, opencodeTextNdjson(review));
+  writeFileSync(
+    flakyPath,
+    opencodeTextNdjson("I'll review this PR diff using the project's guidelines.\n"),
+  );
   const script = [
     "#!/bin/sh",
     "cat > /dev/null",
@@ -83,7 +119,7 @@ function stubFlakyOpencode(review: string): void {
     `  cat ${JSON.stringify(payloadPath)}`,
     "else",
     `  touch ${JSON.stringify(markerPath)}`,
-    `  echo "I'll review this PR diff using the project's guidelines."`,
+    `  cat ${JSON.stringify(flakyPath)}`,
     "fi",
   ].join("\n");
   const stubPath = path.join(stubDir, "opencode");
@@ -95,11 +131,153 @@ afterAll(() => {
   rmSync(stubDir, { recursive: true, force: true });
 });
 
-describe("spawnOpencodeReview", () => {
-  test("accepts a review that ends with a verdict", async () => {
-    stubOpencode("## Review\n\n- Minor: `a.ts:1` naming.\n\nVERDICT: MINOR\n");
+describe("extractOpencodeJsonEvents", () => {
+  test("extracts text parts, updates duplicate part ids, sums step usage/cost, and resolves model", () => {
+    const stdout = [
+      "non-json startup banner",
+      JSON.stringify({
+        type: "step_start",
+        sessionID: "ses_1",
+        providerID: "deepseek",
+        modelID: "deepseek-v4-pro",
+        part: { type: "step-start" },
+      }),
+      JSON.stringify({
+        type: "text",
+        part: { id: "prt_1", type: "text", text: "Inspecting files..." },
+      }),
+      JSON.stringify({
+        type: "text",
+        part: { id: "prt_1", type: "text", text: "Checked src/a.ts." },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          type: "step-finish",
+          reason: "tool-calls",
+          cost: 0.004,
+          tokens: { input: 1000, output: 40, reasoning: 10, cache: { read: 200, write: 50 } },
+        },
+      }),
+      JSON.stringify({
+        type: "text",
+        part: { id: "prt_2", type: "text", text: "## Review\n\nVERDICT: CLEAN\n" },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          type: "step-finish",
+          reason: "stop",
+          cost: 0.006,
+          tokens: { input: 500, output: 60, cache: { read: 300, write: 0 } },
+        },
+      }),
+    ].join("\n");
 
-    expect(await spawnOpencodeReview("prompt", "high", stubDir, stubEnv)).toBe(0);
+    const parsed = extractOpencodeJsonEvents(stdout);
+    expect(parsed).toEqual({
+      parsedAnyEvent: true,
+      review: "Checked src/a.ts.\n## Review\n\nVERDICT: CLEAN\n",
+      actualModel: "deepseek/deepseek-v4-pro",
+      usage: {
+        inputTokens: 1500,
+        outputTokens: 100,
+        cacheReadTokens: 500,
+        cacheCreationTokens: 50,
+      },
+      costUsd: 0.01,
+      error: null,
+      apiErrorStatus: null,
+    });
+  });
+
+  test("extracts structured error events and status codes, and marks plain text as unparsed", () => {
+    const errorStream = JSON.stringify({
+      type: "error",
+      sessionID: "ses_1",
+      error: {
+        name: "APIError",
+        data: { message: "Balance is insufficient", statusCode: 402 },
+      },
+    });
+    expect(extractOpencodeJsonEvents(errorStream)).toEqual({
+      parsedAnyEvent: true,
+      review: "",
+      actualModel: null,
+      error: "APIError: Balance is insufficient",
+      apiErrorStatus: 402,
+    });
+
+    expect(extractOpencodeJsonEvents("plain text crash\n")).toEqual({
+      parsedAnyEvent: false,
+      review: "",
+      actualModel: null,
+      error: null,
+      apiErrorStatus: null,
+    });
+
+    expect(
+      extractOpencodeJsonEvents(
+        JSON.stringify({ type: "error", error: { data: { statusCode: 503 } } }),
+      ),
+    ).toEqual({
+      parsedAnyEvent: true,
+      review: "",
+      actualModel: null,
+      error: "OpenCode error (HTTP 503)",
+      apiErrorStatus: 503,
+    });
+
+    expect(extractOpencodeJsonEvents(JSON.stringify({ type: "error" }))).toEqual({
+      parsedAnyEvent: true,
+      review: "",
+      actualModel: null,
+      error: "OpenCode reported an error event",
+      apiErrorStatus: null,
+    });
+  });
+});
+
+describe("spawnOpencodeReview", () => {
+  test("accepts a JSON review that ends with a verdict and forwards model/usage/cost metadata", async () => {
+    stubOpencode("## Review\n\n- Minor: `a.ts:1` naming.\n\nVERDICT: MINOR\n", 0, [
+      {
+        type: "step_finish",
+        part: {
+          type: "step-finish",
+          reason: "stop",
+          model: "deepseek/deepseek-v4-pro",
+          cost: 0.015,
+          tokens: { input: 800, output: 120, cache: { read: 400, write: 25 } },
+        },
+      },
+    ]);
+
+    const attempts: { attempt: ReviewAttemptRecord; meta: ReviewAttemptMetadata }[] = [];
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onAttempt: (attempt, meta) => { attempts.push({ attempt, meta }); },
+      }),
+    ).toBe(0);
+    expect(readFileSync(argvPath, "utf8")).toContain("--format json");
+    expect(attempts).toEqual([
+      {
+        attempt: {
+          durationMs: expect.any(Number),
+          outcome: { status: "reviewed", verdict: "MINOR" },
+        },
+        meta: {
+          actualModel: "deepseek/deepseek-v4-pro",
+          usage: {
+            inputTokens: 800,
+            outputTokens: 120,
+            cacheReadTokens: 400,
+            cacheCreationTokens: 25,
+          },
+          costUsd: 0.015,
+        },
+      },
+    ]);
   });
 
   test("wires the effort level into the model's variant, xhigh collapsing onto max", async () => {
@@ -185,16 +363,95 @@ describe("spawnOpencodeReview", () => {
     expect(existsSync(path.join(stubDir, "flaked-once"))).toBe(true);
   });
 
-  test("rejects empty output despite a success exit", async () => {
-    stubOpencode("");
+  test("rejects empty or non-JSON output despite a success exit", async () => {
+    stubOpencodeRaw("");
+    expect(await spawnOpencodeReview("prompt", "high", stubDir, stubEnv)).toBe(1);
 
+    stubOpencodeRaw("plain text without json\nVERDICT: CLEAN\n");
     expect(await spawnOpencodeReview("prompt", "high", stubDir, stubEnv)).toBe(1);
   });
 
-  test("passes through a nonzero exit without second-guessing it", async () => {
-    stubOpencode("Credit balance too low\n", 2);
+  test("fails without retrying when NDJSON emits an error event even on exit 0", async () => {
+    const countPath = path.join(stubDir, "err-count");
+    rmSync(countPath, { force: true });
+    const payload = `${JSON.stringify({
+      type: "error",
+      error: { name: "APIError", data: { message: "Balance is insufficient", statusCode: 402 } },
+    })}\n`;
+    const payloadPath = path.join(stubDir, "err-payload");
+    writeFileSync(payloadPath, payload);
+    const stubPath = path.join(stubDir, "opencode");
+    writeFileSync(
+      stubPath,
+      `#!/bin/sh\ncat > /dev/null\necho x >> ${JSON.stringify(countPath)}\ncat ${JSON.stringify(payloadPath)}\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const outcomes: ReviewOutcome[] = [];
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(1);
+    expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
 
-    expect(await spawnOpencodeReview("prompt", "high", stubDir, stubEnv)).toBe(2);
+    // Status-only error event on exit 0 also fails without retrying and classifies the HTTP status.
+    rmSync(countPath, { force: true });
+    writeFileSync(
+      payloadPath,
+      `${JSON.stringify({ type: "error", error: { data: { statusCode: 503 } } })}\n`,
+    );
+    outcomes.length = 0;
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(1);
+    expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(outcomes).toEqual([{ status: "failed", reason: "service-error" }]);
+
+    // Transient error followed by a recovered complete review with verdict on exit 0 succeeds.
+    const recoveredPayload = [
+      JSON.stringify({ type: "error", error: { name: "TransientError", data: { statusCode: 503 } } }),
+      JSON.stringify({
+        type: "text",
+        part: { id: "prt_ok", type: "text", text: "## Review\n\nRecovered cleanly.\n\nVERDICT: CLEAN\n" },
+      }),
+    ].join("\n") + "\n";
+    stubOpencodeRaw(recoveredPayload, 0);
+    outcomes.length = 0;
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(0);
+    expect(outcomes).toEqual([{ status: "reviewed", verdict: "CLEAN" }]);
+  });
+
+  test("passes through a nonzero plain-text crash and classifies structured JSON errors on nonzero exit", async () => {
+    stubOpencodeRaw("Credit balance too low\n", 2);
+    const outcomes: ReviewOutcome[] = [];
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(2);
+    expect(outcomes).toEqual([{ status: "failed", reason: "quota" }]);
+
+    stubOpencodeRaw(
+      `${JSON.stringify({
+        type: "error",
+        error: { name: "AuthError", data: { message: "Missing API key", statusCode: 401 } },
+      })}\n`,
+      3,
+    );
+    outcomes.length = 0;
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(3);
+    expect(outcomes).toEqual([{ status: "failed", reason: "auth" }]);
   });
 
   test("reports failure when the CLI is missing entirely", async () => {

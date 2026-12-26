@@ -49,16 +49,24 @@ export function nonNegativeNumber(value: unknown): number | undefined {
     : undefined;
 }
 
-/** Normalize CLI token-usage objects across snake_case and camelCase spellings. */
+/** Normalize CLI token-usage objects across snake_case, camelCase, and OpenCode `tokens` spellings. */
 export function parseTokenUsage(raw: unknown): ReviewUsage | undefined {
   if (!isRecord(raw)) return undefined;
-  const inputTokens = nonNegativeInt(raw.input_tokens ?? raw.inputTokens);
-  const outputTokens = nonNegativeInt(raw.output_tokens ?? raw.outputTokens);
+  const cache = isRecord(raw.cache) ? raw.cache : null;
+  const inputTokens = nonNegativeInt(raw.input_tokens ?? raw.inputTokens ?? raw.input);
+  const outputTokens = nonNegativeInt(raw.output_tokens ?? raw.outputTokens ?? raw.output);
   const cacheReadTokens = nonNegativeInt(
-    raw.cache_read_input_tokens ?? raw.cache_read_tokens ?? raw.cached_input_tokens ?? raw.cacheReadTokens,
+    raw.cache_read_input_tokens ??
+      raw.cache_read_tokens ??
+      raw.cached_input_tokens ??
+      raw.cacheReadTokens ??
+      cache?.read,
   );
   const cacheCreationTokens = nonNegativeInt(
-    raw.cache_creation_input_tokens ?? raw.cache_creation_tokens ?? raw.cacheCreationTokens,
+    raw.cache_creation_input_tokens ??
+      raw.cache_creation_tokens ??
+      raw.cacheCreationTokens ??
+      cache?.write,
   );
   if (
     inputTokens === undefined &&

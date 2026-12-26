@@ -36,13 +36,15 @@ describe("resolveOpencodeVariant", () => {
 });
 
 describe("buildOpencodeReviewArgs", () => {
-  test("pins the model with its variant and the review agent on a private server", () => {
+  test("pins the model with its variant, JSON output format, and the review agent on a private server", () => {
     expect(buildOpencodeReviewArgs("max")).toEqual([
       "run",
       "--model",
       "deepseek/deepseek-v4-pro#max",
       "--agent",
       "agent-tool-review",
+      "--format",
+      "json",
       "--standalone",
       "--archived",
     ]);

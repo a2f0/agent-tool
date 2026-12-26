@@ -316,7 +316,7 @@ describe("agent-tool perf", () => {
       });
       await new Promise<void>(resolve => slow.listen(0, "127.0.0.1", resolve));
       const slowPort = (slow.address() as AddressInfo).port;
-      const root = tree({ "index.html": `<script>window.ready = true</script><img src="http://127.0.0.1:${slowPort}/slow.png">` });
+      const root = tree({ "index.html": `<link rel="icon" href="data:,"><script>window.ready = true</script><img src="http://127.0.0.1:${slowPort}/slow.png">` });
       const server = serve(root, 0);
       await new Promise(resolve => server.once("listening", resolve));
       const port = (server.address() as AddressInfo).port;
@@ -355,7 +355,7 @@ describe("agent-tool perf", () => {
   test(
     "prints a measured load's summary, waterfall and CPU tables",
     async () => {
-      const root = tree({ "index.html": '<script src="app.js"></script>', "app.js": "window.ready = true;" });
+      const root = tree({ "index.html": '<link rel="icon" href="data:,"><script src="app.js"></script>', "app.js": "window.ready = true;" });
       const server = serve(root, 0, true);
       await new Promise(resolve => server.once("listening", resolve));
       const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;

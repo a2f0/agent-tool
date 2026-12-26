@@ -16,7 +16,16 @@ import type { PrContext } from "../git/prContext";
 import { installPermissions } from "../permissions/install";
 import { installSkills } from "../skills/install";
 import { bundledSkillFiles } from "../skills/manifest";
-import { reviewDiff, withPinnedReviewInput } from "./pinnedReviewInput";
+import {
+  buildIncrementalSinceReviewDiff,
+  MAX_COMMIT_SUBJECT_CHARS,
+  readCommitSubjects,
+  resolveSinceReviewCommit,
+  reviewDiff,
+  withPinnedReviewInput,
+} from "./pinnedReviewInput";
+import { NO_GENERATED_FILES } from "./generatedFiles";
+import { buildReviewPrompt, CLAUDE_ACCESS_NOTE } from "./reviewPrompt";
 
 const repositories: string[] = [];
 
@@ -432,4 +441,171 @@ describe("withPinnedReviewInput", () => {
       ]);
     });
   }, 30_000);
+
+  test("extracts bounded base..head commit subjects with exact total count when truncated", async () => {
+    const { rootDir, baseCommit } = createRepository();
+    for (let i = 1; i <= 4; i += 1) {
+      writeFileSync(path.join(rootDir, "tracked.txt"), `commit-${i}\n`);
+      git(rootDir, "add", "tracked.txt");
+      git(rootDir, "commit", "--quiet", "-m", `feat: commit ${i}`);
+    }
+    const headCommit = git(rootDir, "rev-parse", "HEAD");
+
+    const bounded = readCommitSubjects(rootDir, baseCommit, headCommit, 3);
+    expect(bounded.total).toBe(5);
+    expect(bounded.subjects).toEqual([
+      "feat: commit 4",
+      "feat: commit 3",
+      "feat: commit 2",
+    ]);
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.totalCommits).toBe(5);
+      expect(input.commitSubjects).toHaveLength(5);
+      expect(input.commitSubjects[0]).toBe("feat: commit 4");
+      expect(input.commitSubjects[4]).toBe("test: reviewed");
+    });
+
+    // Oversized commit subjects are bounded to MAX_COMMIT_SUBJECT_CHARS + "...".
+    const hugeSubject = `feat: ${"x".repeat(MAX_COMMIT_SUBJECT_CHARS + 50)}`;
+    writeFileSync(path.join(rootDir, "tracked.txt"), "huge-subject\n");
+    git(rootDir, "add", "tracked.txt");
+    git(rootDir, "commit", "--quiet", "-m", hugeSubject);
+    const hugeHead = git(rootDir, "rev-parse", "HEAD");
+    const boundedHuge = readCommitSubjects(rootDir, baseCommit, hugeHead, 1);
+    expect(boundedHuge.subjects[0]).toBe(`${hugeSubject.slice(0, MAX_COMMIT_SUBJECT_CHARS)}...`);
+  });
+
+  test("validates --since-review ancestry and builds a hardened incremental diff", async () => {
+    const { rootDir, headCommit: firstReviewHead } = createRepository();
+    // Create a sibling commit not in feature's ancestry.
+    git(rootDir, "switch", "--quiet", "-c", "sibling", "main");
+    writeFileSync(path.join(rootDir, "sibling.txt"), "other\n");
+    git(rootDir, "add", "sibling.txt");
+    git(rootDir, "commit", "--quiet", "-m", "test: sibling");
+    const siblingCommit = git(rootDir, "rev-parse", "HEAD");
+    git(rootDir, "switch", "--quiet", "feature");
+
+    // Add a follow-up repair commit plus a binary asset on feature.
+    writeFileSync(path.join(rootDir, "tracked.txt"), "repaired\n");
+    writeFileSync(path.join(rootDir, "icon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    git(rootDir, "add", ".");
+    git(rootDir, "commit", "--quiet", "-m", "fix: repair finding");
+    const newHead = git(rootDir, "rev-parse", "HEAD");
+
+    expect(() => resolveSinceReviewCommit(rootDir, "not-a-commit", newHead)).toThrow(
+      "could not resolve to a local commit",
+    );
+    expect(() => resolveSinceReviewCommit(rootDir, newHead, newHead)).toThrow(
+      "is equal to HEAD",
+    );
+    expect(() => resolveSinceReviewCommit(rootDir, siblingCommit, newHead)).toThrow(
+      "is not an ancestor of HEAD",
+    );
+
+    await withPinnedReviewInput(
+      rootDir,
+      featureContext,
+      (input) => {
+        expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
+        expect(input.sinceReview?.scope).toBe("all");
+        expect(input.sinceReview?.diff).toContain("-reviewed");
+        expect(input.sinceReview?.diff).toContain("+repaired");
+        expect(input.sinceReview?.diff).toContain('# Binary files: 1 changed');
+        expect(input.sinceReview?.diff).not.toContain("\0");
+        // Full diff still shows base -> repaired.
+        expect(input.diff).toContain("-base");
+        expect(input.diff).toContain("+repaired");
+      },
+      { sinceReview: firstReviewHead },
+    );
+  });
+
+  test("scopes --since-review to PR-touched paths and flags base merges when base was merged after the previous review", async () => {
+    const { rootDir, headCommit: firstReviewHead } = createRepository();
+    // Advance main with an unrelated upstream file after the first review, then merge main into feature.
+    git(rootDir, "switch", "--quiet", "main");
+    writeFileSync(path.join(rootDir, "upstream-only.txt"), "upstream change\n");
+    git(rootDir, "add", "upstream-only.txt");
+    git(rootDir, "commit", "--quiet", "-m", "chore: upstream commit on main");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    // Also make a follow-up edit to the PR's own file.
+    writeFileSync(path.join(rootDir, "tracked.txt"), "after-merge-repair\n");
+    git(rootDir, "add", "tracked.txt");
+    git(rootDir, "commit", "--quiet", "-m", "fix: post-merge repair");
+
+    await withPinnedReviewInput(
+      rootDir,
+      featureContext,
+      (input) => {
+        expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
+        expect(input.sinceReview?.scope).toBe("base-merged-scoped");
+        expect(input.sinceReview?.diff).toContain("+after-merge-repair");
+        // Unrelated upstream file merged from main is excluded from the incremental diff.
+        expect(input.sinceReview?.diff).not.toContain("upstream-only.txt");
+        expect(input.sinceReview?.diff).not.toContain("upstream change");
+      },
+      { sinceReview: firstReviewHead },
+    );
+
+    // Exceeding maxScopedPaths OR encountering a non-UTF-8 path falls back to unscoped base-merged mode.
+    const mainHead = git(rootDir, "rev-parse", "main");
+    const currentHead = git(rootDir, "rev-parse", "HEAD");
+    const overLimit = buildIncrementalSinceReviewDiff(rootDir, mainHead, firstReviewHead, currentHead, 1);
+    expect(overLimit.scope).toBe("base-merged-unscoped");
+    expect(overLimit.diff).toContain("upstream-only.txt");
+    const promptWithUnscoped = buildReviewPrompt({
+      context: featureContext,
+      diff: "+after-merge-repair",
+      reviewInstructions: "",
+      accessNote: CLAUDE_ACCESS_NOTE,
+      repositoryRoot: "/snapshot",
+      generatedFiles: NO_GENERATED_FILES,
+      sinceReview: overLimit,
+    });
+    expect(promptWithUnscoped).toContain("may include merged upstream changes");
+
+    const nonUtf8Commit = plumbingCommit(
+      rootDir,
+      [
+        [Buffer.from("tracked.txt"), "after-merge-repair\n"],
+        [Buffer.from("upstream-only.txt"), "upstream change\n"],
+        [Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74]), "raw\n"],
+      ],
+      currentHead,
+    );
+    const nonUtf8Fallback = buildIncrementalSinceReviewDiff(rootDir, mainHead, firstReviewHead, nonUtf8Commit);
+    expect(nonUtf8Fallback.scope).toBe("base-merged-unscoped");
+    expect(nonUtf8Fallback.diff).toContain("upstream-only.txt");
+  });
+
+  test("summarizes oversized lockfile hunks in reviewDiff while keeping code diffs intact and full lockfile in snapshot", async () => {
+    const { rootDir } = createRepository();
+    const bigLock = [
+      "{",
+      '  "packages": {',
+      ...Array.from(
+        { length: 700 },
+        (_, i) =>
+          `    "pkg-${String(i).padStart(4, "0")}": ["pkg-${String(i).padStart(4, "0")}@1.0.0", "", {}, "sha512-${"a".repeat(60)}"],`,
+      ),
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(path.join(rootDir, "bun.lock"), bigLock);
+    git(rootDir, "add", "bun.lock");
+    git(rootDir, "commit", "--quiet", "-m", "chore: large lockfile");
+
+    await withPinnedReviewInput(rootDir, featureContext, (input) => {
+      expect(input.diff).toContain("+reviewed");
+      expect(input.diff).toContain("diff --git a/bun.lock b/bun.lock");
+      expect(input.diff).toContain("# Lockfile diff summarized");
+      expect(input.diff).toContain("Resolved package changes (700 total: 700 added, 0 removed, 0 updated):");
+      expect(input.diff).toContain("#   ... (600 more package changes omitted)");
+      // Full lockfile stays readable inside the immutable snapshot.
+      expect(readFileSync(path.join(input.snapshotRoot, "bun.lock"), "utf8")).toBe(bigLock);
+    });
+  });
 });

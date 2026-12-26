@@ -69,8 +69,8 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   release plan <package.json> [--github-output] [--allow-private-source]
   release verify <package> <version> <merge-oid> --workflow name [--timeout seconds]
   logs <file> [--max-bytes N] [--tail-lines N]  Bounded local log tail
-  review auto [effort] [--base <local-ref>] [--exclude <r1,r2>] [--ignore-cooldown]  Pick first available non-self reviewer
-  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown]
+  review auto [effort] [--base <local-ref>] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <commit>]  Pick first available non-self reviewer
+  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <commit>]
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
   reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
@@ -287,10 +287,13 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "review" && args[0] === "carry") return carryReviewCommand(root, args.slice(1));
   if (command === "review") {
     const parsed = parseReviewArgs(args);
+    const contextFile = parsed.contextFile === undefined ? undefined : path.resolve(invoked, parsed.contextFile);
     return review(root, parsed.name, parsed.effort, parsed.base, parsed.model, {
       fallback: parsed.fallback,
       exclude: parsed.exclude,
       ignoreCooldown: parsed.ignoreCooldown,
+      contextFile,
+      sinceReview: parsed.sinceReview,
     });
   }
   if (command === "pr") {

@@ -38,8 +38,9 @@ Code that moves through named phases keeps them in one `status`-tagged union
 with a single pure transition function beside it, exported for tests:
 `groupTransition` for run-group reports, `galleryTransition` for the
 gallery's manifest load, `scopeTransition` for the harnesses a permissions
-manifest's installs asked for, and `repoTransition` for space cleanup
-repository outcomes. Events that do not apply return the same state, and
+manifest's installs asked for, `repoTransition` for space cleanup
+repository outcomes, and `transitionBunSection` / `transitionBlockEntry` /
+`pnpmSectionTransition` for lockfile diff parsing. Events that do not apply return the same state, and
 asynchronous work carries a request number so only the current request can
 finish. Persisted and printed shapes keep their field order.
 
