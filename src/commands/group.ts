@@ -106,7 +106,8 @@ export type GroupEvent =
  * ignored: a step starts only from pending, finishes only while running, and
  * nothing but the final source read changes a finished group. A failure while
  * a step runs (its runner could not start) finishes that step as failed with
- * no receipt, so a finished report never shows a step still running. An
+ * no receipt, so a finished report never shows a step still running, and a
+ * `failed` event keeps any earlier error (such as an interruption). An
  * interruption counts only while the group runs: it records its signal as the
  * error (unless one is already recorded), lets the running step finish with its
  * receipt, and keeps the group from passing. A finished group ignores it, so
@@ -170,7 +171,7 @@ function sameSourceState(a: SourceState, b: SourceState): boolean {
   return a.headOid === b.headOid && a.treeOid === b.treeOid && a.branch === b.branch && a.fingerprint === b.fingerprint;
 }
 
-const GROUP_MARKER = /^\s*(?:::(?:group|endgroup)::|##\[(?:group|endgroup)\])/m;
+const GROUP_MARKER = /^[ \t]*(?:::(?:group|endgroup)::|##\[(?:group|endgroup)\])/m;
 
 function emitFailedStepLogs(record: GroupRecord): void {
   const canGroup = isGitHubActions() && !isNestedRun();

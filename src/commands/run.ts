@@ -117,7 +117,9 @@ export async function runCommand(
     record?.(receipt);
     if (!options.quiet) writeSync(1, `${JSON.stringify(receipt)}\n`);
     if (leftover) writeSync(2, `Processes this command started are still running in its process group ${leftover} (\`kill -TERM -${leftover}\`). Stop them, or start long-running processes with \`agent-tool proc start\`.\n`);
-    if (exitCode !== 0 && options.printFailureTail !== false) printLogTail(log, limits, 2);
+    if (exitCode !== 0 && options.printFailureTail !== false) {
+      try { printLogTail(log, limits, 2); } catch {}
+    }
   } finally {
     if (timer) clearTimeout(timer);
     for (const [value, handler] of handlers) process.removeListener(value, handler);

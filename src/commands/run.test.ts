@@ -220,3 +220,18 @@ test("run expands failure logs in CI or nested capture while staying compact loc
   expect(marker.status).toBe(0);
   expect(readFileSync(JSON.parse(marker.stdout).log, "utf8").trim()).toBe("1");
 }, 30_000);
+
+test("a broken stderr pipe during CI log emission does not lose the child exit status", async () => {
+  const child = spawn(process.execPath, [cli, "run", "--", process.execPath, "-e", 'process.stdout.write("Z".repeat(256 * 1024) + "\\n"); process.exit(17);'], {
+    env: cleanEnv({ CI: "true" }),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  child.stdout.on("data", chunk => stdout += chunk);
+  child.stderr.destroy();
+  const code = await new Promise<number | null>(resolve => child.once("close", status => resolve(status)));
+  expect(code).toBe(17);
+  const receipt = JSON.parse(stdout);
+  temporary.push(path.dirname(receipt.log));
+  expect(receipt).toMatchObject({ status: "failed", exitCode: 17 });
+}, 15_000);
