@@ -679,12 +679,12 @@ export type BlockFrame =
       readonly kind: "package";
       readonly name: string;
       readonly version: string | null;
-      readonly inFundingArray: boolean;
       readonly isNodeModules?: boolean;
       readonly pendingSource?: string;
     }
   | { readonly kind: "depContainer" }
-  | { readonly kind: "metadata" };
+  | { readonly kind: "metadata" }
+  | { readonly kind: "fundingArray" };
 
 interface BlockContext {
   readonly frames: readonly BlockFrame[];
@@ -692,8 +692,10 @@ interface BlockContext {
 
 interface HeaderMatch {
   readonly pkg: string | null;
+  readonly rawKey?: string;
   readonly isNodeModules?: boolean;
   readonly containerKind?: "depContainer" | "metadata";
+  readonly openAnonymousObject?: boolean;
   readonly criticalFlag?: string;
   readonly rawFlag?: string;
 }
@@ -703,7 +705,11 @@ interface BlockLockfileSpec {
   readonly matchPackageHeader: (body: string, inFundingArray?: boolean) => HeaderMatch | undefined;
   readonly matchVersion: (body: string) => string | null;
   readonly matchMeta: (body: string) => { readonly detail: string; readonly source?: string } | null;
-  readonly resolveContextFromBlob: (headLines: readonly string[], newStartLine: number) => BlockContext;
+  readonly resolveContextFromBlob?: (headLines: readonly string[], newStartLine: number) => BlockContext;
+  readonly buildHunkContexts?: (
+    blobLines: readonly string[],
+    startLines: readonly number[],
+  ) => Map<number, BlockContext>;
 }
 
 export type BlockEntryState =
@@ -715,13 +721,16 @@ export type BlockEntryEvent =
   | {
       readonly type: "header";
       readonly pkg: string | null;
+      readonly rawKey?: string;
       readonly isNodeModules?: boolean;
       readonly containerKind?: "depContainer" | "metadata";
       readonly stackAware?: boolean;
     }
+  | { readonly type: "openFundingArray" }
+  | { readonly type: "closeFundingArray" }
+  | { readonly type: "openAnonymousObject" }
   | { readonly type: "closeObject" }
   | { readonly type: "version"; readonly version: string }
-  | { readonly type: "fundingArray"; readonly open: boolean }
   | { readonly type: "pendingSource"; readonly source: string };
 
 const BLOCK_ENTRY_NONE: BlockEntryState = { status: "none" };
@@ -761,9 +770,40 @@ export function transitionBlockEntry(
   switch (event.type) {
     case "reset":
       return event.frames.length > 0 ? { status: "active", frames: event.frames } : BLOCK_ENTRY_NONE;
+    case "openFundingArray": {
+      const existing = state.status === "active" ? state.frames : [];
+      const top = existing.length > 0 ? existing[existing.length - 1]! : null;
+      if (top?.kind !== "package") return state;
+      return { status: "active", frames: [...existing, { kind: "fundingArray" }] };
+    }
+    case "closeFundingArray": {
+      if (state.status !== "active" || state.frames.length === 0) return state;
+      const top = state.frames[state.frames.length - 1]!;
+      if (top.kind !== "fundingArray") return state;
+      const nextFrames = state.frames.slice(0, -1);
+      return nextFrames.length > 0 ? { status: "active", frames: nextFrames } : BLOCK_ENTRY_NONE;
+    }
+    case "openAnonymousObject": {
+      const existing = state.status === "active" ? state.frames : [];
+      const top = existing.length > 0 ? existing[existing.length - 1]! : null;
+      if (top?.kind !== "fundingArray") return state;
+      return { status: "active", frames: [...existing, { kind: "metadata" }] };
+    }
     case "header": {
       const existing = state.status === "active" ? state.frames : [];
       const top = existing.length > 0 ? existing[existing.length - 1]! : null;
+      // Directly under a v1/v2 `dependencies` container, EVERY keyed object is a package
+      // (including packages named `os`, `bin`, `man`, `exports`, or `packages`).
+      if (event.stackAware && top?.kind === "depContainer" && event.rawKey && event.rawKey.length > 0) {
+        const pkgName = event.rawKey.replace(/^node_modules\//, "");
+        return {
+          status: "active",
+          frames: [
+            ...existing,
+            { kind: "package", name: pkgName, version: null, isNodeModules: true },
+          ],
+        };
+      }
       if (event.containerKind !== undefined) {
         if (top?.kind === "metadata") {
           return { status: "active", frames: [...existing, { kind: "metadata" }] };
@@ -778,18 +818,14 @@ export function transitionBlockEntry(
         kind: "package",
         name: event.pkg,
         version: null,
-        inFundingArray: false,
-        ...(event.isNodeModules || top?.kind === "depContainer" ? { isNodeModules: true } : {}),
+        ...(event.isNodeModules ? { isNodeModules: true } : {}),
       };
-      if (event.stackAware && top?.kind === "depContainer") {
-        return { status: "active", frames: [...existing, nextFrame] };
-      }
       return { status: "active", frames: [nextFrame] };
     }
     case "closeObject": {
       if (state.status !== "active" || state.frames.length === 0) return BLOCK_ENTRY_NONE;
       const top = state.frames[state.frames.length - 1]!;
-      if (top.kind === "package" && top.inFundingArray) return state;
+      if (top.kind === "fundingArray") return state;
       const nextFrames = state.frames.slice(0, -1);
       return nextFrames.length > 0 ? { status: "active", frames: nextFrames } : BLOCK_ENTRY_NONE;
     }
@@ -798,19 +834,75 @@ export function transitionBlockEntry(
         kind: "package",
         name: frame.name,
         version: event.version,
-        inFundingArray: frame.inFundingArray,
         ...(frame.isNodeModules ? { isNodeModules: true } : {}),
-      }));
-    case "fundingArray":
-      return replaceTopPackageFrame(state, (frame) => ({
-        ...frame,
-        inFundingArray: event.open,
       }));
     case "pendingSource":
       return replaceTopPackageFrame(state, (frame) =>
         frame.version === null ? { ...frame, pendingSource: event.source } : frame,
       );
   }
+}
+
+function advancePackageLockBlobLine(state: BlockEntryState, rawLine: string): BlockEntryState {
+  const line = rawLine.replace(/\r$/, "");
+  if (line.length > MAX_PARSEABLE_LINE_LENGTH) return state;
+  const trimmedEnd = line.trimEnd();
+  if (/^\s*"funding":\s*\[$/.test(trimmedEnd)) {
+    return transitionBlockEntry(state, { type: "openFundingArray" });
+  }
+  const top = topBlockFrame(state);
+  if (top?.kind === "fundingArray" && /^\s*\],?$/.test(trimmedEnd)) {
+    return transitionBlockEntry(state, { type: "closeFundingArray" });
+  }
+  if (/^\s*\},?$/.test(trimmedEnd)) {
+    return transitionBlockEntry(state, { type: "closeObject" });
+  }
+  const header = PACKAGE_LOCK_SPEC.matchPackageHeader(line, top?.kind === "fundingArray");
+  if (header !== undefined) {
+    if (header.openAnonymousObject) {
+      return transitionBlockEntry(state, { type: "openAnonymousObject" });
+    }
+    return transitionBlockEntry(state, {
+      type: "header",
+      pkg: header.pkg,
+      ...(header.rawKey !== undefined ? { rawKey: header.rawKey } : {}),
+      ...(header.isNodeModules ? { isNodeModules: true } : {}),
+      ...(header.containerKind !== undefined ? { containerKind: header.containerKind } : {}),
+      stackAware: true,
+    });
+  }
+  if (top?.kind === "package") {
+    const version = PACKAGE_LOCK_SPEC.matchVersion(line);
+    if (version !== null) return transitionBlockEntry(state, { type: "version", version });
+  }
+  return state;
+}
+
+function buildPackageLockHunkContexts(
+  blobLines: readonly string[],
+  startLines: readonly number[],
+): Map<number, BlockContext> {
+  const contexts = new Map<number, BlockContext>();
+  if (startLines.length === 0) return contexts;
+  const needed = new Set(startLines);
+  let maxStart = 0;
+  for (const s of needed) {
+    if (s > maxStart) maxStart = s;
+  }
+  let state: BlockEntryState = BLOCK_ENTRY_NONE;
+  const limit = Math.min(maxStart - 1, blobLines.length);
+  for (let i = 0; i < limit; i += 1) {
+    const oneBased = i + 1;
+    if (needed.has(oneBased)) {
+      contexts.set(oneBased, { frames: state.status === "active" ? state.frames : [] });
+    }
+    state = advancePackageLockBlobLine(state, blobLines[i]!);
+  }
+  const finalContext: BlockContext = { frames: state.status === "active" ? state.frames : [] };
+  for (const s of needed) {
+    if (!contexts.has(s)) contexts.set(s, finalContext);
+  }
+  return contexts;
 }
 
 function parseBlockLockfileHunks(
@@ -820,6 +912,21 @@ function parseBlockLockfileHunks(
   headLines: readonly string[] | null,
   baseLines: readonly string[] | null,
 ): void {
+  let headContexts: Map<number, BlockContext> | null = null;
+  let baseContexts: Map<number, BlockContext> | null = null;
+  if (spec.buildHunkContexts && (headLines || baseLines)) {
+    const oldStarts: number[] = [];
+    const newStarts: number[] = [];
+    for (const line of hunkLines) {
+      const hm = HUNK_HEADER.exec(line);
+      if (hm) {
+        oldStarts.push(Number.parseInt(hm[1]!, 10));
+        newStarts.push(Number.parseInt(hm[2]!, 10));
+      }
+    }
+    headContexts = headLines ? spec.buildHunkContexts(headLines, newStarts) : null;
+    baseContexts = baseLines ? spec.buildHunkContexts(baseLines, oldStarts) : null;
+  }
   let oldEntry: BlockEntryState = BLOCK_ENTRY_NONE;
   let newEntry: BlockEntryState = BLOCK_ENTRY_NONE;
   for (const line of hunkLines) {
@@ -827,12 +934,16 @@ function parseBlockLockfileHunks(
     if (hunkMatch) {
       const oldStart = Number.parseInt(hunkMatch[1]!, 10);
       const newStart = Number.parseInt(hunkMatch[2]!, 10);
-      const newResolved = headLines
-        ? spec.resolveContextFromBlob(headLines, newStart)
-        : { frames: [] };
-      const oldResolved = baseLines
-        ? spec.resolveContextFromBlob(baseLines, oldStart)
-        : newResolved;
+      const newResolved = headContexts
+        ? headContexts.get(newStart) ?? { frames: [] }
+        : headLines && spec.resolveContextFromBlob
+          ? spec.resolveContextFromBlob(headLines, newStart)
+          : { frames: [] };
+      const oldResolved = baseContexts
+        ? baseContexts.get(oldStart) ?? newResolved
+        : baseLines && spec.resolveContextFromBlob
+          ? spec.resolveContextFromBlob(baseLines, oldStart)
+          : newResolved;
       oldEntry = transitionBlockEntry(oldEntry, { type: "reset", frames: oldResolved.frames });
       newEntry = transitionBlockEntry(newEntry, { type: "reset", frames: newResolved.frames });
       continue;
@@ -849,18 +960,15 @@ function parseBlockLockfileHunks(
     if (spec.kind === "package-lock.json") {
       const trimmedEnd = body.trimEnd();
       if (/^\s*"funding":\s*\[$/.test(trimmedEnd)) {
-        const openEvent: BlockEntryEvent = { type: "fundingArray", open: true };
+        const openEvent: BlockEntryEvent = { type: "openFundingArray" };
         if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, openEvent);
         if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, openEvent);
         continue;
       }
       const oldTop = topBlockFrame(oldEntry);
       const newTop = topBlockFrame(newEntry);
-      const anyFunding =
-        (oldTop?.kind === "package" && oldTop.inFundingArray) ||
-        (newTop?.kind === "package" && newTop.inFundingArray);
-      if (anyFunding && /^\s*\],?$/.test(trimmedEnd)) {
-        const closeEvent: BlockEntryEvent = { type: "fundingArray", open: false };
+      if ((oldTop?.kind === "fundingArray" || newTop?.kind === "fundingArray") && /^\s*\],?$/.test(trimmedEnd)) {
+        const closeEvent: BlockEntryEvent = { type: "closeFundingArray" };
         if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, closeEvent);
         if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, closeEvent);
         continue;
@@ -874,14 +982,21 @@ function parseBlockLockfileHunks(
     }
     const oldTopFrame = topBlockFrame(oldEntry);
     const newTopFrame = topBlockFrame(newEntry);
-    const oldInFunding = oldTopFrame?.kind === "package" && oldTopFrame.inFundingArray;
-    const newInFunding = newTopFrame?.kind === "package" && newTopFrame.inFundingArray;
+    const oldInFunding = oldTopFrame?.kind === "fundingArray";
+    const newInFunding = newTopFrame?.kind === "fundingArray";
     const activeInFunding = prefix === "-" ? oldInFunding : prefix === "+" ? newInFunding : oldInFunding || newInFunding;
     const header = spec.matchPackageHeader(body, activeInFunding);
     if (header !== undefined) {
+      if (header.openAnonymousObject) {
+        const anonEvent: BlockEntryEvent = { type: "openAnonymousObject" };
+        if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, anonEvent);
+        if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, anonEvent);
+        continue;
+      }
       const headerEvent: BlockEntryEvent = {
         type: "header",
         pkg: header.pkg,
+        ...(header.rawKey !== undefined ? { rawKey: header.rawKey } : {}),
         ...(header.isNodeModules ? { isNodeModules: true } : {}),
         ...(header.containerKind !== undefined ? { containerKind: header.containerKind } : {}),
         ...(spec.kind === "package-lock.json" ? { stackAware: true } : {}),
@@ -934,6 +1049,10 @@ function parseBlockLockfileHunks(
     }
     const version = spec.matchVersion(body);
     if (version !== null) {
+      if ((prefix === "-" && oldPkg === null) || (prefix === "+" && newPkg === null)) {
+        recordUnhandledLine(acc, prefix, body, null);
+        continue;
+      }
       const prevOldPending = oldPkgFrame?.pendingSource;
       const prevNewPending = newPkgFrame?.pendingSource;
       const versionEvent: BlockEntryEvent = { type: "version", version };
@@ -989,17 +1108,20 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     const match = /^\s*"([^"]*)":\s*\{$/.exec(trimmedEnd);
     if (match) {
       const key = match[1]!;
-      if (key.length === 0 || key === "packages") return { pkg: null };
-      if (key === "dependencies") return { pkg: null, containerKind: "depContainer" };
-      if (PACKAGE_LOCK_META_KEYS.has(key)) return { pkg: null, containerKind: "metadata" };
+      if (key.length === 0 || key === "packages") return { pkg: null, rawKey: key };
+      if (key === "dependencies") return { pkg: null, rawKey: key, containerKind: "depContainer" };
+      if (PACKAGE_LOCK_META_KEYS.has(key)) return { pkg: null, rawKey: key, containerKind: "metadata" };
       const isNodeModules = /(?:^|\/)node_modules\//.test(key);
       return {
         pkg: key.replace(/^node_modules\//, ""),
+        rawKey: key,
         ...(isNodeModules ? { isNodeModules: true } : {}),
       };
     }
     if (trimmedEnd === "{") return { pkg: null };
-    if (inFundingArray && /^\s+\{$/.test(trimmedEnd)) return undefined;
+    if (inFundingArray && /^\s+\{$/.test(trimmedEnd)) {
+      return { pkg: null, openAnonymousObject: true };
+    }
     // Non-canonical JSON openers (`"node_modules/evil":` on its own line, indented standalone `{`, or non-empty `{ ... }` inline object):
     // reset active package so following fields cannot be misattributed to the previous package, and flag.
     if (/^\s+\{$/.test(trimmedEnd) || /^\s*"[^"]*":$/.test(trimmedEnd) || /^\s*"[^"]*":\s*\{\s*[^}\s]/.test(trimmedEnd)) {
@@ -1019,58 +1141,7 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
       ...(match[1] === "resolved" ? { source: match[2]! } : {}),
     };
   },
-  resolveContextFromBlob(headLines, newStartLine) {
-    // Walk upward tracking `{`/`}` balance (including bare `{` in `"funding": [ { ... } ]`)
-    // to reconstruct the exact stack of unclosed enclosing frames.
-    const unclosed: { readonly key: string; readonly ver: string | null }[] = [];
-    let closedBraces = 0;
-    let pendingVer: string | null = null;
-    for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
-      const line = headLines[i]!.replace(/\r$/, "").trimEnd();
-      if (/^\s*\},?$/.test(line)) {
-        closedBraces += 1;
-        continue;
-      }
-      if (/^\s*\{$/.test(line)) {
-        if (closedBraces > 0) closedBraces -= 1;
-        continue;
-      }
-      if (pendingVer === null && closedBraces === 0) {
-        const vm = /^\s+"version":\s*"([^"]+)",?$/.exec(line);
-        if (vm) pendingVer = vm[1]!;
-      }
-      const pm = /^\s+"([^"]*)":\s*\{$/.exec(line);
-      if (pm) {
-        if (closedBraces > 0) {
-          closedBraces -= 1;
-          continue;
-        }
-        const key = pm[1]!;
-        if (key === "" || key === "packages") break;
-        unclosed.push({ key, ver: pendingVer });
-        pendingVer = null;
-      }
-    }
-    // Replay outer-to-inner through `transitionBlockEntry` so blob context matches hunk parsing identically.
-    let state: BlockEntryState = BLOCK_ENTRY_NONE;
-    for (let i = unclosed.length - 1; i >= 0; i -= 1) {
-      const { key, ver } = unclosed[i]!;
-      if (key === "dependencies") {
-        state = transitionBlockEntry(state, { type: "header", pkg: null, containerKind: "depContainer", stackAware: true });
-      } else if (PACKAGE_LOCK_META_KEYS.has(key)) {
-        state = transitionBlockEntry(state, { type: "header", pkg: null, containerKind: "metadata", stackAware: true });
-      } else {
-        state = transitionBlockEntry(state, {
-          type: "header",
-          pkg: key.replace(/^node_modules\//, ""),
-          ...(/(?:^|\/)node_modules\//.test(key) ? { isNodeModules: true } : {}),
-          stackAware: true,
-        });
-        if (ver !== null) state = transitionBlockEntry(state, { type: "version", version: ver });
-      }
-    }
-    return { frames: state.status === "active" ? state.frames : [] };
-  },
+  buildHunkContexts: buildPackageLockHunkContexts,
 };
 
 /** Resolve the target package name of a Yarn selector, unwrapping `alias@npm:target@range` aliases. */
@@ -1158,7 +1229,7 @@ const YARN_LOCK_SPEC: BlockLockfileSpec = {
         const headerMatch = /^(.+?):\s*(?:#.*)?$/.exec(line);
         const pkg = headerMatch ? parseYarnHeaderSelectors(`${headerMatch[1]!}:`).pkg : null;
         return {
-          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver }] : [],
         };
       }
     }
@@ -1191,7 +1262,7 @@ const CARGO_LOCK_SPEC: BlockLockfileSpec = {
       const trimmed = headLines[i]!.replace(/\r$/, "").trim();
       if (trimmed === "[[package]]") {
         return {
-          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver }] : [],
         };
       }
       if (ver === null) {
@@ -1204,7 +1275,7 @@ const CARGO_LOCK_SPEC: BlockLockfileSpec = {
       }
     }
     return {
-      frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+      frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver }] : [],
     };
   },
 };

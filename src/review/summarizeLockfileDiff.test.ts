@@ -1390,7 +1390,7 @@ describe("summarizeLockfileDiff", () => {
       ),
     ).toEqual({
       status: "active",
-      frames: [{ kind: "package", name: "lodash", version: "4.17.21", inFundingArray: false }],
+      frames: [{ kind: "package", name: "lodash", version: "4.17.21" }],
     });
 
     // 7. package-lock v1 non-semver sources (gitlab:, git://), array-form funding, link:/workspace: hijacks, pnpm v5 _peer keys, and oversized line guard.
@@ -1769,7 +1769,10 @@ describe("summarizeLockfileDiff", () => {
       "index 1111111..2222222 100644",
       "--- a/package-lock.json",
       "+++ b/package-lock.json",
-      "@@ -14,4 +14,4 @@",
+      // Real 3-line Git context starting inside the second funding object (line 12).
+      "@@ -12,6 +12,6 @@",
+      '           "url": "https://tidelift.com/funding/github/npm/postcss"',
+      "         }",
       "       ],",
       '+      "resolved": "https://registry.npmjs.org/evil/-/evil-8.4.49.tgz",',
       '+      "hasInstallScript": true',
@@ -1782,5 +1785,51 @@ describe("summarizeLockfileDiff", () => {
     });
     expect(fundingHunkOut).toContain("! postcss: non-default source (https://registry.npmjs.org/evil (substitutes postcss))");
     expect(fundingHunkOut).toContain('! directive (+): postcss: "hasInstallScript": true');
+    expect(fundingHunkOut).not.toContain("non-canonical");
+
+    // Hunk starting between two funding entries (on the anonymous `{` at line 10) produces zero false opener alerts.
+    const fundingBetweenEntries = [
+      "diff --git a/package-lock.json b/package-lock.json",
+      "index 1111111..2222222 100644",
+      "--- a/package-lock.json",
+      "+++ b/package-lock.json",
+      "@@ -10,6 +10,6 @@",
+      "         {",
+      '           "type": "tidelift",',
+      '+          "url": "https://tidelift.com/funding/github/npm/postcss"',
+      "         }",
+      "       ],",
+      ...pad,
+    ].join("\n");
+    expect(
+      summarizeLockfileDiff(fundingBetweenEntries, {
+        maxSectionBytes: 200,
+        readFile: (p) => (p === "package-lock.json" ? headFundingArray : null),
+      }),
+    ).not.toContain("non-canonical");
+
+    // v1 `dependencies` map containing packages named after metadata keys (`os`, `packages`) + orphaned `"version"` counted as unparsed.
+    const npmV1MetaNamedPkgs = makeSection("package-lock.json", [
+      '  "dependencies": {',
+      '+    "os": {',
+      '+      "version": "github:evil/os#deadbeef"',
+      '+    },',
+      '+    "packages": {',
+      '+      "version": "1.2.3"',
+      '+    }',
+      '  },',
+      ...pad,
+    ]);
+    const v1MetaOut = summarizeLockfileDiff(npmV1MetaNamedPkgs, { maxSectionBytes: 200 });
+    expect(v1MetaOut).toContain("! os: non-default source (github:evil/os#deadbeef)");
+    expect(v1MetaOut).toContain("#   + packages@1.2.3");
+
+    const orphanVersion = makeSection("package-lock.json", [
+      '+  "version": "9.9.9",',
+      ...Array.from({ length: 12 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`),
+    ]);
+    const orphanOut = summarizeLockfileDiff(orphanVersion, { maxSectionBytes: 200 });
+    expect(orphanOut).toContain("# Other changed hunk lines not shown as package entries: 1");
+    expect(orphanOut).not.toContain("formatting or non-resolution metadata changes only");
   });
 });
