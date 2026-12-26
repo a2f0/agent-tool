@@ -313,7 +313,7 @@ test("fetchBase aborts a hung git fetch at its timeout without retrying and clea
   chmodSync(path.join(bin, "ssh"), 0o755);
   Object.assign(process.env, { GIT_SSH_COMMAND: path.join(bin, "ssh"), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
   process.chdir(local);
-  FETCH_BASE_LIMIT.timeoutMs = 300;
+  FETCH_BASE_LIMIT.timeoutMs = 1_000;
   const started = Date.now();
   const error = failure(() => fetchBase(SSH_URL, "refs/heads/main"));
   expect(Date.now() - started).toBeLessThan(5_000);
@@ -378,7 +378,7 @@ if (args[0] === "pr" && args[1] === "view") {
 
   // Hung log download is stopped at its timeout without retrying and explains why in the log.
   rmSync(viewCalls, { force: true });
-  FAILED_JOB_LOG_LIMIT.timeoutMs = 300;
+  FAILED_JOB_LOG_LIMIT.timeoutMs = 1_000;
   save({ hang: true });
   const started = Date.now();
   failed = failedJobLogs({ prNumber: "1", repo: "o/r" }, head);

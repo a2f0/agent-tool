@@ -343,9 +343,12 @@ describe("PR CLI flows ported from a2f0.net", () => {
       expect(behind.stderr).toContain("GitHub still requires an up-to-date branch (OPEN/MERGEABLE/BEHIND)");
 
       // If GitHub transitions from UNSTABLE to CLEAN while checks finish, re-reading after checkSnapshot lets preflight pass.
+      rmSync(path.join(fixture, "pr-views"), { force: true });
       const settledClean = invoke("unstable-then-clean", ["pr", "preflight", head, "production", head]);
       expect(settledClean.status).toBe(0);
       expect(JSON.parse(settledClean.stdout)).toMatchObject({ ok: true, headOid: head });
+      // 1: initial readyPullRequest (UNSTABLE), 2: checkSnapshot after-view, 3: post-check readyPullRequest re-read (CLEAN).
+      expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("3");
     }, 20_000);
   });
 

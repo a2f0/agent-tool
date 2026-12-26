@@ -186,8 +186,8 @@ Global options are `--repo <directory>` and `--config <file>`. User-supplied
 relative file arguments (`--config`, `--body-file`, `--message-file`, `ci gate`
 files, `dependencies check-terraform-plan`, `logs`) resolve against the
 directory where `agent-tool` was invoked before `--repo` or repository-root
-changes (`run-group` plans and `images`/`screenshots` `--out` directories stay
-repository-relative). Effort accepts
+changes (`run-group` plans, `release plan` manifests, and `images`/`screenshots`
+`--out` directories stay repository-relative). Effort accepts
 `low`, `medium`, `high`, `xhigh`, and `max`; the default is `xhigh` for Claude
 and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. `--model <id>`
 overrides `review.<harness>Model` from `agent-tool.json` for that invocation

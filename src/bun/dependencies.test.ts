@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { manifestViolations, parseRequested, registrySpec } from "./dependencies";
+import { pinnedBunEnv } from "./toolchain";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
 const LOCK = JSON.stringify({ lockfileVersion: 1, workspaces: {} });
@@ -284,6 +285,24 @@ test("specs and manifest comparisons", () => {
   expect(manifestViolations("update", before, { ...before, scripts: { postinstall: "x" } }, new Set(["a"]))).toEqual(["package.json fields outside dependency sections changed."]);
   expect(manifestViolations("remove", before, { name: "x", dependencies: { b: "1.0.0" } }, new Set(["a"]))).toEqual([]);
   expect(manifestViolations("add", before, before, new Set(["c"]), "dependencies")).toEqual(["c was not added to dependencies."]);
+});
+
+test("pinnedBunEnv preserves PATH order when Bun already resolves first on PATH, and prepends mise installs", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "bun-env-")); directories.push(root);
+  const firstDir = path.join(root, "nvm");
+  const bunDir = path.join(root, "homebrew");
+  const miseDir = path.join(root, "mise");
+  for (const dir of [firstDir, bunDir, miseDir]) mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(bunDir, "bun"), "#!/bin/sh\nexit 0\n"); chmodSync(path.join(bunDir, "bun"), 0o755);
+  writeFileSync(path.join(miseDir, "bun"), "#!/bin/sh\nexit 0\n"); chmodSync(path.join(miseDir, "bun"), 0o755);
+  const basePath = `${firstDir}${path.delimiter}${bunDir}`;
+  // Ambient PATH already resolves to bunDir/bun: keep firstDir ahead of bunDir.
+  expect(pinnedBunEnv({ path: path.join(bunDir, "bun"), version: "1.5.0", source: "path", pinned: null }, { PATH: basePath }).PATH).toBe(basePath);
+  // A mise install always goes to the front of PATH.
+  expect(pinnedBunEnv({ path: path.join(miseDir, "bun"), version: "1.5.0", source: "mise", pinned: "1.5.0" }, { PATH: basePath }).PATH).toBe(`${miseDir}${path.delimiter}${basePath}`);
+  // If an earlier bun (such as a repo-local shadow) precedes the resolved PATH bun, prepend the resolved bun's dir.
+  writeFileSync(path.join(firstDir, "bun"), "#!/bin/sh\nexit 0\n"); chmodSync(path.join(firstDir, "bun"), 0o755);
+  expect(pinnedBunEnv({ path: path.join(bunDir, "bun"), version: "1.5.0", source: "path", pinned: null }, { PATH: basePath }).PATH).toBe(`${bunDir}${path.delimiter}${basePath}`);
 });
 
 test("with real Bun, a hand-added dependency stops an allowed change, and a covered one proceeds", () => {
