@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -420,6 +421,9 @@ describe("readReviewContextFile", () => {
       "sub/.SECRETS/notes.txt",
       ".env",
       ".env.local",
+      ".env.example",
+      ".env-production",
+      ".env_local",
       "apps/web/.ENV.Production",
       ".envrc",
       "certs/server.pem",
@@ -442,9 +446,10 @@ describe("readReviewContextFile", () => {
     // Gitignore rejections: untracked ignored, ignored directory, tracked-but-ignored (--no-index), and leading-colon path.
     writeFileSync(
       path.join(repo, ".gitignore"),
-      ["ignored.md", "ignored-dir/", "forced-ignored.md", ":colon-ignored.md"].join("\n") + "\n",
+      ["ignored.md", "scratch.md", "ignored-dir/", "forced-ignored.md", ":colon-ignored.md"].join("\n") + "\n",
     );
     writeFileSync(path.join(repo, "ignored.md"), "ignored\n");
+    writeFileSync(path.join(repo, "scratch.md"), "ignored scratch\n");
     mkdirSync(path.join(repo, "ignored-dir"));
     writeFileSync(path.join(repo, "ignored-dir", "notes.md"), "ignored dir\n");
     writeFileSync(path.join(repo, "forced-ignored.md"), "tracked despite gitignore\n");
@@ -456,6 +461,22 @@ describe("readReviewContextFile", () => {
     expect(() => readReviewContextFile("ignored-dir/notes.md", repo, env)).toThrow("gitignored");
     expect(() => readReviewContextFile("forced-ignored.md", repo, env)).toThrow("gitignored");
     expect(() => readReviewContextFile(":colon-ignored.md", repo, env)).toThrow("gitignored");
+
+    // On case-/Unicode-folding filesystems (such as macOS APFS), Unicode aliases
+    // like U+017F (long s) open `.secrets` or `scratch.md`; canonical on-disk
+    // re-validation must still refuse them as secret or gitignored.
+    const foldedSecret = ".\u017fecrets/prod/token";
+    if (existsSync(path.join(repo, foldedSecret))) {
+      expect(() => readReviewContextFile(foldedSecret, repo, env)).toThrow("secret");
+    } else {
+      expect(() => readReviewContextFile(foldedSecret, repo, env)).toThrow("does not exist");
+    }
+    const foldedIgnored = "\u017fcratch.md";
+    if (existsSync(path.join(repo, foldedIgnored))) {
+      expect(() => readReviewContextFile(foldedIgnored, repo, env)).toThrow("gitignored");
+    } else {
+      expect(() => readReviewContextFile(foldedIgnored, repo, env)).toThrow("does not exist");
+    }
 
     // Fail closed when rootDir is not a git repository (standalone or nested inside a git repo) or git is unavailable.
     const nonGitFile = path.join(outside, "plain.md");

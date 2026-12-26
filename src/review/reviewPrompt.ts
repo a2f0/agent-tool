@@ -78,8 +78,6 @@ const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
  */
 const SECRET_EXACT_SEGMENTS = new Set([
   ".secrets",
-  ".env",
-  ".envrc",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
@@ -89,11 +87,32 @@ const SECRET_EXACT_SEGMENTS = new Set([
 /** Case-insensitive filename suffixes for keys/certificates refused in `--context-file`. */
 const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx"] as const;
 
+const realpathNative = realpathSync.native ?? realpathSync;
+
 function isSecretPathSegment(segment: string): boolean {
   const lower = segment.toLowerCase();
   if (SECRET_EXACT_SEGMENTS.has(lower)) return true;
-  if (lower.startsWith(".env.")) return true;
+  // `.env*` covers `.env`, `.env.*` (including templates), `.envrc`, `.env-production`, and `.env_local`.
+  if (lower.startsWith(".env")) return true;
   return SECRET_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+}
+
+function assertAllowedSegments(
+  segments: readonly string[],
+  filePath: string,
+): void {
+  for (const segment of segments) {
+    if (segment.toLowerCase() === ".git") {
+      throw new Error(
+        `Refusing to read repository metadata (.git) as --context-file: '${filePath}'.`,
+      );
+    }
+    if (isSecretPathSegment(segment)) {
+      throw new Error(
+        `Refusing to read potential secret path as --context-file: '${filePath}'.`,
+      );
+    }
+  }
 }
 
 function isWithinRoot(relativePath: string): boolean {
@@ -124,13 +143,12 @@ function resolveContextFileInsideRepo(
   }
   let realRoot: string;
   try {
-    realRoot = realpathSync(rootDir);
+    realRoot = realpathNative(rootDir);
   } catch (error) {
     throw new Error(
       `Failed to resolve repository root '${rootDir}': ${(error as Error).message}`,
     );
   }
-  const resolvedRoot = path.resolve(rootDir);
   const candidate = path.isAbsolute(filePath)
     ? path.resolve(filePath)
     : path.resolve(realRoot, filePath);
@@ -146,17 +164,6 @@ function resolveContextFileInsideRepo(
     return { realRoot, segments, resolvedPath: path.join(realRoot, ...segments) };
   }
 
-  const relFromResolved = path.relative(resolvedRoot, candidate);
-  if (relFromResolved === "") {
-    throw new Error(
-      `Refusing to read non-regular file as --context-file: '${filePath}'.`,
-    );
-  }
-  if (isWithinRoot(relFromResolved)) {
-    const segments = relFromResolved.split(path.sep).filter(Boolean);
-    return { realRoot, segments, resolvedPath: path.join(realRoot, ...segments) };
-  }
-
   const parsed = path.parse(candidate);
   const allParts = candidate
     .slice(parsed.root.length)
@@ -167,7 +174,7 @@ function resolveContextFileInsideRepo(
     prefix = path.join(prefix, allParts[i]!);
     let realPrefix: string;
     try {
-      realPrefix = realpathSync(prefix);
+      realPrefix = realpathNative(prefix);
     } catch {
       break;
     }
@@ -259,18 +266,7 @@ export function readReviewContextFile(
     filePath,
     rootDir,
   );
-  for (const segment of segments) {
-    if (segment.toLowerCase() === ".git") {
-      throw new Error(
-        `Refusing to read repository metadata (.git) as --context-file: '${filePath}'.`,
-      );
-    }
-    if (isSecretPathSegment(segment)) {
-      throw new Error(
-        `Refusing to read potential secret path as --context-file: '${filePath}'.`,
-      );
-    }
-  }
+  assertAllowedSegments(segments, filePath);
   if (
     filePath.endsWith("/") ||
     (path.sep !== "/" && filePath.endsWith(path.sep))
@@ -316,12 +312,39 @@ export function readReviewContextFile(
     }
   }
 
-  assertNotGitignored(realRoot, segments.join("/"), filePath, env);
+  // Re-resolve the canonical on-disk spelling after the symlink walk so
+  // filesystem Unicode case-folding or normalization (such as U+017F on APFS)
+  // cannot bypass `.git`, secret-segment, or `.gitignore` checks.
+  let canonicalPath: string;
+  try {
+    canonicalPath = realpathNative(resolvedPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new Error(`Context file '${filePath}' does not exist.`);
+    }
+    throw error;
+  }
+  const canonicalRel = path.relative(realRoot, canonicalPath);
+  if (!isWithinRoot(canonicalRel)) {
+    throw new Error(
+      `Refusing to read --context-file outside the repository root: '${filePath}'.`,
+    );
+  }
+  const canonicalSegments = canonicalRel.split(path.sep).filter(Boolean);
+  assertAllowedSegments(canonicalSegments, filePath);
+
+  const canonicalPosix = canonicalSegments.join("/");
+  assertNotGitignored(realRoot, canonicalPosix, filePath, env);
+  const requestedPosix = segments.join("/");
+  if (requestedPosix !== canonicalPosix) {
+    assertNotGitignored(realRoot, requestedPosix, filePath, env);
+  }
 
   let fd: number;
   try {
     fd = openSync(
-      resolvedPath,
+      canonicalPath,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
   } catch (error) {
