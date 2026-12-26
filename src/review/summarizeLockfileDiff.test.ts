@@ -1457,5 +1457,89 @@ describe("summarizeLockfileDiff", () => {
     expect(summarizeLockfileDiff(hugeSpacesLine, { maxSectionBytes: 200 })).toContain(
       "! oversized lockfile line (+,",
     );
+
+    // 8. Two-hunk Yarn Berry version bump resolves old-side checksum from base blob (zero false tamper alert).
+    const baseYarnBump = [
+      '"pkg@npm:^1.0.0":',
+      '  version: 1.0.0',
+      '  resolution: "pkg@npm:1.0.0"',
+      '  dependencies:',
+      '    d1: ^1.0.0',
+      '    d2: ^1.0.0',
+      '    d3: ^1.0.0',
+      '    d4: ^1.0.0',
+      '    d5: ^1.0.0',
+      '    d6: ^1.0.0',
+      '    d7: ^1.0.0',
+      '  checksum: old-good-hash',
+      '  languageName: node',
+      "",
+    ].join("\n");
+    const headYarnBump = baseYarnBump
+      .replace("version: 1.0.0", "version: 1.0.1")
+      .replace('"pkg@npm:1.0.0"', '"pkg@npm:1.0.1"')
+      .replace("checksum: old-good-hash", "checksum: new-good-hash");
+    const twoHunkYarnBump = [
+      "diff --git a/yarn.lock b/yarn.lock",
+      "index 1111111..2222222 100644",
+      "--- a/yarn.lock",
+      "+++ b/yarn.lock",
+      "@@ -1,5 +1,5 @@",
+      ' "pkg@npm:^1.0.0":',
+      "-  version: 1.0.0",
+      '-  resolution: "pkg@npm:1.0.0"',
+      "+  version: 1.0.1",
+      '+  resolution: "pkg@npm:1.0.1"',
+      "   dependencies:",
+      "@@ -10,4 +10,4 @@",
+      "     d6: ^1.0.0",
+      "     d7: ^1.0.0",
+      "-  checksum: old-good-hash",
+      "+  checksum: new-good-hash",
+      "   languageName: node",
+      ...pad,
+    ].join("\n");
+    const twoHunkRes = summarizeLockfileDiff(twoHunkYarnBump, {
+      maxSectionBytes: 200,
+      readBaseFile: (p) => (p === "yarn.lock" ? baseYarnBump : null),
+      readFile: (p) => (p === "yarn.lock" ? headYarnBump : null),
+    });
+    expect(twoHunkRes).toContain("#   ~ pkg: 1.0.0 -> 1.0.1");
+    expect(twoHunkRes).not.toContain("source/integrity changed");
+
+    // 9. Dual-range yarn.lock: moving one range default -> workspace or default -> evil while another stays default is still flagged.
+    const yarnDualMove = makeSection("yarn.lock", [
+      ' "lodash@npm:^3.0.0":',
+      "-  version: 3.0.0",
+      '-  resolution: "lodash@npm:3.0.0"',
+      "+  version: 3.0.1",
+      '+  resolution: "lodash@npm:3.0.1"',
+      ' "lodash@npm:^4.0.0":',
+      "-  version: 4.17.20",
+      '-  resolution: "lodash@npm:4.17.20"',
+      "+  version: 4.17.21",
+      '+  resolution: "lodash@workspace:../evil"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnDualMove, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> workspace)",
+    );
+
+    // 10. New pnpm `link:` workspace dep produces zero alert; unquoted YAML `deprecated:` with comma + URL is benign.
+    const pnpmRoutine = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies:",
+      "+      '@acme/shared':",
+      "+        specifier: workspace:*",
+      "+        version: link:../shared",
+      " packages:",
+      "+  uuid@3.4.0:",
+      "+    deprecated: Please upgrade to version 7 or higher, see https://v8.dev/blog/math-random for details.",
+      ...pad,
+    ]);
+    const pnpmRoutineRes = summarizeLockfileDiff(pnpmRoutine, { maxSectionBytes: 200 });
+    expect(pnpmRoutineRes).not.toContain("@acme/shared");
+    expect(pnpmRoutineRes).not.toContain("non-canonical");
   });
 });

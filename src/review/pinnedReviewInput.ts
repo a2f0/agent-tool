@@ -434,8 +434,18 @@ function buildSafeDiff(
   const exact = selectExactBinaryPaths(
     rootDir, revisions, changed, listed, leftBase, emptyTree, rightCommit, removed, added, mainPathspecs,
   );
+  let resolvedLeftBase = leftBase;
+  const resolveLeftCommit = (): string => {
+    if (resolvedLeftBase.length === 0) {
+      resolvedLeftBase = threeDot
+        ? git(rootDir, ["merge-base", leftCommit, rightCommit])
+        : leftCommit;
+    }
+    return resolvedLeftBase;
+  };
   const summarizeOptions = {
     readFile: (filePath: string) => tryReadCommitFile(rootDir, rightCommit, filePath),
+    readBaseFile: (filePath: string) => tryReadCommitFile(rootDir, resolveLeftCommit(), filePath),
   };
   if (!exact) {
     return summarizeLockfileDiff(

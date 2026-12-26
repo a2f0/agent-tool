@@ -33,7 +33,7 @@ export interface LockfileAccumulator {
   unparsedLineCount: number;
 }
 
-export const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+export const HUNK_HEADER = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 export const MAX_NOTABLE_DIRECTIVES = 10;
 export const MAX_SECONDARY_RAW_FLAGS = 20;
 export const MAX_INDIVIDUAL_PER_ORIGIN = 5;
@@ -82,7 +82,7 @@ const NOTABLE_DIRECTIVE_PATTERN =
 
 /** Matches ONLY one complete benign metadata field on the entire line (never a multi-field line). */
 const SINGLE_BENIGN_METADATA_LINE =
-  /^\s*(?:"(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme)":\s*(?:"(?:[^"\\]|\\.)*"|true|false|null|\d+),?|(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme):\s*(?:'[^']*'|"[^"]*"|[^\s,{][^,{]*))$/;
+  /^\s*(?:"(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme)":\s*(?:"(?:[^"\\]|\\.)*"|true|false|null|\d+),?|(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme):\s*(?:'[^']*'|"[^"]*"|[^\s{][^{]*))$/;
 
 /** Detects smuggled/non-canonical resolution, integrity, URL, or JSON-escaped lines inside package entries. */
 const NON_CANONICAL_SECURITY_HINT =
@@ -512,6 +512,7 @@ function parseBunLockHunks(
   hunkLines: readonly string[],
   acc: LockfileAccumulator,
   headLines: readonly string[] | null,
+  baseLines: readonly string[] | null,
 ): void {
   const entryPattern = /^\s*"([^"]+)":\s*(\[\s*"([^"]+)"(.*))$/;
   let oldSection: BunSection = BUN_OTHER_SECTION;
@@ -519,11 +520,12 @@ function parseBunLockHunks(
   for (const line of hunkLines) {
     const hunkMatch = HUNK_HEADER.exec(line);
     if (hunkMatch) {
-      const resolved = headLines
-        ? resolveBunSectionFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
-        : BUN_OTHER_SECTION;
-      oldSection = resolved;
-      newSection = resolved;
+      const oldStart = Number.parseInt(hunkMatch[1]!, 10);
+      const newStart = Number.parseInt(hunkMatch[2]!, 10);
+      const newResolved = headLines ? resolveBunSectionFromBlob(headLines, newStart) : BUN_OTHER_SECTION;
+      const oldResolved = baseLines ? resolveBunSectionFromBlob(baseLines, oldStart) : newResolved;
+      oldSection = oldResolved;
+      newSection = newResolved;
       continue;
     }
     const prefix = line[0];
@@ -677,18 +679,23 @@ function parseBlockLockfileHunks(
   acc: LockfileAccumulator,
   spec: BlockLockfileSpec,
   headLines: readonly string[] | null,
+  baseLines: readonly string[] | null,
 ): void {
   let oldEntry: BlockEntryState = BLOCK_ENTRY_NONE;
   let newEntry: BlockEntryState = BLOCK_ENTRY_NONE;
   for (const line of hunkLines) {
     const hunkMatch = HUNK_HEADER.exec(line);
     if (hunkMatch) {
-      const resolved = headLines
-        ? spec.resolveContextFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
+      const oldStart = Number.parseInt(hunkMatch[1]!, 10);
+      const newStart = Number.parseInt(hunkMatch[2]!, 10);
+      const newResolved = headLines
+        ? spec.resolveContextFromBlob(headLines, newStart)
         : { pkg: null, ver: null };
-      const resetEvent: BlockEntryEvent = { type: "reset", pkg: resolved.pkg, ver: resolved.ver };
-      oldEntry = transitionBlockEntry(oldEntry, resetEvent);
-      newEntry = transitionBlockEntry(newEntry, resetEvent);
+      const oldResolved = baseLines
+        ? spec.resolveContextFromBlob(baseLines, oldStart)
+        : newResolved;
+      oldEntry = transitionBlockEntry(oldEntry, { type: "reset", pkg: oldResolved.pkg, ver: oldResolved.ver });
+      newEntry = transitionBlockEntry(newEntry, { type: "reset", pkg: newResolved.pkg, ver: newResolved.ver });
       continue;
     }
     const prefix = line[0];
@@ -1338,6 +1345,7 @@ function parsePnpmLockHunks(
   hunkLines: readonly string[],
   acc: LockfileAccumulator,
   headLines: readonly string[] | null,
+  baseLines: readonly string[] | null,
 ): void {
   const metaPattern = /^\s{4,}['"]?(?:resolution|integrity|tarball|commit|repo|directory)['"]?\s*:/;
   let oldSection: PnpmSection = PNPM_UNKNOWN_SECTION;
@@ -1345,12 +1353,12 @@ function parsePnpmLockHunks(
   for (const line of hunkLines) {
     const hunkMatch = HUNK_HEADER.exec(line);
     if (hunkMatch) {
-      const resolved = headLines
-        ? resolvePnpmContextFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
-        : PNPM_UNKNOWN_SECTION;
-      const resetEvent: PnpmSectionEvent = { type: "reset", section: resolved };
-      oldSection = pnpmSectionTransition(oldSection, resetEvent);
-      newSection = pnpmSectionTransition(newSection, resetEvent);
+      const oldStart = Number.parseInt(hunkMatch[1]!, 10);
+      const newStart = Number.parseInt(hunkMatch[2]!, 10);
+      const newResolved = headLines ? resolvePnpmContextFromBlob(headLines, newStart) : PNPM_UNKNOWN_SECTION;
+      const oldResolved = baseLines ? resolvePnpmContextFromBlob(baseLines, oldStart) : newResolved;
+      oldSection = pnpmSectionTransition(oldSection, { type: "reset", section: oldResolved });
+      newSection = pnpmSectionTransition(newSection, { type: "reset", section: newResolved });
       continue;
     }
     const prefix = line[0];
@@ -1455,10 +1463,11 @@ export function parseLockfileHunks(
   hunkLines: readonly string[],
   acc: LockfileAccumulator,
   headLines: readonly string[] | null,
+  baseLines: readonly string[] | null = null,
 ): void {
-  if (kind === "bun.lock") parseBunLockHunks(hunkLines, acc, headLines);
-  else if (kind === "package-lock.json") parseBlockLockfileHunks(hunkLines, acc, PACKAGE_LOCK_SPEC, headLines);
-  else if (kind === "pnpm-lock.yaml") parsePnpmLockHunks(hunkLines, acc, headLines);
-  else if (kind === "yarn.lock") parseBlockLockfileHunks(hunkLines, acc, YARN_LOCK_SPEC, headLines);
-  else parseBlockLockfileHunks(hunkLines, acc, CARGO_LOCK_SPEC, headLines);
+  if (kind === "bun.lock") parseBunLockHunks(hunkLines, acc, headLines, baseLines);
+  else if (kind === "package-lock.json") parseBlockLockfileHunks(hunkLines, acc, PACKAGE_LOCK_SPEC, headLines, baseLines);
+  else if (kind === "pnpm-lock.yaml") parsePnpmLockHunks(hunkLines, acc, headLines, baseLines);
+  else if (kind === "yarn.lock") parseBlockLockfileHunks(hunkLines, acc, YARN_LOCK_SPEC, headLines, baseLines);
+  else parseBlockLockfileHunks(hunkLines, acc, CARGO_LOCK_SPEC, headLines, baseLines);
 }

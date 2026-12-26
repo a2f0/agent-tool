@@ -26,6 +26,8 @@ export interface SummarizeLockfileDiffOptions {
   readonly maxListedChanges?: number;
   /** Optional reader for the HEAD version of a lockfile, used to attribute hunk-local metadata and sections. */
   readonly readFile?: (filePath: string) => string | null;
+  /** Optional reader for the base version of a lockfile, used to attribute old-side hunk context on multi-hunk bumps. */
+  readonly readBaseFile?: (filePath: string) => string | null;
 }
 
 function setsEqual(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
@@ -111,10 +113,18 @@ function collectFlaggedChanges(
     const add = acc.addedSources.get(name);
     if (!add || add.size === 0) continue;
     const newOrigins = [...add].filter((origin) => !rem?.has(origin)).sort();
-    const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
-    // Moving a registry package to `workspace` IS flagged as a source change; brand-new workspace deps are routine in monorepos.
+    const removedOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
+    // If another range of the same package stayed on the default registry (`rem.has("default")`),
+    // still recognize a move from default -> workspace/link/non-default rather than dropping or demoting it.
+    const hadDefault = rem?.has("default") ?? false;
+    const oldOrigins =
+      removedOrigins.length > 0 ? removedOrigins : hadDefault ? ["default"] : [];
+    // Moving a registry package to `workspace` or `link:` IS flagged as a source change;
+    // brand-new workspace/link deps (`oldOrigins.length === 0`) are routine in monorepos.
+    const isRoutineLocalOrigin = (origin: string) =>
+      origin === "workspace" || origin.startsWith("link:");
     const newNonDefault = newOrigins.filter(
-      (origin) => origin !== "default" && (origin !== "workspace" || oldOrigins.length > 0),
+      (origin) => origin !== "default" && (!isRoutineLocalOrigin(origin) || oldOrigins.length > 0),
     );
     if (newNonDefault.length === 0) continue;
     const displayName = sanitizeToken(name);
@@ -234,6 +244,7 @@ function parseLockfileChanges(
   kind: LockfileKind,
   hunkLines: readonly string[],
   headLines: readonly string[] | null,
+  baseLines: readonly string[] | null,
 ) {
   const acc: LockfileAccumulator = {
     removed: new Map(),
@@ -247,7 +258,7 @@ function parseLockfileChanges(
     notableDirectives: new Set(),
     unparsedLineCount: 0,
   };
-  parseLockfileHunks(kind, hunkLines, acc, headLines);
+  parseLockfileHunks(kind, hunkLines, acc, headLines, baseLines);
 
   const names = [...new Set([...acc.removed.keys(), ...acc.added.keys()])].sort();
   const added: string[] = [];
@@ -295,6 +306,7 @@ function summarizeSection(
   maxSectionBytes: number,
   maxListedChanges: number,
   readFile?: (filePath: string) => string | null,
+  readBaseFile?: (filePath: string) => string | null,
 ): string | null {
   const hasTrailingNewline = sectionText.endsWith("\n");
   const lines = (hasTrailingNewline ? sectionText.slice(0, -1) : sectionText).split("\n");
@@ -320,11 +332,14 @@ function summarizeSection(
 
   const headText = readFile ? readFile(detected.filePath) : null;
   const headLines = headText !== null ? headText.split("\n") : null;
+  const baseText = readBaseFile ? readBaseFile(detected.filePath) : null;
+  const baseLines = baseText !== null ? baseText.split("\n") : null;
 
   const { critical, secondary, added, updated, removed, unparsedLineCount } = parseLockfileChanges(
     detected.kind,
     hunkLines,
     headLines,
+    baseLines,
   );
   const criticalCap =
     maxListedChanges <= 20
@@ -407,7 +422,13 @@ export function summarizeLockfileDiff(diff: string, options: SummarizeLockfileDi
     const start = starts[i]!;
     const end = i + 1 < starts.length ? starts[i + 1]! : diff.length;
     const section = diff.slice(start, end);
-    const summarized = summarizeSection(section, maxSectionBytes, maxListedChanges, options.readFile);
+    const summarized = summarizeSection(
+      section,
+      maxSectionBytes,
+      maxListedChanges,
+      options.readFile,
+      options.readBaseFile,
+    );
     if (summarized !== null) {
       chunks.push(summarized);
       changed = true;
