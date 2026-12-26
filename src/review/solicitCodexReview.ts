@@ -242,6 +242,7 @@ export async function spawnCodexReview(
       },
       options?.onOutcome,
       options?.onAttempt,
+      options?.writeOutput,
     );
   } finally {
     rmSync(outDir, { recursive: true, force: true });

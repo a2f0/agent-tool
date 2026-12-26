@@ -130,7 +130,8 @@ For repository workflow commands added alongside these interfaces, see
 | `proc start [--label text] [--keep] -- <command> [args...]` | Start a long-running process in its own group, logged privately and recorded for the repository |
 | `proc list` / `proc stop <id...>\|--all [--grace-ms N]` | Show recorded processes with their members and ports; stop them, SIGKILL after the grace period |
 | `teardown [--apply]` | Report what the checkout still runs or holds, and list the agent session's background `-c` shells by pid, age and name, never their arguments (`sessionShells`, never failing or stopped); `--apply` stops recorded processes not started with `--keep` |
-| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables |
+| `review auto [effort] [--base ref] [--exclude r1,r2] [--ignore-cooldown]` | Pick the first available enabled non-self reviewer (per `review.order` and active cooldowns) and fall back across remaining candidates on one pinned raw-file snapshot |
+| `review agy\|claude\|codex\|opencode [effort] [--base ref] [--model id] [--fallback [r1,r2]] [--exclude r1,r2] [--ignore-cooldown]` | Review committed HEAD using a pinned raw-file snapshot; refuses a reviewer the [user configuration](#user-configuration) disables, and with `--fallback` reuses the same snapshot on quota/auth/unavailability/service failures |
 | `review carry <reviewed-head> <new-head> [--base ref]` | Read-only against the repository and GitHub: whether a clean review of the reviewed head still covers a new head that only merged the base and prepared versions; JSON, exit 1 when it does not, and records a non-fatal local `carried` ledger event when `ok: true` |
 | `reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]` | Read-only: list paired review runs and carried counts from the local review ledger without requiring a Git checkout ([reviews](workflows.md#reviews)) |
 | `reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]` | Read-only: summarize review runs by `(reviewer, actualModel, effort)`, blocking rates, failure reasons, duration percentiles, and rounds per branch ([reviews](workflows.md#reviews)) |
@@ -180,7 +181,7 @@ For repository workflow commands added alongside these interfaces, see
 | `deslop --baseline <file> [--apply] [--json]` | Check the [duplication ratchet](#duplication-ratchet): exit 1 when a directory's duplicated lines pass the larger of its entry and the file's threshold, or when the baseline is missing, malformed, or counted by another scanner version, and 2 when the working directory is outside a Git repository or the baseline is not a `.json` file inside it and outside every `.git`; `--apply` records current counts in the file |
 | `state-machines [path...] [--limit N] [--min-score N] [--json]` | Rank tracked source files by signals of implicit state machines in the repository holding the working directory, or each named path's repository; read-only, exit 1 when a repository cannot be listed |
 | `init` / `config show` | Create or inspect data-only project policy |
-| `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
+| `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled`, `reviewers.disabled`, `reviewers.order`, and active `reviewers.cooldowns` from the [user configuration](#user-configuration) and local cooldown state; exit 1 without Git or a compatible enabled reviewer |
 
 Global options are `--repo <directory>` and `--config <file>`. User-supplied
 relative file arguments (`--config`, `--body-file`, `--message-file`, `ci gate`
@@ -208,8 +209,41 @@ HEAD drift or signal interruption), stderr receives a compact JSON receipt
 valid verdict). Valid failure `reason` values are `timeout`, `quota`, `auth`,
 `service-error`, `invalid-request`, `context-limit`, `output-limit`,
 `reviewer-unavailable`, `degenerate-output`, `interrupted`, `head-moved`,
-`reviewer-exit`, and `internal`. The review command does not repair, push, or
-merge; the shipping skills coordinate that work.
+`reviewer-exit`, and `internal`. The review command does not repair, push, or merge; the shipping skills
+coordinate that work.
+
+#### Reviewer fallback and local cooldowns
+
+`review auto` selects candidates from `review.order` followed by remaining
+enabled reviewers in canonical order (`agy`, `claude`, `codex`, `opencode`),
+never including `review.disabled`, `--exclude` entries, or the caller's own
+harness (`detectRequestedBy()`) so reviews stay cross-provider independent.
+`review <primary> --fallback [r1,r2]` always attempts `<primary>` first and
+falls back to explicit `r1,r2` (validated and checked against `review.disabled`
+upfront) or, with bare `--fallback`, the remaining ordered enabled non-self
+reviewers. `--model` is rejected with `review auto` or `--fallback` because
+model IDs are harness-specific.
+
+All fallback attempts run inside a single pinned review snapshot (`baseCommit`,
+`headCommit`, diff, instructions, generated-file list, and read-only tree),
+checking that `HEAD` has not moved before each fallback as well as after.
+Fallback triggers only on `quota`, `auth`, `reviewer-unavailable`, and
+`service-error`, never on `interrupted`, `head-moved`, `invalid-request`,
+`context-limit`, `output-limit`, `degenerate-output`, or `reviewer-exit`. Each
+attempted reviewer records its own `started`/`finished` ledger events and
+stderr `review-receipt`, while stdout carries only the final reviewer's text.
+
+Machine-local cooldowns live in
+`${AGENT_TOOL_COOLDOWNS_FILE:-${XDG_STATE_HOME:-~/.local/state}/agent-tool/cooldowns.json}`
+(relative `AGENT_TOOL_COOLDOWNS_FILE` paths resolve against the invoking
+directory; written atomically with mode `0600` and never inside a Git
+repository). Finishing with `quota` (30m), `auth` (15m), or
+`reviewer-unavailable` (5m) records a cooldown; finishing with `status:
+"reviewed"` clears it. `review auto` and `--fallback` skip cooling-down
+candidates unless `--ignore-cooldown` is passed (explicitly named primary
+reviewers are always attempted); if every eligible `review auto` candidate is
+cooling down, it fails fast listing each reason and expiry. Malformed or
+unreadable cooldown files warn on stderr and degrade safely to empty.
 
 #### Local review ledger
 
@@ -737,17 +771,24 @@ dotfiles checkout. Without the file every reviewer is enabled.
 ```json
 {
   "schemaVersion": 1,
-  "review": { "disabled": ["codex", "opencode"] }
+  "review": {
+    "disabled": ["codex", "opencode"],
+    "order": ["claude", "agy"]
+  }
 }
 ```
 
 `review.disabled` lists reviewers to turn off, from `agy`, `claude`, `codex`,
-and `opencode`. `review` and the legacy `solicit*Review` actions refuse a
+and `opencode`. Optional `review.order` lists distinct preferred reviewers in
+selection order for `review auto` and bare `--fallback` (any enabled reviewers
+not named follow in canonical order, and disabled reviewers are always
+excluded). `review` and the legacy `solicit*Review` actions refuse a
 disabled reviewer before taking a snapshot or starting a process, naming the
-file and the reviewers still enabled. `doctor` lists `reviewers.enabled` and
-`reviewers.disabled`, gives the file's path as `reviewers.userConfig`, and does
-not probe a disabled reviewer's CLI. Remove a name to turn that reviewer back
-on. Unknown settings, unknown or repeated names, `null` values, and other
+file and the reviewers still enabled. `doctor` lists `reviewers.enabled`,
+`reviewers.disabled`, `reviewers.order`, and active non-expired
+`reviewers.cooldowns`, gives the file's path as `reviewers.userConfig`, and
+does not probe a disabled reviewer's CLI. Remove a name to turn that reviewer
+back on. Unknown settings, unknown or repeated names, `null` values, and other
 schema versions fail those commands until the file is fixed, as do a dangling
 link, a file where a directory belongs, and a file agent-tool cannot read, so a
 disabled reviewer never comes back on by accident. The bundled `cross-agent-review` skill chooses only among

@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { doctor } from "./doctor";
+import { recordCooldown } from "./review/cooldowns";
 
 // Stub executables stand in for the real CLIs, so the probe never depends on what is
 // installed and never launches a model.
 let binDir: string;
 let originalPath: string | undefined;
+let originalCooldowns: string | undefined;
 
 /** A CLI that prints `version` for --version and `help` for anything else. */
 function stub(name: string, version: string, help: string): void {
@@ -20,7 +22,9 @@ function stub(name: string, version: string, help: string): void {
 beforeEach(() => {
   binDir = mkdtempSync(join(tmpdir(), "agent-tool-doctor-"));
   originalPath = process.env.PATH;
+  originalCooldowns = process.env.AGENT_TOOL_COOLDOWNS_FILE;
   process.env.PATH = binDir;
+  process.env.AGENT_TOOL_COOLDOWNS_FILE = join(binDir, "cooldowns.json");
   stub("git", "git version 2.50.0", "usage: git");
   stub("agy", "1.5.18", "--input-format --output-format --disable-slash-commands --settings --effort");
   stub("claude", "2.1.0", "--safe-mode --permission-mode --effort --output-format");
@@ -30,6 +34,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env.PATH = originalPath;
+  if (originalCooldowns === undefined) delete process.env.AGENT_TOOL_COOLDOWNS_FILE;
+  else process.env.AGENT_TOOL_COOLDOWNS_FILE = originalCooldowns;
   rmSync(binDir, { recursive: true, force: true });
 });
 
@@ -74,7 +80,13 @@ test("skips reviewers the user config disables and lists which are enabled", () 
   process.env.AGENT_TOOL_USER_CONFIG = userConfig;
   try {
     const report = doctor(binDir);
-    expect(report.reviewers).toEqual({ userConfig, enabled: ["agy", "claude"], disabled: ["codex", "opencode"] });
+    expect(report.reviewers).toEqual({
+      userConfig,
+      enabled: ["agy", "claude"],
+      disabled: ["codex", "opencode"],
+      order: ["agy", "claude"],
+      cooldowns: {},
+    });
     expect(report.tools.map(tool => tool.name)).toEqual(["git", "gh", "agy", "claude"]);
   } finally {
     if (previous === undefined) delete process.env.AGENT_TOOL_USER_CONFIG;
@@ -84,6 +96,46 @@ test("skips reviewers the user config disables and lists which are enabled", () 
 
 test("enables every reviewer without a user config", () => {
   expect(doctor(binDir).reviewers.enabled).toEqual(["agy", "claude", "codex", "opencode"]);
+  expect(doctor(binDir).reviewers.order).toEqual(["agy", "claude", "codex", "opencode"]);
+  expect(doctor(binDir).reviewers.cooldowns).toEqual({});
+});
+
+test("surfaces review.order and active non-expired cooldowns in reviewers", () => {
+  const userConfig = join(binDir, "user-config.json");
+  writeFileSync(
+    userConfig,
+    JSON.stringify({ schemaVersion: 1, review: { disabled: ["codex"], order: ["opencode", "codex", "claude"] } }),
+  );
+  const cooldownsFile = join(binDir, "cooldowns.json");
+  const now = Date.now();
+  const activeEntry = recordCooldown("claude", "quota", { filePath: cooldownsFile, now, ttlMs: 30 * 60 * 1000 });
+  // Write an already-expired cooldown alongside the active one to verify filtering.
+  writeFileSync(
+    cooldownsFile,
+    JSON.stringify({
+      schemaVersion: 1,
+      reviewers: {
+        agy: {
+          reason: "auth",
+          recordedAt: new Date(now - 20 * 60 * 1000).toISOString(),
+          until: new Date(now - 1000).toISOString(),
+        },
+        claude: activeEntry,
+      },
+    }),
+  );
+  const report = doctor(binDir, {
+    ...process.env,
+    AGENT_TOOL_USER_CONFIG: userConfig,
+    AGENT_TOOL_COOLDOWNS_FILE: cooldownsFile,
+  });
+  expect(report.reviewers).toEqual({
+    userConfig,
+    enabled: ["agy", "claude", "opencode"],
+    disabled: ["codex"],
+    order: ["opencode", "claude", "agy"],
+    cooldowns: { claude: activeEntry! },
+  });
 });
 
 test("the doctor command exits 1 unless an enabled reviewer is compatible", () => {

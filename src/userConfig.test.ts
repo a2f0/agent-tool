@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { assertReviewerEnabled, enabledReviewers, loadUserConfig, parseUserConfig, userConfigPath } from "./userConfig";
+import { assertReviewerEnabled, enabledReviewers, loadUserConfig, orderedEnabledReviewers, parseUserConfig, userConfigPath } from "./userConfig";
 
 const directories: string[] = [];
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }); });
@@ -101,7 +101,33 @@ test("accepts an empty review section and rejects malformed settings", () => {
     '{"schemaVersion":1,"review":{"disabled":"codex"}}',
     '{"schemaVersion":1,"review":{"disabled":["gemini"]}}',
     '{"schemaVersion":1,"review":{"disabled":["codex","codex"]}}',
+    '{"schemaVersion":1,"review":{"order":null}}',
+    '{"schemaVersion":1,"review":{"order":"claude"}}',
+    '{"schemaVersion":1,"review":{"order":["gemini"]}}',
+    '{"schemaVersion":1,"review":{"order":["claude","claude"]}}',
   ]) {
     expect(() => parseUserConfig(source, "/c.json")).toThrow("Invalid agent-tool user config /c.json");
   }
+});
+
+test("parses optional review.order and orders enabled reviewers accordingly", () => {
+  const withoutOrder = parseUserConfig('{"schemaVersion":1,"review":{"disabled":["codex"]}}', "/c.json");
+  expect(withoutOrder.review.order).toBeUndefined();
+  expect(orderedEnabledReviewers(withoutOrder)).toEqual(["agy", "claude", "opencode"]);
+
+  const partial = parseUserConfig('{"schemaVersion":1,"review":{"order":["opencode","claude"]}}', "/c.json");
+  expect(partial.review.order).toEqual(["opencode", "claude"]);
+  expect(orderedEnabledReviewers(partial)).toEqual(["opencode", "claude", "agy", "codex"]);
+
+  // Disabled reviewers in review.order are never included in orderedEnabledReviewers.
+  const overlapping = parseUserConfig(
+    '{"schemaVersion":1,"review":{"disabled":["codex","agy"],"order":["codex","opencode","claude","agy"]}}',
+    "/c.json",
+  );
+  expect(overlapping.review.order).toEqual(["codex", "opencode", "claude", "agy"]);
+  expect(orderedEnabledReviewers(overlapping)).toEqual(["opencode", "claude"]);
+
+  const emptyOrder = parseUserConfig('{"schemaVersion":1,"review":{"order":[]}}', "/c.json");
+  expect(emptyOrder.review.order).toEqual([]);
+  expect(orderedEnabledReviewers(emptyOrder)).toEqual(["agy", "claude", "codex", "opencode"]);
 });

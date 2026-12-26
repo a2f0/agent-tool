@@ -83,6 +83,7 @@ function createFixture(options: {
     AGENT_TOOL_REVIEW_BASE_OID: "",
     AGENT_TOOL_REVIEW_BASE_REF: "",
     AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_COOLDOWNS_FILE: path.join(root, "cooldowns.json"),
     // Clear harness markers so tests assert exact requestedBy behavior deterministically.
     ANTIGRAVITY_AGENT: "",
     ANTIGRAVITY_CONVERSATION_ID: "",

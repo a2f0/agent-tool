@@ -14,7 +14,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { parseReviewArgs, review } from "../harnesses";
+import { type Harness, HARNESSES, parseReviewArgs, review } from "../harnesses";
+import { activeCooldowns, loadCooldowns, recordCooldown } from "./cooldowns";
+import type { ReviewFailureReason } from "./failureReason";
+import { readReviewLedger } from "./readLedger";
+import type { ReviewOutcome } from "./runReview";
 
 const cli =
   process.env["AGENT_TOOL_TEST_CLI"] ?? path.resolve(import.meta.dir, "../index.ts");
@@ -26,18 +30,23 @@ afterEach(() => {
   }
 });
 
-function parseReceipt(stderr: string): Record<string, unknown> | null {
+function parseReceipts(stderr: string): Record<string, unknown>[] {
+  const receipts: Record<string, unknown>[] = [];
   for (const line of stderr.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      if (parsed.event === "review-receipt") return parsed;
+      if (parsed.event === "review-receipt") receipts.push(parsed);
     } catch {
       continue;
     }
   }
-  return null;
+  return receipts;
+}
+
+function parseReceipt(stderr: string): Record<string, unknown> | null {
+  return parseReceipts(stderr)[0] ?? null;
 }
 
 function createReviewFixture(config?: Record<string, unknown>) {
@@ -46,8 +55,10 @@ function createReviewFixture(config?: Record<string, unknown>) {
   const repo = path.join(root, "repo");
   const bin = path.join(root, "bin");
   const temp = path.join(root, "tmp");
+  const ledgerDir = path.join(root, "ledger");
+  const cooldownsFile = path.join(root, "cooldowns.json");
   for (const dir of [repo, bin, temp]) mkdirSync(dir);
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     TMPDIR: temp,
     PATH: `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`,
@@ -56,6 +67,18 @@ function createReviewFixture(config?: Record<string, unknown>) {
     AGENT_TOOL_CONFIG: "",
     AGENT_TOOL_REVIEW_BASE_OID: "",
     AGENT_TOOL_REVIEW_BASE_REF: "",
+    AGENT_TOOL_REVIEWS_DIR: ledgerDir,
+    AGENT_TOOL_COOLDOWNS_FILE: cooldownsFile,
+    ANTIGRAVITY_AGENT: "",
+    ANTIGRAVITY_CONVERSATION_ID: "",
+    CLAUDECODE: "",
+    CODEX_THREAD_ID: "",
+    CODEX_SANDBOX: "",
+    OPENCODE: "",
+    HERMES_SESSION_ID: "",
+    HERMES_AGENT: "",
+    OMP_SESSION_ID: "",
+    OMP_AGENT: "",
   };
   const git = (...args: string[]) =>
     execFileSync(
@@ -78,7 +101,7 @@ function createReviewFixture(config?: Record<string, unknown>) {
   git("add", "file.txt");
   git("commit", "-q", "-m", "feat: change");
   const headCommit = git("rev-parse", "HEAD");
-  return { root, repo, bin, temp, env, baseCommit, headCommit, git };
+  return { root, repo, bin, temp, ledgerDir, cooldownsFile, env, baseCommit, headCommit, git };
 }
 
 describe("parseReviewArgs", () => {
@@ -116,6 +139,73 @@ describe("parseReviewArgs", () => {
       ["claude", "--base", "main", "--base", "other"],
       ["codex", "high", "low"],
       ["codex", "--unknown"],
+    ]) {
+      expect(() => parseReviewArgs(bad)).toThrow();
+    }
+  });
+
+  test("parses auto, --fallback, --exclude, and --ignore-cooldown and rejects invalid combinations", () => {
+    expect(parseReviewArgs(["auto", "high", "--base", "main", "--exclude", "codex,opencode", "--ignore-cooldown"])).toEqual({
+      name: "auto",
+      effort: "high",
+      base: "main",
+      model: undefined,
+      exclude: ["codex", "opencode"],
+      ignoreCooldown: true,
+    });
+    expect(parseReviewArgs(["claude", "--fallback"])).toEqual({
+      name: "claude",
+      effort: undefined,
+      base: undefined,
+      model: undefined,
+      fallback: "auto",
+    });
+    // Bare --fallback before effort or another flag does not swallow the effort or flag.
+    expect(parseReviewArgs(["claude", "--fallback", "medium", "--base", "main"])).toEqual({
+      name: "claude",
+      effort: "medium",
+      base: "main",
+      model: undefined,
+      fallback: "auto",
+    });
+    expect(parseReviewArgs(["claude", "--fallback", "--ignore-cooldown"])).toEqual({
+      name: "claude",
+      effort: undefined,
+      base: undefined,
+      model: undefined,
+      fallback: "auto",
+      ignoreCooldown: true,
+    });
+    expect(parseReviewArgs(["claude", "--fallback", "agy,opencode", "--exclude", "codex", "low"])).toEqual({
+      name: "claude",
+      effort: "low",
+      base: undefined,
+      model: undefined,
+      fallback: ["agy", "opencode"],
+      exclude: ["codex"],
+    });
+
+    for (const bad of [
+      ["auto", "--model", "claude-opus-4-6"],
+      ["auto", "--fallback"],
+      ["auto", "--fallback", "claude"],
+      ["claude", "--model", "claude-opus-4-6", "--fallback"],
+      ["claude", "--model", "claude-opus-4-6", "--fallback", "agy"],
+      ["claude", "--fallback", "agy", "--fallback", "codex"],
+      ["claude", "--fallback", ""],
+      ["claude", "--fallback", "gemini"],
+      ["claude", "--fallback", "agy,agy"],
+      ["claude", "--fallback", "agy,"],
+      ["claude", "--fallback", "claude"],
+      ["claude", "--exclude"],
+      ["claude", "--exclude", "--base"],
+      ["claude", "--exclude", ""],
+      ["claude", "--exclude", "gemini"],
+      ["claude", "--exclude", "agy,agy"],
+      ["claude", "--exclude", "agy", "--exclude", "codex"],
+      ["claude", "--exclude", "claude"],
+      ["claude", "--fallback", "agy", "--exclude", "agy"],
+      ["auto", "--ignore-cooldown", "--ignore-cooldown"],
     ]) {
       expect(() => parseReviewArgs(bad)).toThrow();
     }
@@ -389,5 +479,292 @@ describe("review --model validation and stderr review-receipt", () => {
       durationMs: expect.any(Number),
       attempts: 1,
     });
+  }, 60_000);
+});
+
+describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => {
+  function mockHarnesses(
+    behaviors: Partial<
+      Record<
+        Harness["name"],
+        (params: {
+          readonly prompt: string;
+          readonly effort: string;
+          readonly snapshotRoot: string;
+        }) => {
+          readonly code: number;
+          readonly outcome: ReviewOutcome;
+          readonly output: string;
+          readonly after?: () => void;
+        }
+      >
+    >,
+  ): { readonly harnesses: Harness[]; readonly calls: { reviewer: Harness["name"]; snapshotRoot: string; effort: string }[] } {
+    const calls: { reviewer: Harness["name"]; snapshotRoot: string; effort: string }[] = [];
+    const harnesses: Harness[] = HARNESSES.map((base) => ({
+      ...base,
+      review: async (prompt, effort, snapshotRoot, options) => {
+        calls.push({ reviewer: base.name, snapshotRoot, effort });
+        expect(existsSync(snapshotRoot)).toBe(true);
+        const handler = behaviors[base.name];
+        if (!handler) throw new Error(`Unexpected call to ${base.name}`);
+        const res = handler({ prompt, effort, snapshotRoot });
+        options?.onAttempt?.({ durationMs: 5, outcome: res.outcome }, { actualModel: null });
+        options?.writeOutput?.(res.output);
+        options?.onOutcome?.(res.outcome);
+        res.after?.();
+        return res.code;
+      },
+    }));
+    return { harnesses, calls };
+  }
+
+  test("reuses a single materialized snapshot on quota/auth/reviewer-unavailable/service-error and manages cooldowns", async () => {
+    const setup = createReviewFixture();
+    const eligibleReasons = [
+      "quota",
+      "auth",
+      "reviewer-unavailable",
+      "service-error",
+    ] as const;
+    for (const reason of eligibleReasons) {
+      rmSync(setup.cooldownsFile, { force: true });
+      // Pre-seed a cooldown on opencode to prove a successful fallback clears it under --ignore-cooldown.
+      recordCooldown("opencode", "quota", { filePath: setup.cooldownsFile });
+      const { harnesses, calls } = mockHarnesses({
+        claude: () => ({
+          code: 2,
+          outcome: { status: "failed", reason },
+          output: `primary failed with ${reason}\n`,
+        }),
+        opencode: () => ({
+          code: 0,
+          outcome: { status: "reviewed", verdict: "CLEAN" },
+          output: "Fallback review\nVERDICT: CLEAN\n",
+        }),
+      });
+      const code = await review(setup.repo, "claude", undefined, "main", undefined, {
+        fallback: ["opencode"],
+        ignoreCooldown: true,
+        env: setup.env,
+        harnesses,
+      });
+      expect(code).toBe(0);
+      expect(calls.map((c) => c.reviewer)).toEqual(["claude", "opencode"]);
+      // Both reviewers saw the exact same snapshot directory, materialized once and removed after.
+      expect(calls[0]!.snapshotRoot).toBe(calls[1]!.snapshotRoot);
+      expect(existsSync(calls[0]!.snapshotRoot)).toBe(false);
+      // Each harness used its own default effort when effort was omitted.
+      expect(calls[0]!.effort).toBe("xhigh");
+      expect(calls[1]!.effort).toBe("high");
+
+      const active = activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile }));
+      expect(active.opencode).toBeUndefined();
+      if (reason === "service-error") {
+        expect(active.claude).toBeUndefined();
+      } else {
+        expect(active.claude?.reason).toBe(reason);
+      }
+    }
+  }, 30_000);
+
+  test("never falls back on non-eligible failure reasons or HEAD drift before fallback", async () => {
+    const setup = createReviewFixture();
+    const nonFallbackReasons: ReviewFailureReason[] = [
+      "interrupted",
+      "head-moved",
+      "invalid-request",
+      "context-limit",
+      "output-limit",
+      "degenerate-output",
+      "reviewer-exit",
+      "timeout",
+    ];
+    for (const reason of nonFallbackReasons) {
+      rmSync(setup.cooldownsFile, { force: true });
+      const { harnesses, calls } = mockHarnesses({
+        claude: () => ({
+          code: 1,
+          outcome: { status: "failed", reason },
+          output: "",
+        }),
+        agy: () => ({
+          code: 0,
+          outcome: { status: "reviewed", verdict: "CLEAN" },
+          output: "VERDICT: CLEAN\n",
+        }),
+      });
+      const code = await review(setup.repo, "claude", "high", "main", undefined, {
+        fallback: ["agy"],
+        env: setup.env,
+        harnesses,
+      });
+      expect(code).toBe(1);
+      expect(calls.map((c) => c.reviewer)).toEqual(["claude"]);
+      expect(activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile }))).toEqual({});
+    }
+
+    // If HEAD moves during the primary reviewer's quota failure, no fallback runs.
+    const { harnesses: driftHarnesses, calls: driftCalls } = mockHarnesses({
+      claude: () => ({
+        code: 2,
+        outcome: { status: "failed", reason: "quota" },
+        output: "",
+        after: () => {
+          setup.git("commit", "--allow-empty", "-qm", "chore: head drift");
+        },
+      }),
+      agy: () => ({
+        code: 0,
+        outcome: { status: "reviewed", verdict: "CLEAN" },
+        output: "VERDICT: CLEAN\n",
+      }),
+    });
+    await expect(
+      review(setup.repo, "claude", "high", "main", undefined, {
+        fallback: ["agy"],
+        env: setup.env,
+        harnesses: driftHarnesses,
+      }),
+    ).rejects.toThrow("HEAD changed during review");
+    expect(driftCalls.map((c) => c.reviewer)).toEqual(["claude"]);
+  }, 30_000);
+
+  test("CLI end-to-end: single-snapshot fallback, clean stdout, dual ledger/receipts, cooldowns, and review auto", () => {
+    const setup = createReviewFixture();
+    const userConfig = path.join(setup.root, "user-config.json");
+    writeFileSync(
+      userConfig,
+      JSON.stringify({
+        schemaVersion: 1,
+        review: { disabled: ["codex"], order: ["claude", "agy", "opencode"] },
+      }),
+    );
+    const claudeStdin = path.join(setup.root, "claude-stdin.txt");
+    const agyStdin = path.join(setup.root, "agy-stdin.txt");
+    const q = (v: string) => JSON.stringify(v);
+
+    // Claude fails with quota and captures its prompt stdin.
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > ${q(claudeStdin)}\nprintf 'Credit balance too low\\n'\nexit 2\n`,
+      { mode: 0o755 },
+    );
+    // Agy succeeds and captures its stream-json stdin.
+    writeFileSync(
+      path.join(setup.bin, "agy"),
+      `#!/bin/sh\ncat > ${q(agyStdin)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"Agy fallback review\\nVERDICT: MINOR\\n"}}'\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(setup.bin, "opencode"),
+      `#!/bin/sh\ncat > /dev/null\nprintf 'OpenCode fallback review\\nVERDICT: CLEAN\\n'\n`,
+      { mode: 0o755 },
+    );
+    const baseEnv = { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig };
+    const cliRun = (argv: string[], extraEnv: NodeJS.ProcessEnv = {}, cwd = setup.repo) =>
+      spawnSync(process.execPath, [cli, ...argv], {
+        cwd,
+        env: { ...baseEnv, ...extraEnv },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+
+    // 1. Explicit --fallback with a disabled reviewer fails upfront before snapshotting or spawning.
+    const disabledFallback = cliRun(["review", "claude", "--fallback", "codex", "--base", "main"]);
+    expect(disabledFallback.status).toBe(1);
+    expect(disabledFallback.stderr).toContain("Reviewer 'codex' is disabled");
+    expect(existsSync(claudeStdin)).toBe(false);
+    expect(readdirSync(setup.temp)).toEqual([]);
+
+    // 2. Explicit primary + bare --fallback: claude fails (quota) -> falls back to agy on the exact same snapshot.
+    const fallbackRun = cliRun(["review", "claude", "--fallback", "--base", "main"]);
+    expect(fallbackRun.status).toBe(0);
+    // Stdout contains ONLY the winning fallback review, not claude's error output.
+    expect(fallbackRun.stdout).toBe("Agy fallback review\nVERDICT: MINOR\n");
+    expect(fallbackRun.stderr).toContain(
+      "Reviewer 'claude' failed (quota); falling back to 'agy' on the same pinned snapshot.",
+    );
+    const receipts = parseReceipts(fallbackRun.stderr);
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]).toMatchObject({ reviewer: "claude", verdict: null, reason: "quota" });
+    expect(receipts[1]).toMatchObject({ reviewer: "agy", verdict: "MINOR", reason: null });
+
+    // Both reviewers inspected the exact same snapshot directory.
+    const claudePrompt = readFileSync(claudeStdin, "utf8");
+    const agyPrompt = (JSON.parse(readFileSync(agyStdin, "utf8").trim()) as { message: { content: string } }).message.content;
+    const claudeRoot = /^Repository root: (.+)$/m.exec(claudePrompt)?.[1];
+    const agyRoot = /^Repository root: (.+)$/m.exec(agyPrompt)?.[1];
+    expect(claudeRoot).toBeDefined();
+    expect(agyRoot).toBe(claudeRoot);
+    expect(existsSync(claudeRoot!)).toBe(false);
+
+    // Ledger recorded both runs with identical pinned base/head commits.
+    const ledger = readReviewLedger(setup.ledgerDir);
+    expect(ledger.reviews).toHaveLength(2);
+    expect(ledger.reviews.map((r) => `${r.reviewer}:${r.status}`).sort()).toEqual([
+      "agy:reviewed",
+      "claude:failed",
+    ]);
+
+    // Claude is now in active quota cooldown; agy is not.
+    const afterFallbackCooldowns = activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile }));
+    expect(afterFallbackCooldowns.claude?.reason).toBe("quota");
+    expect(afterFallbackCooldowns.agy).toBeUndefined();
+
+    // 3. `review auto` skips cooling-down claude and excludes caller agy -> picks opencode directly!
+    const autoRun = cliRun(["review", "auto", "--base", "main"], { ANTIGRAVITY_AGENT: "1" });
+    expect(autoRun.status).toBe(0);
+    expect(autoRun.stdout).toBe("OpenCode fallback review\nVERDICT: CLEAN\n");
+    expect(autoRun.stderr).toContain("Skipping reviewer 'claude' (cooling down due to quota");
+    expect(parseReceipts(autoRun.stderr)).toHaveLength(1);
+    expect(parseReceipts(autoRun.stderr)[0]).toMatchObject({ reviewer: "opencode", verdict: "CLEAN" });
+
+    // 4. `review auto` when caller is the only remaining enabled non-excluded reviewer fails fast with explicit message.
+    const selfOnly = cliRun(
+      ["review", "auto", "--exclude", "claude,opencode", "--base", "main"],
+      { ANTIGRAVITY_AGENT: "1" },
+    );
+    expect(selfOnly.status).toBe(1);
+    expect(selfOnly.stderr).toContain("No enabled non-self reviewers remain for 'review auto'");
+    expect(selfOnly.stderr).toContain("caller 'agy'");
+
+    // 5. `review auto` when all eligible reviewers are cooling down fails fast listing reasons, expiry, and --ignore-cooldown.
+    recordCooldown("opencode", "auth", { filePath: setup.cooldownsFile });
+    const allCooling = cliRun(["review", "auto", "--base", "main"], { ANTIGRAVITY_AGENT: "1" });
+    expect(allCooling.status).toBe(1);
+    expect(allCooling.stderr).toContain("All eligible reviewers for 'review auto' are in active cooldown");
+    expect(allCooling.stderr).toContain("claude: quota (until ");
+    expect(allCooling.stderr).toContain("opencode: auth (until ");
+    expect(allCooling.stderr).toContain("--ignore-cooldown");
+    expect(parseReceipts(allCooling.stderr)).toEqual([]);
+
+    // 6. `--ignore-cooldown` bypasses cooldowns and clears opencode's cooldown once reviewed.
+    const forcedAuto = cliRun(
+      ["review", "auto", "--ignore-cooldown", "--exclude", "claude", "--base", "main"],
+      { ANTIGRAVITY_AGENT: "1" },
+    );
+    expect(forcedAuto.status).toBe(0);
+    expect(forcedAuto.stdout).toBe("OpenCode fallback review\nVERDICT: CLEAN\n");
+    expect(activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile })).opencode).toBeUndefined();
+
+    // 7. Explicitly naming a cooling-down primary still runs it and clears its cooldown on success,
+    // and relative AGENT_TOOL_COOLDOWNS_FILE resolves against the invoking directory.
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Claude recovered\\nVERDICT: CLEAN\\n"}'\n`,
+      { mode: 0o755 },
+    );
+    const nested = path.join(setup.repo, "nested-cwd");
+    mkdirSync(nested);
+    const relativeCooldown = path.relative(nested, setup.cooldownsFile);
+    const recovered = cliRun(
+      ["review", "claude", "--base", "main"],
+      { AGENT_TOOL_COOLDOWNS_FILE: relativeCooldown },
+      nested,
+    );
+    expect(recovered.status).toBe(0);
+    expect(recovered.stdout).toBe("Claude recovered\nVERDICT: CLEAN\n");
+    expect(activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile })).claude).toBeUndefined();
   }, 60_000);
 });

@@ -69,7 +69,8 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   release plan <package.json> [--github-output] [--allow-private-source]
   release verify <package> <version> <merge-oid> --workflow name [--timeout seconds]
   logs <file> [--max-bytes N] [--tail-lines N]  Bounded local log tail
-  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>]  Refuses a reviewer the user config disables
+  review auto [effort] [--base <local-ref>] [--exclude <r1,r2>] [--ignore-cooldown]  Pick first available non-self reviewer
+  review <agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown]
   review carry <reviewed-head> <new-head> [--base <ref>]  Whether a clean review covers a base-merge and versions-only head
   reviews list [--repo owner/name] [--branch name] [--head oid] [--since ISO-date] [--json]
   reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]
@@ -138,6 +139,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   const invoked = process.cwd();
   if (process.env.AGENT_TOOL_USER_CONFIG) process.env.AGENT_TOOL_USER_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_USER_CONFIG);
   if (process.env.AGENT_TOOL_REVIEWS_DIR?.trim()) process.env.AGENT_TOOL_REVIEWS_DIR = path.resolve(invoked, process.env.AGENT_TOOL_REVIEWS_DIR.trim());
+  if (process.env.AGENT_TOOL_COOLDOWNS_FILE?.trim()) process.env.AGENT_TOOL_COOLDOWNS_FILE = path.resolve(invoked, process.env.AGENT_TOOL_COOLDOWNS_FILE.trim());
   if (process.env.AGENT_TOOL_TELEMETRY_CONFIG?.trim()) process.env.AGENT_TOOL_TELEMETRY_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_TELEMETRY_CONFIG.trim());
   if (process.env.AGENT_TOOL_CONFIG) process.env.AGENT_TOOL_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_CONFIG);
   while (args[0] === "--repo" || args[0] === "--config") {
@@ -285,7 +287,11 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "review" && args[0] === "carry") return carryReviewCommand(root, args.slice(1));
   if (command === "review") {
     const parsed = parseReviewArgs(args);
-    return review(root, parsed.name, parsed.effort, parsed.base, parsed.model);
+    return review(root, parsed.name, parsed.effort, parsed.base, parsed.model, {
+      fallback: parsed.fallback,
+      exclude: parsed.exclude,
+      ignoreCooldown: parsed.ignoreCooldown,
+    });
   }
   if (command === "pr") {
     if (["context", "checks", "cancel-runs", "logs", "preflight", "reviews", "threads"].includes(args[0]!)) return prWorkflowCommand(args, invoked);

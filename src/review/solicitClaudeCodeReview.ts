@@ -304,5 +304,6 @@ export async function spawnClaudeReview(
     },
     options?.onOutcome,
     options?.onAttempt,
+    options?.writeOutput,
   );
 }

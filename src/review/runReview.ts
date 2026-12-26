@@ -54,6 +54,7 @@ export interface ReviewSpawnOptions {
     attempt: ReviewAttemptRecord,
     metadata: ReviewAttemptMetadata,
   ) => void;
+  readonly writeOutput?: (text: string) => void;
 }
 
 /** Structured metadata receipt emitted on stderr after a review finishes. */
@@ -177,6 +178,7 @@ export async function relayReviewWithRetry(
   runAttempt: () => ReviewAttempt | Promise<ReviewAttempt>,
   onOutcome?: (outcome: ReviewOutcome) => void,
   onAttempt?: ReviewSpawnOptions["onAttempt"],
+  writeOutput: (text: string) => void = (text) => writeSync(1, text),
 ): Promise<number> {
   let last: ReviewAttempt = { exitCode: 1, review: "", failureReason: "reviewer-exit" };
   for (let attempt = 1; attempt <= MAX_REVIEW_ATTEMPTS; attempt += 1) {
@@ -190,7 +192,7 @@ export async function relayReviewWithRetry(
         reason: last.failureReason ?? "reviewer-exit",
       };
       if (!last.skippedSpawn) onAttempt?.({ durationMs, outcome }, meta);
-      writeSync(1, last.review);
+      writeOutput(last.review);
       onOutcome?.(outcome);
       return last.exitCode;
     }
@@ -198,7 +200,7 @@ export async function relayReviewWithRetry(
     if (verdict !== null) {
       const outcome: ReviewOutcome = { status: "reviewed", verdict };
       onAttempt?.({ durationMs, outcome }, meta);
-      writeSync(1, last.review);
+      writeOutput(last.review);
       onOutcome?.(outcome);
       return 0;
     }
@@ -212,13 +214,13 @@ export async function relayReviewWithRetry(
     );
     if (currentReviewInterruptSignal() !== null) {
       const interrupted: ReviewOutcome = { status: "failed", reason: "interrupted" };
-      writeSync(1, last.review);
+      writeOutput(last.review);
       onOutcome?.(interrupted);
       return 1;
     }
   }
   const exhausted: ReviewOutcome = { status: "failed", reason: "degenerate-output" };
-  writeSync(1, last.review);
+  writeOutput(last.review);
   onOutcome?.(exhausted);
   return 1;
 }

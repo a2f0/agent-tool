@@ -228,6 +228,7 @@ export async function spawnOpencodeReview(
       },
       options?.onOutcome,
       options?.onAttempt,
+      options?.writeOutput,
     );
   } finally {
     rmSync(outDir, { recursive: true, force: true });
