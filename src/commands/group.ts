@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
-import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, isCi, isGitHubActions, isNestedRun, plainText, printLogTail } from "./output";
+import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, isCi, isGitHubActions, isNestedRun, logTail, plainText, writeAllSync } from "./output";
 import { FORWARDED_SIGNALS, runCommand, type RunReceipt } from "./run";
 import { assert, git, head, oid, option, output } from "../workflows/core";
 import { gitEnvironment } from "../git/environment";
@@ -170,18 +170,31 @@ function sameSourceState(a: SourceState, b: SourceState): boolean {
   return a.headOid === b.headOid && a.treeOid === b.treeOid && a.branch === b.branch && a.fingerprint === b.fingerprint;
 }
 
+const GROUP_MARKER = /^\s*(?:::(?:group|endgroup)::|##\[(?:group|endgroup)\])/m;
+
 function emitFailedStepLogs(record: GroupRecord): void {
-  const wrapInGitHubGroup = isGitHubActions() && !isNestedRun();
+  const canGroup = isGitHubActions() && !isNestedRun();
   for (const step of record.steps) {
     if (step.status !== "failed" || !step.receipt) continue;
     const label = plainText(step.label).replace(/\n/g, " ");
-    if (wrapInGitHubGroup) writeSync(2, `::group::Failed step log: ${label}\n`);
+    let tail: { text: string; bytes: number; truncated: boolean };
     try {
-      printLogTail(step.receipt.log, FULL_FAILURE_LIMITS, 2);
+      tail = logTail(step.receipt.log, FULL_FAILURE_LIMITS);
     } catch (error) {
-      writeSync(2, `Unable to read log for failed step '${label}' (${step.receipt.log}): ${(error as Error).message}\n`);
-    } finally {
-      if (wrapInGitHubGroup) writeSync(2, "::endgroup::\n");
+      try { writeAllSync(2, `Unable to read log for failed step '${label}' (${step.receipt.log}): ${(error as Error).message}\n`); } catch {}
+      continue;
+    }
+    // GitHub Actions does not nest groups; tools such as `bun test` emit their own
+    // group markers under GITHUB_ACTIONS=true, whose first ::endgroup:: would close ours early.
+    const wrap = canGroup && !GROUP_MARKER.test(tail.text);
+    try {
+      if (wrap) writeAllSync(2, `::group::Failed step log: ${label}\n`);
+      writeAllSync(2, `${JSON.stringify({ log: step.receipt.log, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
+      if (tail.text) writeAllSync(2, `${tail.text}\n`);
+      if (wrap) writeAllSync(2, "::endgroup::\n");
+    } catch {
+      // Best-effort: a closed or unwritable stderr must never alter the saved report, exit code, or signal re-raise.
+      return;
     }
   }
 }

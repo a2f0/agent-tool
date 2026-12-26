@@ -6,6 +6,35 @@ export const DEFAULT_LIMITS: OutputLimits = { maxBytes: 4096, tailLines: 40 };
 export const FULL_FAILURE_LIMITS: OutputLimits = { maxBytes: 512 * 1024, tailLines: Infinity };
 export const RUN_NESTED_ENV = "AGENT_TOOL_RUN_NESTED";
 
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+const WRITE_RETRY_MS = 10_000;
+
+/** Write every byte to `fd`, retrying partial writes, EINTR, and transient EAGAIN on non-blocking pipes. */
+export function writeAllSync(fd: number, value: string): void {
+  const buffer = Buffer.from(value, "utf8");
+  let offset = 0;
+  let retryDeadline = 0;
+  while (offset < buffer.length) {
+    try {
+      const written = writeSync(fd, buffer, offset, buffer.length - offset);
+      if (written === 0) break;
+      offset += written;
+      retryDeadline = 0;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EINTR") continue;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+        const now = performance.now();
+        retryDeadline ||= now + WRITE_RETRY_MS;
+        if (now >= retryDeadline) throw error;
+        Atomics.wait(sleepBuffer, 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function isTruthyEnv(value: string | undefined): boolean {
   if (!value) return false;
   const normalized = value.trim().toLowerCase();
@@ -69,8 +98,8 @@ export function logTail(file: string, limits: OutputLimits): { text: string; byt
 
 export function printLogTail(file: string, limits: OutputLimits, fd = 1): void {
   const tail = logTail(file, limits);
-  writeSync(fd, `${JSON.stringify({ log: file, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
-  if (tail.text) writeSync(fd, `${tail.text}\n`);
+  writeAllSync(fd, `${JSON.stringify({ log: file, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
+  if (tail.text) writeAllSync(fd, `${tail.text}\n`);
 }
 
 export function inspectLog(args: string[]): number {

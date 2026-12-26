@@ -268,6 +268,37 @@ test("a failing step that leaves untracked or modified files preserves its exit 
       expect(passRecord.steps.map((step: { status: string }) => step.status)).toEqual(["passed", "pending"]);
       expect(passRecord.error).toBe("Source state changed during validation; results do not establish the current checkout.");
     } finally { cleanupStepLogs(passRecord); }
+
+    // A failing step whose source state then cannot be read (e.g., dirties a submodule) still preserves its exit code and receipt.
+    const subSource = mkdtempSync(path.join(tmpdir(), "group-sub-"));
+    try {
+      const git = (cwd: string, args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, env });
+      writeFileSync(path.join(root, "tracked.txt"), "initial\n");
+      git(subSource, ["init", "-q", "-b", "main"]);
+      writeFileSync(path.join(subSource, "file.txt"), "clean\n");
+      git(subSource, ["add", "."]);
+      git(subSource, ["commit", "-qm", "chore: sub"]);
+      git(root, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSource, "sub"]);
+      git(root, ["commit", "-qm", "chore: add submodule"]);
+      writeFileSync(plan, JSON.stringify({
+        label: "verify",
+        steps: [
+          { label: "dirty-sub", command: [process.execPath, "-e", 'require("node:fs").writeFileSync("sub/file.txt", "dirty\\n"); console.error("fail-before-sub"); process.exit(23);'] },
+          { label: "build", command: ["true"] },
+        ],
+      }));
+      const unreadable = spawnSync(process.execPath, [cli, "run-group", plan], { cwd: root, env, encoding: "utf8", timeout: 15_000 });
+      expect(unreadable.status).toBe(23);
+      const unreadableRecord = JSON.parse(unreadable.stdout);
+      try {
+        expect(unreadableRecord.status).toBe("failed");
+        expect(unreadableRecord.after).toBeNull();
+        expect(unreadableRecord.steps.map((step: { status: string }) => step.status)).toEqual(["failed", "pending"]);
+        expect(unreadableRecord.steps[0].receipt).toMatchObject({ status: "failed", label: "dirty-sub", exitCode: 23 });
+        expect(unreadableRecord.error).toBe("Step 'dirty-sub' failed (exit 23); unable to read source state: Dirty submodules cannot be fingerprinted; validate from a clean submodule state.");
+        expect(unreadable.stderr).toContain("fail-before-sub");
+      } finally { cleanupStepLogs(unreadableRecord); }
+    } finally { rmSync(subSource, { recursive: true, force: true }); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
@@ -381,8 +412,48 @@ test("run-group preserves failing logs in CI, wraps in GitHub Actions groups, an
       expect(runaway.stderr).toContain("TAIL_MARKER");
       expect(Buffer.byteLength(runaway.stderr)).toBeLessThanOrEqual(FULL_FAILURE_LIMITS.maxBytes + 1024);
     } finally { cleanupStepLogs(runawayRecord); }
+
+    // A step whose own output already carries GitHub Actions group markers (like `bun test`) skips the outer ::group:: wrapper.
+    writeFileSync(plan, JSON.stringify({
+      label: "verify",
+      steps: [{ label: "bun-tests", command: [process.execPath, "-e", 'console.log("::group::suite.test.ts\\n(fail) broken\\n::endgroup::"); process.exit(4);'] }],
+    }));
+    const ownGroups = spawnSync(process.execPath, [cli, "run-group", plan], { cwd: root, env: cleanRunEnv({ CI: "true", GITHUB_ACTIONS: "true" }), encoding: "utf8", timeout: 15_000 });
+    expect(ownGroups.status).toBe(4);
+    const ownGroupsRecord = JSON.parse(ownGroups.stdout);
+    try {
+      expect(ownGroups.stderr).not.toContain("::group::Failed step log:");
+      expect(ownGroups.stderr).toContain("::group::suite.test.ts");
+      expect(ownGroups.stderr).toContain("(fail) broken");
+      expect(ownGroups.stderr.match(/::group::/g)?.length).toBe(1);
+      expect(ownGroups.stderr.match(/::endgroup::/g)?.length).toBe(1);
+    } finally { cleanupStepLogs(ownGroupsRecord); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 40_000);
+
+test("a broken stderr pipe during CI log emission does not change the saved report or exit code", async () => {
+  const { root } = initRepo();
+  try {
+    const plan = path.join(root, ".git", "plan.json");
+    writeFileSync(plan, JSON.stringify({
+      label: "verify",
+      steps: [{ label: "big-fail", command: [process.execPath, "-e", 'process.stdout.write("Z".repeat(256 * 1024) + "\\n"); process.exit(17);'] }],
+    }));
+    const child = spawn(process.execPath, [cli, "run-group", plan], { cwd: root, env: cleanRunEnv({ CI: "true" }), stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    child.stdout.on("data", chunk => stdout += chunk);
+    // Close our read end of stderr immediately so the 256 KiB CI log write hits EPIPE.
+    child.stderr.destroy();
+    const code = await new Promise<number | null>(resolve => child.once("close", status => resolve(status)));
+    expect(code).toBe(17);
+    const record = JSON.parse(stdout);
+    try {
+      expect(record.status).toBe("failed");
+      expect(record.steps[0].receipt.exitCode).toBe(17);
+      expect(JSON.parse(readFileSync(record.report, "utf8")).status).toBe("failed");
+    } finally { cleanupStepLogs(record); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 20_000);
 
 test("nested run and run-group failures propagate sanitized inner logs without corrupting outer GitHub Actions groups", () => {
   const { root } = initRepo();
