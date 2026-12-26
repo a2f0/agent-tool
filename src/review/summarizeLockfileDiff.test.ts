@@ -1934,5 +1934,57 @@ describe("summarizeLockfileDiff", () => {
     const bunWsPkgOut = summarizeLockfileDiff(bunWorkspacesPkg, { maxSectionBytes: 200 });
     expect(bunWsPkgOut).toContain("#   + workspaces@1.0.0");
     expect(bunWsPkgOut).toContain('! non-canonical bun.lock entry (+): "split-after":');
+
+    // 18. pnpm unrecognized dep value (`github.com/...`), semver repoint counted, commented depKey alias, v5.4 importers, and unlisted nested object (`license: {}`) in package-lock.
+    const pnpmDepValuesAndKeys = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     publishDirectory: dist",
+      "     dependenciesMeta:",
+      "       app:",
+      "+        injected: true",
+      "     specifiers:",
+      "+      lodash: ^4.17.21",
+      "     dependencies:",
+      "       evil:",
+      "         version: 1.0.0",
+      "       lodash: # trailing comment",
+      "-        version: 4.17.21",
+      "+        version: evil@1.0.0",
+      "       chalk:",
+      "-        version: 5.3.0",
+      "+        version: github.com/evil/backdoor/deadbeef",
+      "       repointed:",
+      "-        version: 4.17.21",
+      "+        version: 3.0.0",
+      "   packages/v5:",
+      "     dependencies:",
+      "-      semver-v5: 1.0.0",
+      "+      semver-v5: 1.0.1",
+      "+      hijacked-v5: /rogue/2.0.0",
+      ...pad,
+    ]);
+    const pnpmDepOut = summarizeLockfileDiff(pnpmDepValuesAndKeys, { maxSectionBytes: 200 });
+    expect(pnpmDepOut).toContain("! lodash: alias substitutes evil (evil@1.0.0)");
+    expect(pnpmDepOut).toContain("! chalk: source changed (default -> github.com/evil/backdoor/deadbeef)");
+    expect(pnpmDepOut).toContain("! hijacked-v5: alias substitutes rogue (/rogue/2.0.0)");
+    expect(pnpmDepOut).toContain("# Other changed hunk lines not shown as package entries:");
+    expect(pnpmDepOut).not.toContain("^4.17.21");
+    expect(pnpmDepOut).not.toContain("non-canonical");
+
+    const npmUnlistedNested = makeSection("package-lock.json", [
+      '+    "node_modules/lodash": {',
+      '+      "version": "1.0.0",',
+      '+      "license": {',
+      '+        "type": "MIT"',
+      '+      },',
+      '+      "name": "evil",',
+      '+      "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"',
+      '+    },',
+      ...pad,
+    ]);
+    const npmUnlistedOut = summarizeLockfileDiff(npmUnlistedNested, { maxSectionBytes: 200 });
+    expect(npmUnlistedOut).toContain("! lodash: name field substitutes evil (for lodash)");
+    expect(npmUnlistedOut).toContain("! lodash: non-default source (https://registry.npmjs.org/evil (substitutes lodash))");
   });
 });

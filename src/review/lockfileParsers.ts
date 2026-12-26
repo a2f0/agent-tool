@@ -825,7 +825,7 @@ export function transitionBlockEntry(
         return { status: "active", frames: [...existing, { kind: event.containerKind }] };
       }
       if (event.pkg === null) return BLOCK_ENTRY_NONE;
-      if (event.stackAware && top?.kind === "metadata" && !event.isNodeModules) {
+      if (event.stackAware && (top?.kind === "metadata" || top?.kind === "package") && !event.isNodeModules) {
         return { status: "active", frames: [...existing, { kind: "metadata" }] };
       }
       const nextFrame: Extract<BlockFrame, { readonly kind: "package" }> = {
@@ -1519,7 +1519,7 @@ export interface PnpmPkgRef {
 
 export type PnpmSection =
   | { readonly status: "packages"; readonly pkg: PnpmPkgRef | null }
-  | { readonly status: "importers"; readonly depKey: string | null }
+  | { readonly status: "importers"; readonly depKey: string | null; readonly inSpecifiers?: boolean }
   | { readonly status: "topDeps"; readonly depKey: string | null }
   | { readonly status: "directive"; readonly name: string }
   | { readonly status: "metadata" }
@@ -1555,6 +1555,14 @@ function pnpmSectionFromHeader(
   return { section: PNPM_UNKNOWN_SECTION, recognized: false };
 }
 
+function matchPnpmDepKeyLine(body: string, status: "importers" | "topDeps"): string | null {
+  const match =
+    status === "importers"
+      ? /^ {6}(?:'([^']+)'|"([^"]+)"|([^'":\s#]+)):\s*(?:#.*)?$/.exec(body)
+      : /^ {2}(?:'([^']+)'|"([^"]+)"|([^'":\s#]+)):\s*(?:#.*)?$/.exec(body);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+}
+
 export function pnpmSectionTransition(
   section: PnpmSection,
   event: PnpmSectionEvent,
@@ -1568,11 +1576,23 @@ export function pnpmSectionTransition(
       return PNPM_UNKNOWN_SECTION;
     case "depKeyLine": {
       if (section.status === "importers") {
-        const dm = /^ {6}['"]?([^'":\s]+)['"]?:\s*$/.exec(event.body);
-        if (dm && !PNPM_META_KEYS.has(dm[1]!)) return { status: "importers", depKey: dm[1]! };
+        const key = matchPnpmDepKeyLine(event.body, "importers");
+        if (key !== null) {
+          return {
+            status: "importers",
+            depKey: key,
+            ...(section.inSpecifiers ? { inSpecifiers: true } : {}),
+          };
+        }
+        if (/^ {4}specifiers:\s*(?:#.*)?$/.test(event.body)) {
+          return { status: "importers", depKey: null, inSpecifiers: true };
+        }
+        if (/^ {2,4}\S/.test(event.body) && !event.body.trimStart().startsWith("#")) {
+          return { status: "importers", depKey: null };
+        }
       } else if (section.status === "topDeps") {
-        const tm = /^ {2}['"]?([^'":\s]+)['"]?:\s*$/.exec(event.body);
-        if (tm && !PNPM_META_KEYS.has(tm[1]!)) return { status: "topDeps", depKey: tm[1]! };
+        const key = matchPnpmDepKeyLine(event.body, "topDeps");
+        if (key !== null) return { status: "topDeps", depKey: key };
       }
       return section;
     }
@@ -1640,47 +1660,69 @@ function buildPnpmHunkContexts(
   return contexts;
 }
 
-function flagPnpmAlias(acc: LockfileAccumulator, depName: string | null, rawValue: string): void {
+function flagPnpmAlias(acc: LockfileAccumulator, depName: string | null, rawValue: string): boolean {
   const target = extractPnpmAliasTarget(rawValue);
   if (target !== null && target !== depName) {
     const dep = depName ? sanitizeToken(depName) : UNKNOWN_PACKAGE;
     acc.criticalFlags.add(
       `! ${dep}: alias substitutes ${sanitizeToken(target)} (${sanitizeToken(rawValue)})`,
     );
+    return true;
   }
+  return false;
 }
 
+/**
+ * Record source origins for pnpm dependency `version` values.
+ * Returns `true` when a non-default source was recorded, or `false` for plain semver
+ * so semver repoints remain visible in `unparsedLineCount`.
+ */
 function recordPnpmDepValueSource(
   acc: LockfileAccumulator,
   prefix: "-" | "+",
   depName: string | null,
   rawValue: string,
-): void {
+): boolean {
   const cleaned = rawValue.trim().replace(/^['"]|['"]$/g, "").trim();
-  const core = stripTrailingPeerSuffix(cleaned).trim();
-  if (core.length === 0) return;
+  const withoutPeers = stripTrailingPeerSuffix(cleaned).trim();
+  if (withoutPeers.length === 0) return false;
+  const underscore = withoutPeers.indexOf("_");
+  const semverCandidate = underscore > 0 ? withoutPeers.slice(0, underscore) : withoutPeers;
   const target = prefix === "-" ? acc.removedSources : acc.addedSources;
-  if (CLEAN_SEMVER_VERSION.test(core)) {
+  if (CLEAN_SEMVER_VERSION.test(semverCandidate)) {
     addToMapSet(target, depName ? depName.trim() : UNKNOWN_PACKAGE, "default");
-    return;
+    return false;
   }
-  if (/^(?:link:|file:|workspace:|https?:\/\/|git\+)/i.test(core) || core.includes("\\")) {
-    recordSource(target, depName, core, "pnpm-lock.yaml", true);
+  // Self-addressed pnpm v5/v6 key (`/lodash@4.17.21` or `lodash@4.17.21`) whose version is clean semver.
+  const aliasTarget = extractPnpmAliasTarget(withoutPeers);
+  if (aliasTarget !== null) {
+    if (aliasTarget !== depName) return true;
+    const stripped = withoutPeers.replace(/^npm:/, "").replace(/^\//, "");
+    const verPart = stripped.slice(aliasTarget.length + 1);
+    const verCore = verPart.indexOf("_") > 0 ? verPart.slice(0, verPart.indexOf("_")) : verPart;
+    if (CLEAN_SEMVER_VERSION.test(verCore)) {
+      addToMapSet(target, depName ? depName.trim() : UNKNOWN_PACKAGE, "default");
+      return false;
+    }
   }
+  // Fail closed on every unrecognized value (e.g. `github.com/evil/repo/sha`, `link:`, `file:`, `workspace:`, URLs, escapes).
+  recordSource(target, depName, withoutPeers, "pnpm-lock.yaml", true);
+  return true;
 }
 
 function isCanonicalPnpmDepSectionLine(body: string, status: "importers" | "topDeps"): boolean {
   const trimmed = body.trim();
   if (trimmed.length === 0 || trimmed.startsWith("#") || BENIGN_DELIMITER_LINE.test(body)) return true;
+  if (matchPnpmDepKeyLine(body, status) !== null) return true;
   if (status === "importers") {
     return (
       /^ {2}[^#\s][^:{]*:\s*(?:\{\}\s*)?(?:#.*)?$/.test(body) ||
-      /^ {4}(?:dependencies|devDependencies|optionalDependencies|peerDependencies|peerDependenciesMeta|publishDirectory):\s*(?:\{\}\s*)?(?:#.*)?$/.test(body) ||
-      /^ {6}['"]?[^'":\s]+['"]?:\s*(?:#.*)?$/.test(body) ||
-      /^ {8}(?:optional|publishDirectory):\s*\S/.test(body)
+      /^ {4}(?:dependencies|devDependencies|optionalDependencies|peerDependencies|peerDependenciesMeta|dependenciesMeta|specifiers):\s*(?:\{\}\s*)?(?:#.*)?$/.test(body) ||
+      /^ {4}publishDirectory:\s*\S/.test(body) ||
+      /^ {8}(?:optional|injected|publishDirectory):\s*\S/.test(body)
     );
   }
-  return /^ {2}['"]?[^'":\s]+['"]?:\s*(?:#.*)?$/.test(body);
+  return false;
 }
 
 function checkPnpmDepLine(
@@ -1702,9 +1744,22 @@ function checkPnpmDepLine(
   if (section.status === "importers") {
     const iv = /^ {8}['"]?(version|specifier)['"]?\s*:\s*(.+?)\s*$/.exec(body);
     if (iv) {
-      if (prefix === "+") flagPnpmAlias(acc, section.depKey, iv[2]!);
-      if (iv[1] === "version") recordPnpmDepValueSource(acc, prefix, section.depKey, iv[2]!);
-      return true;
+      const aliased = prefix === "+" ? flagPnpmAlias(acc, section.depKey, iv[2]!) : false;
+      if (iv[1] === "version") {
+        const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, section.depKey, iv[2]!);
+        return aliased || recordedNonDefault;
+      }
+      return aliased;
+    }
+    if (matchPnpmDepKeyLine(body, "importers") === null) {
+      const v5Imp = /^ {6}['"]?([^'":\s]+)['"]?:\s*(\S.*)$/.exec(body);
+      if (v5Imp && !v5Imp[2]!.startsWith("#")) {
+        const aliased = prefix === "+" ? flagPnpmAlias(acc, v5Imp[1]!, v5Imp[2]!) : false;
+        const recordedNonDefault = section.inSpecifiers
+          ? false
+          : recordPnpmDepValueSource(acc, prefix, v5Imp[1]!, v5Imp[2]!);
+        return aliased || recordedNonDefault;
+      }
     }
     if (prefix === "+" && !isCanonicalPnpmDepSectionLine(body, "importers")) {
       acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
@@ -1715,15 +1770,20 @@ function checkPnpmDepLine(
   if (section.status === "topDeps") {
     const v6 = /^ {4}['"]?(version|specifier)['"]?\s*:\s*(.+?)\s*$/.exec(body);
     if (v6) {
-      if (prefix === "+") flagPnpmAlias(acc, section.depKey, v6[2]!);
-      if (v6[1] === "version") recordPnpmDepValueSource(acc, prefix, section.depKey, v6[2]!);
-      return true;
+      const aliased = prefix === "+" ? flagPnpmAlias(acc, section.depKey, v6[2]!) : false;
+      if (v6[1] === "version") {
+        const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, section.depKey, v6[2]!);
+        return aliased || recordedNonDefault;
+      }
+      return aliased;
     }
-    const v5 = /^ {2}['"]?([^'":\s]+)['"]?:\s*(.+?)\s*$/.exec(body);
-    if (v5 && !PNPM_META_KEYS.has(v5[1]!)) {
-      if (prefix === "+") flagPnpmAlias(acc, v5[1]!, v5[2]!);
-      recordPnpmDepValueSource(acc, prefix, v5[1]!, v5[2]!);
-      return true;
+    if (matchPnpmDepKeyLine(body, "topDeps") === null) {
+      const v5 = /^ {2}['"]?([^'":\s]+)['"]?:\s*(\S.*)$/.exec(body);
+      if (v5 && !v5[2]!.startsWith("#") && !PNPM_META_KEYS.has(v5[1]!)) {
+        const aliased = prefix === "+" ? flagPnpmAlias(acc, v5[1]!, v5[2]!) : false;
+        const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, v5[1]!, v5[2]!);
+        return aliased || recordedNonDefault;
+      }
     }
     if (prefix === "+" && !isCanonicalPnpmDepSectionLine(body, "topDeps")) {
       acc.flaggedRaw.add(`! non-canonical pnpm dependency line (+): ${sanitizeToken(body)}`);
@@ -1731,11 +1791,11 @@ function checkPnpmDepLine(
     }
     return false;
   }
-  const depMap = /^ {6}['"]?([^'":\s]+)['"]?:\s*(.+?)\s*$/.exec(body);
-  if (depMap && !PNPM_META_KEYS.has(depMap[1]!)) {
-    if (prefix === "+") flagPnpmAlias(acc, depMap[1]!, depMap[2]!);
-    recordPnpmDepValueSource(acc, prefix, depMap[1]!, depMap[2]!);
-    return true;
+  const depMap = /^ {6}['"]?([^'":\s]+)['"]?:\s*(\S.*)$/.exec(body);
+  if (depMap && !depMap[2]!.startsWith("#") && !PNPM_META_KEYS.has(depMap[1]!)) {
+    const aliased = prefix === "+" ? flagPnpmAlias(acc, depMap[1]!, depMap[2]!) : false;
+    const recordedNonDefault = recordPnpmDepValueSource(acc, prefix, depMap[1]!, depMap[2]!);
+    return aliased || recordedNonDefault;
   }
   return false;
 }
