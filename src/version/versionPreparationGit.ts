@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { pinnedBun, pinnedBunEnv } from "../bun/toolchain";
 import { gitEnvironment } from "../git/environment";
 import { outsideExecutable } from "../system/executable";
 
@@ -100,18 +101,29 @@ export function assertAllowedPaths(
 }
 
 /**
- * Run a project command found on PATH outside the repository, without a shell.
- * Its logs are diagnostics; stdout is reserved for the preparation receipt.
+ * Run a project command outside the repository, without a shell. `bun` resolves
+ * through `.mise.toml` via `pinnedBun` and puts its bin directory first on PATH
+ * so child scripts run under the pinned Bun too; other commands resolve on PATH
+ * outside the repository. Logs are diagnostics; stdout is reserved for the receipt.
  */
 export function runProjectCommand(rootDir: string, argv: readonly string[]): void {
   const [name, ...args] = argv;
-  const executable = outsideExecutable(name!, process.env, rootDir);
-  if (!executable) {
-    throw new Error(`${name} was not found on PATH outside the repository.`);
+  let executablePath: string;
+  let env: NodeJS.ProcessEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+  if (name === "bun") {
+    const bun = pinnedBun(rootDir, rootDir);
+    executablePath = bun.path;
+    env = pinnedBunEnv(bun, env);
+  } else {
+    const executable = outsideExecutable(name!, process.env, rootDir);
+    if (!executable) {
+      throw new Error(`${name} was not found on PATH outside the repository.`);
+    }
+    executablePath = executable.candidate;
   }
-  const result = spawnSync(executable.candidate, args, {
+  const result = spawnSync(executablePath, args, {
     cwd: rootDir,
-    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 8 * 1024 * 1024,

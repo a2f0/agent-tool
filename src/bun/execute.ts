@@ -7,7 +7,7 @@ import { assert, flag, option } from "../workflows/core";
 import { CLASSES } from "../permissions/catalog";
 import { checkRecordedPermissions, PERMISSIONS_MANIFEST } from "../permissions/install";
 import { projectCommands } from "../permissions/project";
-import { pinnedBun } from "./toolchain";
+import { pinnedBun, pinnedBunEnv } from "./toolchain";
 import { workspacePackage } from "../system/workspace";
 
 const USAGE = `Usage:
@@ -75,7 +75,7 @@ export function bunExecute(action: "test" | "x", args: string[]): number | Promi
     command = forwarded;
   } else command = ["test", ...forwarded];
   // Tests and executables that call bun themselves get the pinned version too.
-  const env = { ...process.env, PATH: [path.dirname(bun.path), process.env.PATH].filter(Boolean).join(path.delimiter) };
+  const env = pinnedBunEnv(bun);
   if (log) {
     process.chdir(directory);
     process.env.PATH = env.PATH;

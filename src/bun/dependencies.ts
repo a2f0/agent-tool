@@ -5,7 +5,7 @@ import { createLog } from "../commands/logFile";
 import { DEFAULT_LIMITS, printLogTail } from "../commands/output";
 import { assert, flag, option, output } from "../workflows/core";
 import { bunExecute } from "./execute";
-import { pinnedBun, type BunExecutable } from "./toolchain";
+import { pinnedBun, pinnedBunEnv, type BunExecutable } from "./toolchain";
 import { lockedWorkspaceVersions, lostWorkspaceReferences, unresolvedDependencies } from "../version/lockfileVersions";
 import { packageDirectories, workspacePackage } from "../system/workspace";
 import { assertNoLinks, replaceFile } from "../system/files";
@@ -135,7 +135,8 @@ function runBun(bun: BunExecutable, directory: string, args: string[]) {
   const { log, fd } = createLog("agent-tool-bun-");
   const started = performance.now();
   try {
-    const result = spawnSync(bun.path, args, { cwd: directory, stdio: ["ignore", fd, fd], env: process.env });
+    // Lifecycle scripts and nested Bun invocations inherit the pinned Bun first on PATH.
+    const result = spawnSync(bun.path, args, { cwd: directory, stdio: ["ignore", fd, fd], env: pinnedBunEnv(bun) });
     const exitCode = result.error ? 126 : result.status ?? 1;
     return { command: ["bun", ...args], exitCode, signal: result.signal ?? null, durationMs: Math.round(performance.now() - started), outputBytes: fstatSync(fd).size, log };
   } finally { closeSync(fd); }

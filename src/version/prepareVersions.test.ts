@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -281,5 +281,64 @@ describe("prepareVersions CLI", () => {
     expect(read(rootDir, FRONTEND)).toBe(manifest("frontend", "0.7.101"));
     expect(git(rootDir, ["status", "--porcelain"])).toBe("");
     expect(fixture.check(base).code).toBe(0);
+  }, 30_000);
+
+  test("resolves Bun from .mise.toml via mise installs before PATH and prepends it for validation scripts", () => {
+    const fixture = versionPreparationFixture();
+    const { rootDir } = fixture;
+    write(rootDir, ".mise.toml", `[tools]\nbun = "${Bun.version}"\n`);
+    write(
+      rootDir,
+      "scripts/lint.ts",
+      `import { writeFileSync } from "node:fs";
+if (process.argv.slice(2).join(" ") !== "--staged") process.exit(41);
+writeFileSync(".git/lint-bun-path.log", Bun.which("bun") ?? "");
+`,
+    );
+    commitAll(rootDir, "chore: pin bun in mise config");
+    const base = git(rootDir, ["rev-parse", "HEAD"]);
+    git(rootDir, ["branch", "-f", "main", "HEAD"]);
+    write(rootDir, "packages/windowing/src/app.ts", "export const a = 1;\n");
+    commitAll(rootDir, "feat: change frontend");
+
+    const scratch = mkdtempSync(path.join(tmpdir(), "agent-tool-mise-prepare-"));
+    try {
+      const miseData = path.join(scratch, "mise-data");
+      const miseBunBin = path.join(miseData, "installs/bun", Bun.version, "bin");
+      mkdirSync(miseBunBin, { recursive: true });
+      symlinkSync(process.execPath, path.join(miseBunBin, "bun"));
+      // Ambient PATH puts a broken bun first; versions prepare must ignore it and use the mise pin.
+      const wrongBin = path.join(scratch, "wrong-bin");
+      mkdirSync(wrongBin, { recursive: true });
+      writeFileSync(path.join(wrongBin, "bun"), "#!/bin/sh\nexit 97\n");
+      chmodSync(path.join(wrongBin, "bun"), 0o755);
+
+      const result = fixture.run(["versions", "prepare", base], rootDir, {
+        MISE_DATA_DIR: miseData,
+        PATH: `${wrongBin}${path.delimiter}${process.env.PATH}`,
+      });
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        committed: true,
+        lockfileChanged: true,
+        versions: [{ manifest: FRONTEND, from: "0.7.101", to: "0.7.102" }],
+      });
+      expect(fixture.lockVersion("packages/windowing")).toBe("0.7.102");
+      expect(read(rootDir, ".git/lint-bun-path.log")).toBe(path.join(miseBunBin, "bun"));
+
+      // A pin that is neither installed in mise nor matching PATH fails clearly without changing HEAD.
+      write(rootDir, ".mise.toml", `[tools]\nbun = "0.0.1"\n`);
+      write(rootDir, "packages/windowing/src/app.ts", "export const a = 2;\n");
+      const beforeMissing = commitAll(rootDir, "chore: pin uninstalled bun");
+      const missing = fixture.run(["versions", "prepare", base], rootDir, {
+        MISE_DATA_DIR: miseData,
+      });
+      expect(missing.code).toBe(1);
+      expect(missing.stderr).toContain("Bun 0.0.1 from the mise config is not installed");
+      expect(git(rootDir, ["rev-parse", "HEAD"])).toBe(beforeMissing);
+      expect(git(rootDir, ["status", "--porcelain"])).toBe("");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
   }, 30_000);
 });

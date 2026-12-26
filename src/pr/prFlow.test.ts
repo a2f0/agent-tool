@@ -69,13 +69,28 @@ if (args[0] === "repo" && args[1] === "view") {
 } else if (args[0] === "pr" && args[1] === "checks") {
   // move-during-checks lands another merge on the base while preflight reads checks.
   if (scenario === "move-during-checks") execFileSync("git", ["--git-dir", process.env.PR_REMOTE, "update-ref", "refs/heads/production", process.env.PR_MOVE_TO]);
-  reply([{name:"build", workflow:"CI", state:scenario === "failed-ci" ? "FAILURE" : "SUCCESS"}]);
+  const checkState = scenario === "failed-ci" || scenario === "blocked-failed-ci" || scenario === "conflicting-failed-ci"
+    ? "FAILURE"
+    : scenario === "unstable-pending-ci"
+      ? "PENDING"
+      : "SUCCESS";
+  reply([{name:"build", workflow:"CI", state:checkState}]);
 } else if (args[0] === "pr" && args[1] === "view") {
   const fields = args[args.indexOf("--json") + 1] ?? "";
   if (fields === "headRefOid,statusCheckRollup") {
     reply({headRefOid:head, statusCheckRollup:[{}]});
   } else if (fields.startsWith("number,url,state")) {
-    reply({number:12, url:"https://github.com/owner/repo/pull/12", state:"OPEN", title:"feat: example", headRefName:"feature", headRefOid:head, baseRefName:"production", baseRefOid:head, isDraft:false, mergeable:scenario === "conflicting" ? "CONFLICTING" : "MERGEABLE", mergeStateStatus:scenario === "blocked" ? "BLOCKED" : scenario === "conflicting" ? "DIRTY" : "CLEAN", isCrossRepository:false, mergeCommit:null});
+    const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci";
+    const mergeStateStatus = scenario === "blocked" || scenario === "blocked-failed-ci"
+      ? "BLOCKED"
+      : scenario === "unstable-pending-ci"
+        ? "UNSTABLE"
+        : scenario === "behind"
+          ? "BEHIND"
+          : isConflicting
+            ? "DIRTY"
+            : "CLEAN";
+    reply({number:12, url:"https://github.com/owner/repo/pull/12", state:"OPEN", title:"feat: example", headRefName:"feature", headRefOid:head, baseRefName:"production", baseRefOid:head, isDraft:false, mergeable:isConflicting ? "CONFLICTING" : "MERGEABLE", mergeStateStatus, isCrossRepository:false, mergeCommit:null});
   } else if (args.includes("headRefOid")) {
     reply({headRefOid:scenario === "head-drift" ? "b".repeat(40) : head});
   } else if (args.includes("state")) {
@@ -302,6 +317,27 @@ describe("PR CLI flows ported from a2f0.net", () => {
       expect(result.stderr).toContain("PR is not ready to merge (OPEN/MERGEABLE/BLOCKED).");
       expect(existsSync(path.join(fixture, "mutation.json"))).toBe(false);
     });
+
+    test("preflight reports failing or pending CI checks before generic BLOCKED/UNSTABLE merge states", () => {
+      const blockedFailed = invoke("blocked-failed-ci", ["pr", "preflight", head, "production", head]);
+      expect(blockedFailed.status).toBe(1);
+      expect(blockedFailed.stderr).toContain("CI check 'build' has not passed; refusing to merge.");
+      expect(blockedFailed.stderr).not.toContain("OPEN/MERGEABLE/BLOCKED");
+
+      const unstablePending = invoke("unstable-pending-ci", ["pr", "preflight", head, "production", head]);
+      expect(unstablePending.status).toBe(1);
+      expect(unstablePending.stderr).toContain("CI check 'build' has not passed; refusing to merge.");
+      expect(unstablePending.stderr).not.toContain("OPEN/MERGEABLE/UNSTABLE");
+
+      // Specific structural blockers (conflicts, behind) still report immediately before CI checks.
+      const conflicting = invoke("conflicting-failed-ci", ["pr", "preflight", head, "production", head]);
+      expect(conflicting.status).toBe(1);
+      expect(conflicting.stderr).toContain("PR conflicts with production (OPEN/CONFLICTING/DIRTY)");
+
+      const behind = invoke("behind", ["pr", "preflight", head, "production", head]);
+      expect(behind.status).toBe(1);
+      expect(behind.stderr).toContain("GitHub still requires an up-to-date branch (OPEN/MERGEABLE/BEHIND)");
+    }, 20_000);
   });
 
   test("does not report success if GitHub still reports OPEN after mutation", () => {
@@ -343,12 +379,18 @@ describe("PR CLI flows ported from a2f0.net", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(readFileSync(path.join(fixture, "created.json"), "utf8")).body).toBe("From a file.\n");
     expect(invoke("missing", ["pr", "open", "feat: example", "--body-file"]).status).toBe(1);
-    // A relative path is read from the invoking directory, not the repository root.
+    // A relative path is read from the invoking directory, not the repository root or --repo target.
     rmSync(path.join(fixture, "created.json"));
     mkdirSync(path.join(fixture, "sub"), { recursive: true });
     writeFileSync(path.join(fixture, "sub", "body.md"), "From a subdirectory.\n");
     expect(invoke("missing", ["pr", "open", "feat: example", "--body-file", "body.md"], "", undefined, path.join(fixture, "sub")).status).toBe(0);
     expect(JSON.parse(readFileSync(path.join(fixture, "created.json"), "utf8")).body).toBe("From a subdirectory.\n");
+    rmSync(path.join(fixture, "created.json"));
+    const caller = path.join(temporary, "caller");
+    mkdirSync(caller, { recursive: true });
+    writeFileSync(path.join(caller, "outside-body.md"), "From caller cwd under --repo.\n");
+    expect(invoke("missing", ["--repo", fixture, "pr", "open", "feat: example", "--body-file", "outside-body.md"], "", undefined, caller).status).toBe(0);
+    expect(JSON.parse(readFileSync(path.join(fixture, "created.json"), "utf8")).body).toBe("From caller cwd under --repo.\n");
   }, 20_000);
 
   test("default PR titles ignore signature display on signed commits", () => {

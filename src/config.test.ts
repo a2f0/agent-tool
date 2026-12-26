@@ -96,6 +96,7 @@ describe("portable project policy", () => {
     expect(() => assertMergeChecks(response("verify", "SUCCESS"), "head", policy)).not.toThrow();
     expect(() => assertMergeChecks(response("other", "SUCCESS"), "head", policy)).toThrow("Required CI");
     expect(() => assertMergeChecks(response("verify", "SKIPPED"), "head", policy)).toThrow("Required CI");
+    expect(() => assertMergeChecks(response("verify", "NEUTRAL"), "head", policy)).toThrow("Required CI");
     expect(() => assertMergeChecks(response("verify", "SUCCESS"), "changed", policy)).toThrow("head changed");
   });
   test("no-check policy is explicit and still rejects observed failures", () => {

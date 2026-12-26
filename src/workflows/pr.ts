@@ -1,10 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { gitEnvironment } from "../git/environment";
-import { closeSync, readFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants as fsConstants, openSync, readFileSync, writeSync } from "node:fs";
+import path from "node:path";
 import { createLog } from "../commands/logFile";
 import { DEFAULT_LIMITS, logTail, outputLimit } from "../commands/output";
 import { loadConfig } from "../config";
 import { remoteBranchHead, resolveFreshBaseRef, resolvePr, resolveRepositoryGitUrl } from "../git/prContext";
+import { boundedTimeout } from "../system/boundedCalls";
+import { retryGitHubResult } from "../system/githubRetry";
 import { assertMergeChecks } from "../pr/mergeChecks";
 import { assertStrictBaseFreshness } from "../pr/baseFreshness";
 import {
@@ -28,6 +31,11 @@ export function pullRequest(number?: string, repo?: string): PullRequest {
   return json<PullRequest>(["pr", "view", ...(number ? [number] : []), ...(repo ? ["-R", repo] : []), "--json", "number,url,state,title,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,mergeable,mergeStateStatus,isCrossRepository,mergeCommit"]);
 }
 interface Check { name: string; state: string; workflow: string }
+const NOT_FAILED = ["SUCCESS", "SKIPPED", "NEUTRAL", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
+
+/** Default timeout for a single `gh run view --log-failed` call. Mutable for tests. */
+export const FAILED_JOB_LOG_LIMIT = { timeoutMs: 120_000 };
+
 export function checkSnapshot(pr: { prNumber: string; repo: string }, expected: string): { ok: boolean; waiting: boolean; headOid: string; checks: Check[]; reason: string | null } {
   const initial = json<{ headRefOid: string; statusCheckRollup: unknown[] }>(["pr", "view", pr.prNumber, "-R", pr.repo, "--json", "headRefOid,statusCheckRollup"]);
   assert(initial.headRefOid === expected, "PR HEAD changed while waiting; review the new commit.");
@@ -40,16 +48,14 @@ export function checkSnapshot(pr: { prNumber: string; repo: string }, expected: 
     assertMergeChecks(JSON.stringify({ headRefOid: expected, checks }), expected);
     return { ok: true, waiting: false, headOid: expected, checks, reason: null };
   } catch (error) {
-    const requiredSkipped = loadConfig().merge.requiredChecks.some(required => {
+    const requiredSkippedOrNeutral = loadConfig().merge.requiredChecks.some(required => {
       const matches = checks.filter(check => check.name === required.name && (required.workflow === undefined || check.workflow === required.workflow));
-      return matches.length > 0 && matches.every(check => check.state === "SKIPPED");
+      return matches.length > 0 && matches.every(check => check.state === "SKIPPED" || check.state === "NEUTRAL");
     });
-    const failed = requiredSkipped || checks.some(check => !["SUCCESS", "SKIPPED", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"].includes(check.state));
+    const failed = requiredSkippedOrNeutral || checks.some(check => !NOT_FAILED.includes(check.state));
     return { ok: false, waiting: !failed, headOid: expected, checks, reason: (error as Error).message };
   }
 }
-
-const NOT_FAILED = ["SUCCESS", "SKIPPED", "NEUTRAL", "PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED"];
 
 /** Each failed GitHub Actions job of the PR head, saved to a private log with a bounded tail. */
 export function failedJobLogs(pr: { prNumber: string; repo: string }, expected: string, limits = DEFAULT_LIMITS) {
@@ -61,11 +67,36 @@ export function failedJobLogs(pr: { prNumber: string; repo: string }, expected: 
     const job = check.link?.match(/\/actions\/runs\/(\d+)\/job\/(\d+)/);
     if (!job) return { ...check, log: null, note: "Not a GitHub Actions job; follow its link." };
     const { log, fd } = createLog("agent-tool-ci-");
-    let status: number | null;
-    try { status = spawnSync("gh", ["run", "view", job[1]!, "-R", pr.repo, "--job", job[2]!, "--log-failed"], { stdio: ["ignore", fd, fd], env: gitEnvironment() }).status; }
-    finally { closeSync(fd); }
+    closeSync(fd);
+    let timeout = boundedTimeout(FAILED_JOB_LOG_LIMIT.timeoutMs);
+    const result = retryGitHubResult(() => {
+      timeout = boundedTimeout(FAILED_JOB_LOG_LIMIT.timeoutMs);
+      const out = openSync(log, fsConstants.O_WRONLY | fsConstants.O_TRUNC, 0o600);
+      try {
+        return spawnSync(
+          "gh",
+          ["run", "view", job[1]!, "-R", pr.repo, "--job", job[2]!, "--log-failed"],
+          {
+            stdio: ["ignore", out, "pipe"],
+            encoding: "utf8",
+            env: gitEnvironment(),
+            maxBuffer: 8 * 1024 * 1024,
+            timeout,
+            killSignal: "SIGKILL",
+          },
+        );
+      } finally {
+        closeSync(out);
+      }
+    });
+    if (result.stderr) appendFileSync(log, result.stderr);
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      appendFileSync(log, `gh run view did not finish within ${Math.ceil(timeout / 1000)} seconds; stopped it.\n`);
+    } else if (result.error) {
+      appendFileSync(log, `${result.error.message}\n`);
+    }
     const tail = logTail(log, limits);
-    return { ...check, runId: Number(job[1]), jobId: Number(job[2]), ok: status === 0, log, tail: tail.text, truncated: tail.truncated };
+    return { ...check, runId: Number(job[1]), jobId: Number(job[2]), ok: !result.error && result.status === 0, log, tail: tail.text, truncated: tail.truncated };
   });
   // A push while reading would label another commit's logs with the requested head.
   assert(json<{ headRefOid: string }>(["pr", "view", pr.prNumber, "-R", pr.repo, "--json", "headRefOid"]).headRefOid === expected, "PR HEAD changed while reading logs; read them again for the new head.");
@@ -110,7 +141,14 @@ export function preflight(expectedHead: string, baseBranch: string, reviewedBase
   const identity = resolvePr();
   const pr = readyPullRequest(identity);
   assert(pr.headRefOid === expectedHead && pr.headRefName === currentBranch(), "PR does not match the current branch and reviewed HEAD.");
-  assert(pr.state === "OPEN" && !pr.isDraft && pr.mergeable === "MERGEABLE" && pr.mergeStateStatus === "CLEAN", notReady(pr, baseBranch, strict));
+  // Specific structural blockers fail immediately; generic non-CLEAN states (BLOCKED, UNSTABLE, etc.)
+  // are checked after checkSnapshot so failing or pending CI checks report actionable diagnostics first.
+  assert(
+    pr.state === "OPEN" && !pr.isDraft && pr.mergeable === "MERGEABLE"
+      && pr.mergeStateStatus !== "DIRTY" && pr.mergeStateStatus !== "BEHIND"
+      && pr.mergeStateStatus !== "UNKNOWN" && pr.mergeStateStatus !== "DRAFT",
+    notReady(pr, baseBranch, strict),
+  );
   const target = resolvePullRequestMergeTarget(identity, baseBranch);
   assert(target.headOid === expectedHead, "PR head changed during preflight.");
   const liveBase = fetchedLiveBase ?? remoteBranchHead(resolveRepositoryGitUrl(identity.repo), baseBranch);
@@ -125,6 +163,7 @@ export function preflight(expectedHead: string, baseBranch: string, reviewedBase
   }
   const checks = checkSnapshot(identity, expectedHead);
   assert(checks.ok, checks.reason ?? "Checks have not passed.");
+  assert(pr.mergeStateStatus === "CLEAN", notReady(pr, baseBranch, strict));
   // Explicit version policy opts in; unversioned repositories need no manifest.
   if (config.versions.packages !== null) {
     const versionBase = strict ? baseOid : liveBase;
@@ -244,14 +283,14 @@ export function reviewThreads(pr: { prNumber: string; repo: string }): Thread[] 
   return threads;
 }
 
-function threadsCommand(args: string[]): number {
+function threadsCommand(args: string[], invoked = process.cwd()): number {
   const action = args.shift();
   const identity = resolvePr();
   if (action === "list") { assert(!args.length, "Usage: pr threads list"); output({ ...identity, threads: reviewThreads(identity) }); return 0; }
   if (action === "reply") {
     const bodyFile = option(args, "--body-file");
     assert(args.length === 1 && /^\d+$/.test(args[0]!), "Usage: pr threads reply <comment-id> [--body-file <file>] (otherwise stdin)");
-    const body = readFileSync(bodyFile ?? 0, "utf8");
+    const body = readFileSync(bodyFile === undefined ? 0 : path.resolve(invoked, bodyFile), "utf8");
     assert(body.trim(), "Reply body is empty.");
     const comment = json<{ pull_request_url: string }>(["api", `repos/${identity.repo}/pulls/comments/${args[0]}`]);
     assert(comment.pull_request_url.endsWith(`/repos/${identity.repo}/pulls/${identity.prNumber}`), "Comment belongs to another PR.");
@@ -327,9 +366,9 @@ function prReviewsCommand(args: string[]): number {
   return 0;
 }
 
-export async function prWorkflowCommand(args: string[]): Promise<number> {
+export async function prWorkflowCommand(args: string[], invoked = process.cwd()): Promise<number> {
   const action = args.shift();
-  if (action === "threads") return threadsCommand(args);
+  if (action === "threads") return threadsCommand(args, invoked);
   if (action === "reviews") return prReviewsCommand(args);
   if (action === "context") {
     assert(!args.length, "Usage: pr context");

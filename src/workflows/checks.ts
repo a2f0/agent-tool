@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
+import path from "node:path";
 import { loadConfig, type AgentToolConfig } from "../config";
 import { validateBinaryAllow } from "./config";
 import { validateCommitSubject } from "../pr/validateCommitSubject";
@@ -11,13 +12,13 @@ export function signatureAccepted(status: string, policy: AgentToolConfig["commi
   return policy === "none" || (policy === "verified" ? ["G", "U"].includes(status) : ["G", "U", "E", "X", "Y", "R"].includes(status));
 }
 
-export function commitsCommand(args: string[]): number {
+export function commitsCommand(args: string[], invoked = process.cwd()): number {
   const action = args.shift();
   const messageFile = option(args, "--message-file");
   if (messageFile) {
     assert(action === "check" && !args.length, "Usage: commits check --message-file <file>");
     const config = loadConfig();
-    const message = readFileSync(messageFile, "utf8");
+    const message = readFileSync(path.resolve(invoked, messageFile), "utf8");
     const trailers = execFileSync("git", ["interpret-trailers", "--parse"], { input: message, encoding: "utf8", env: gitEnvironment(), maxBuffer: 1024 * 1024 });
     const errors: string[] = [];
     if (config.commits.rejectCoauthors && /^co-authored-by:\s*\S/im.test(trailers)) errors.push("Co-authored-by trailer is forbidden.");
@@ -184,13 +185,13 @@ export function evaluateGate(needs: unknown, policy: GatePolicy = {}): { ok: boo
   return { ok: !errors.length, errors };
 }
 
-export function gateCommand(args: string[]): number {
+export function gateCommand(args: string[], invoked = process.cwd()): number {
   const policyFile = option(args, "--policy");
   assert(args.length === 1, "Usage: ci gate <needs.json|-> [--policy <policy.json>]");
-  const policy = policyFile ? JSON.parse(readFileSync(policyFile, "utf8")) as GatePolicy : {};
+  const policy = policyFile ? JSON.parse(readFileSync(path.resolve(invoked, policyFile), "utf8")) as GatePolicy : {};
   assert(policy && typeof policy === "object" && !Array.isArray(policy) && Object.keys(policy).every(key => ["required", "allowSkipped", "conditional"].includes(key)), "Invalid gate policy.");
   for (const key of ["required", "allowSkipped"] as const) assert(policy[key] === undefined || (Array.isArray(policy[key]) && policy[key]!.every(value => typeof value === "string" && value.length)), `Invalid gate ${key}.`);
   assert(policy.conditional === undefined || (Array.isArray(policy.conditional) && policy.conditional.every(rule => rule && Object.keys(rule).every(key => ["job", "source", "output"].includes(key)) && [rule.job, rule.source, rule.output].every(value => typeof value === "string" && value.length))), "Invalid conditional gate policy.");
-  const result = evaluateGate(JSON.parse(readFileSync(args[0] === "-" ? 0 : args[0]!, "utf8")), policy);
+  const result = evaluateGate(JSON.parse(readFileSync(args[0] === "-" ? 0 : path.resolve(invoked, args[0]!), "utf8")), policy);
   output(result); return result.ok ? 0 : 1;
 }

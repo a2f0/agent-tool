@@ -4,13 +4,16 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { viewCurrentBranchPr } from "../git/currentBranchPr";
-import { fetchBase, remoteBranchHead, runRead } from "../git/prContext";
+import { FETCH_BASE_LIMIT, fetchBase, remoteBranchHead, runRead } from "../git/prContext";
 import { branchCommand } from "../workflows/branch";
 import { mutateGit } from "../workflows/core";
+import { FAILED_JOB_LOG_LIMIT, failedJobLogs } from "../workflows/pr";
 import { withCallDeadline } from "./boundedCalls";
 import { GITHUB_RETRY, TransientGitHubError, retryCheckedGitHubMutation, transientGitHubFailure } from "./githubRetry";
 
 const defaults = { ...GITHUB_RETRY };
+const fetchLimitDefaults = { ...FETCH_BASE_LIMIT };
+const jobLogLimitDefaults = { ...FAILED_JOB_LOG_LIMIT };
 const originalPath = process.env.PATH;
 const originalCwd = process.cwd();
 // The Git tests point Git at a fake ssh and away from this machine's Git configuration.
@@ -27,6 +30,8 @@ afterEach(() => {
   process.chdir(originalCwd);
   for (const name of GIT_VARIABLES) { if (originalGit[name] === undefined) delete process.env[name]; else process.env[name] = originalGit[name]; }
   Object.assign(GITHUB_RETRY, defaults);
+  Object.assign(FETCH_BASE_LIMIT, fetchLimitDefaults);
+  Object.assign(FAILED_JOB_LOG_LIMIT, jobLogLimitDefaults);
   rmSync(directory, { recursive: true, force: true });
 });
 
@@ -298,3 +303,87 @@ test("OpenSSH's connection failures are transient, and its authentication and ab
     `git@github.com: Permission denied (publickey).\n${SSH_CLOSED}`,
   ]) expect([line, transientGitHubFailure(viaGit(line))]).toEqual([line, false]);
 });
+
+test("fetchBase aborts a hung git fetch at its timeout without retrying and cleans up its temporary ref", () => {
+  const local = path.join(directory, "local");
+  fixtureGit(directory, ["init", "-q", local]);
+  const bin = path.join(directory, "hang-ssh"); mkdirSync(bin);
+  const calls = path.join(directory, "hang-calls");
+  writeFileSync(path.join(bin, "ssh"), `#!/bin/sh\necho call >> ${JSON.stringify(calls)}\nexec sleep 30\n`);
+  chmodSync(path.join(bin, "ssh"), 0o755);
+  Object.assign(process.env, { GIT_SSH_COMMAND: path.join(bin, "ssh"), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+  process.chdir(local);
+  FETCH_BASE_LIMIT.timeoutMs = 300;
+  const started = Date.now();
+  const error = failure(() => fetchBase(SSH_URL, "refs/heads/main"));
+  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(error).not.toBeInstanceOf(TransientGitHubError);
+  expect((error as Error).message).toContain("git fetch did not finish within 1 seconds; stopped it.");
+  expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1);
+  expect(fixtureGit(local, ["for-each-ref", "refs/codex/review-base"])).toBe("");
+}, 15_000);
+
+test("failedJobLogs retries transient gh run view failures, rejects permanent ones once, and stops hung downloads", () => {
+  const head = "a".repeat(40);
+  const bin = path.join(directory, "gh-logs-bin"); mkdirSync(bin);
+  const stateFile = path.join(directory, "gh-logs-state.json");
+  const viewCalls = path.join(directory, "gh-view-calls");
+  const save = (mode: Record<string, unknown>) => writeFileSync(stateFile, JSON.stringify(mode));
+  writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const state = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+if (args[0] === "pr" && args[1] === "view") {
+  console.log(JSON.stringify({ headRefOid: ${JSON.stringify(head)} }));
+} else if (args[0] === "pr" && args[1] === "checks") {
+  console.log(JSON.stringify([{ name: "test", state: "FAILURE", workflow: "CI", link: "https://github.com/o/r/actions/runs/42/job/7" }]));
+} else if (args[0] === "run" && args[1] === "view") {
+  appendFileSync(${JSON.stringify(viewCalls)}, "call\\n");
+  if (state.hang) {
+    process.stdout.write("partial line before hang\\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+  }
+  const next = (state.failures ?? []).shift();
+  writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(state));
+  if (next !== undefined) {
+    process.stdout.write("stale partial stdout\\n");
+    console.error(next);
+    process.exit(1);
+  }
+  console.log("clean failure log line");
+} else {
+  console.error("unexpected gh call: " + args.join(" "));
+  process.exit(1);
+}
+`);
+  chmodSync(path.join(bin, "gh"), 0o755);
+  process.env.PATH = bin + path.delimiter + originalPath;
+
+  // Transient 502 then success: retries, truncates partial output from the failed attempt, and succeeds cleanly.
+  save({ failures: ["gh: Bad Gateway (HTTP 502)"] });
+  let failed = failedJobLogs({ prNumber: "1", repo: "o/r" }, head);
+  expect(failed).toHaveLength(1);
+  expect(failed[0]).toMatchObject({ name: "test", ok: true, tail: "clean failure log line" });
+  expect(readFileSync(failed[0]!.log!, "utf8")).toBe("clean failure log line\n");
+  rmSync(path.dirname(failed[0]!.log!), { recursive: true, force: true });
+  expect(readFileSync(viewCalls, "utf8").trim().split("\n")).toHaveLength(2);
+
+  // Permanent HTTP 404 is not retried and keeps stderr in the saved log.
+  rmSync(viewCalls, { force: true });
+  save({ failures: ["gh: Not Found (HTTP 404)", "gh: Not Found (HTTP 404)"] });
+  failed = failedJobLogs({ prNumber: "1", repo: "o/r" }, head);
+  expect(failed[0]).toMatchObject({ name: "test", ok: false, tail: expect.stringContaining("HTTP 404") });
+  rmSync(path.dirname(failed[0]!.log!), { recursive: true, force: true });
+  expect(readFileSync(viewCalls, "utf8").trim().split("\n")).toHaveLength(1);
+
+  // Hung log download is stopped at its timeout without retrying and explains why in the log.
+  rmSync(viewCalls, { force: true });
+  FAILED_JOB_LOG_LIMIT.timeoutMs = 300;
+  save({ hang: true });
+  const started = Date.now();
+  failed = failedJobLogs({ prNumber: "1", repo: "o/r" }, head);
+  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(failed[0]).toMatchObject({ name: "test", ok: false, tail: expect.stringContaining("gh run view did not finish within 1 seconds; stopped it.") });
+  rmSync(path.dirname(failed[0]!.log!), { recursive: true, force: true });
+  expect(readFileSync(viewCalls, "utf8").trim().split("\n")).toHaveLength(1);
+}, 30_000);

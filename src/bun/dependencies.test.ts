@@ -15,6 +15,7 @@ const STUB = `
 const [command, ...rest] = process.argv.slice(2);
 if (command === "--version") { console.log("9.9.9"); process.exit(0); }
 const fs = require("node:fs");
+if (process.env.STUB_LOG_FIRST_PATH) console.log("FIRST_PATH=" + process.env.PATH.split(require("node:path").delimiter)[0]);
 if (process.env.STUB_CORRUPT) { fs.writeFileSync("package.json", "{ not json"); process.exit(0); }
 const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
 if (command === "install") {
@@ -126,9 +127,10 @@ test("dependency commands accept only the root package or a declared workspace",
 
 test("update changes only versions, keeping each dependency's section and exact pin, with the pinned Bun", () => {
   const f = fixture({ dependencies: { ms: "1.0.0" }, devDependencies: { "@scope/tool": "^1.0.0" } });
-  const result = f.run(["update", "ms", "@scope/tool"]);
+  const result = f.run(["update", "ms", "@scope/tool"], { STUB_LOG_FIRST_PATH: "1" });
   expect(result.status).toBe(0);
   expect(result.receipt.bun).toMatchObject({ source: "mise", version: "9.9.9", pinned: "9.9.9" });
+  expect(readFileSync(result.receipt.runs[0].log, "utf8")).toContain(`FIRST_PATH=${path.dirname(result.receipt.bun.path)}`);
   expect(result.receipt.runs.map((item: { command: string[] }) => item.command)).toEqual([["bun", "install", "--frozen-lockfile", "--lockfile-only"], ["bun", "add", "--exact", "ms@latest"], ["bun", "add", "--dev", "@scope/tool@latest"]]);
   expect(f.read()).toMatchObject({ dependencies: { ms: "2.0.0" }, devDependencies: { "@scope/tool": "^2.0.0" } });
   expect(result.receipt.changes).toEqual([{ name: "ms", section: "dependencies", from: "1.0.0", to: "2.0.0" }, { name: "@scope/tool", section: "devDependencies", from: "^1.0.0", to: "^2.0.0" }]);

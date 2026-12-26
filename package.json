@@ -24,6 +24,7 @@
   "files": [
     "src",
     "skills",
+    "docs",
     "!src/**/*.test.ts",
     "!src/**/*.testUtils.ts"
   ],

@@ -78,6 +78,59 @@ test("a bun found through mise is on PATH for the declared steps", () => {
   expect(readFileSync(path.join(f.root, ".git/bun-path"), "utf8").trim()).toBe(process.execPath);
 }, 60_000);
 
+test("the canonical hook prefers the .mise.toml pinned Bun install over ambient PATH", () => {
+  const step = { label: "which", command: ["sh", "-c", 'command -v bun > "$(git rev-parse --git-dir)/bun-path"'] };
+  const f = fixture({ pushGate: { steps: [step] } });
+  const hook = path.join(f.root, ".git/hooks/pre-push");
+  writeFileSync(hook, PUSH_GATE_HOOK); chmodSync(hook, 0o755);
+  mkdirSync(path.join(f.root, "node_modules/@a2f0"), { recursive: true }); symlinkSync(packageRoot, path.join(f.root, "node_modules/@a2f0/agent-tool"));
+  writeFileSync(path.join(f.root, ".git/info/exclude"), "node_modules\n.mise.toml\nmise.toml\n");
+  // Ignore [env] bun = ... and select [tools] bun = "..." with trailing comment and CRLF.
+  writeFileSync(path.join(f.root, ".mise.toml"), "[env]\nbun = \"0.0.1\"\r\n[tools]\r\nbun = '1.9.9' # pinned\r\n");
+  const base = path.dirname(f.remote);
+  const home = path.join(base, "home");
+  const pinnedDir = path.join(home, ".local/share/mise/installs/bun/1.9.9/bin");
+  mkdirSync(pinnedDir, { recursive: true });
+  const pinnedBunPath = path.join(pinnedDir, "bun");
+  symlinkSync(process.execPath, pinnedBunPath);
+  // Ambient PATH has a broken bun first; the hook must select the pinned mise install instead.
+  const wrongDir = path.join(base, "ambient-bun");
+  mkdirSync(wrongDir, { recursive: true });
+  writeFileSync(path.join(wrongDir, "bun"), "#!/bin/sh\necho wrong-ambient-bun >&2\nexit 97\n");
+  chmodSync(path.join(wrongDir, "bun"), 0o755);
+  const head = f.git(["rev-parse", "HEAD"]);
+  const runHook = (extraEnv: NodeJS.ProcessEnv = {}) => spawnSync(hook, ["origin", f.remote], {
+    cwd: f.root,
+    env: { ...f.env, HOME: home, MISE_DATA_DIR: "", XDG_DATA_HOME: "", PATH: `${wrongDir}:/usr/bin:/bin`, ...extraEnv },
+    encoding: "utf8",
+    input: `refs/heads/main ${head} refs/heads/main ${zero}\n`,
+  });
+  let result = runHook();
+  expect(result.status).toBe(0);
+  expect(result.stderr).not.toContain("wrong-ambient-bun");
+  expect(readFileSync(path.join(f.root, ".git/bun-path"), "utf8").trim()).toBe(pinnedBunPath);
+
+  // When the pinned mise install is absent (or a traversal pin is rejected), the hook falls back to PATH.
+  writeFileSync(path.join(f.root, ".mise.toml"), "[tools]\nbun = \"../1.9.9\"\n");
+  const fallbackDir = path.join(base, "fallback-bun");
+  mkdirSync(fallbackDir, { recursive: true });
+  symlinkSync(process.execPath, path.join(fallbackDir, "bun"));
+  result = runHook({ PATH: `${fallbackDir}:/usr/bin:/bin` });
+  expect(result.status).toBe(0);
+  expect(readFileSync(path.join(f.root, ".git/bun-path"), "utf8").trim()).toBe(path.join(fallbackDir, "bun"));
+
+  // MISE_DATA_DIR overrides HOME/.local/share/mise and mise.toml works when .mise.toml has no bun pin.
+  writeFileSync(path.join(f.root, ".mise.toml"), "[tools]\nnode = \"24.0.0\"\n");
+  writeFileSync(path.join(f.root, "mise.toml"), "[tools]\n\"bun\" = \"2.0.0\"\n");
+  const customMise = path.join(base, "custom-mise");
+  const customBunDir = path.join(customMise, "installs/bun/2.0.0/bin");
+  mkdirSync(customBunDir, { recursive: true });
+  symlinkSync(process.execPath, path.join(customBunDir, "bun"));
+  result = runHook({ MISE_DATA_DIR: customMise });
+  expect(result.status).toBe(0);
+  expect(readFileSync(path.join(f.root, ".git/bun-path"), "utf8").trim()).toBe(path.join(customBunDir, "bun"));
+}, 60_000);
+
 test("pushGate config takes run-group steps, an allowSlow reason, and a positive budget", () => {
   expect(parseConfig(JSON.stringify({ schemaVersion: 1 })).pushGate).toBeNull();
   expect(parseConfig(JSON.stringify({ schemaVersion: 1, pushGate: null })).pushGate).toBeNull();

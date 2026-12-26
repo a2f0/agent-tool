@@ -40,10 +40,10 @@ bun add --dev --exact @a2f0/agent-tool
 npm install --save-dev --save-exact @a2f0/agent-tool
 ```
 
-The package ships the TypeScript source and embedded skills, with no install
-scripts or build step. Bun runs the executable, so Bun must be on `PATH`
-wherever it runs, including npm projects and CI; without it, the shell reports
-`env: bun: No such file or directory`.
+The package ships the TypeScript source, embedded skills, and documentation
+(`docs/`), with no install scripts or build step. Bun runs the executable, so
+Bun must be on `PATH` wherever it runs, including npm projects and CI; without
+it, the shell reports `env: bun: No such file or directory`.
 
 Add a script such as `"agent-tool": "agent-tool"` and run
 `bun run agent-tool --help`. For a command with an empty positional argument,
@@ -90,8 +90,9 @@ platform archives, a Homebrew formula, and Debian packages.
   reports 1.x as incompatible. Turn off a reviewer you cannot use, such as one
   whose subscription lapsed, in the [user configuration](#user-configuration).
 - Bun 1.3.11 or newer to run the npm package.
-- Bun 1.4 or newer on `PATH` for `versions prepare`, with either install,
-  because it refreshes workspace versions in `bun.lock`.
+- Bun 1.4 or newer (resolved from `.mise.toml` via mise installs before `PATH`)
+  for `versions prepare`, with either install, because it refreshes workspace
+  versions in `bun.lock`.
 - Bun 1.4 or newer to run `seo probe` from the npm package, because older Bun
   keeps only the last of repeated response headers, which can hide an
   `X-Robots-Tag: noindex`. The standalone executable embeds a newer Bun.
@@ -181,7 +182,12 @@ For repository workflow commands added alongside these interfaces, see
 | `init` / `config show` | Create or inspect data-only project policy |
 | `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
 
-Global options are `--repo <directory>` and `--config <file>`. Effort accepts
+Global options are `--repo <directory>` and `--config <file>`. User-supplied
+relative file arguments (`--config`, `--body-file`, `--message-file`, `ci gate`
+files, `dependencies check-terraform-plan`, `logs`) resolve against the
+directory where `agent-tool` was invoked before `--repo` or repository-root
+changes (`run-group` plans and `images`/`screenshots` `--out` directories stay
+repository-relative). Effort accepts
 `low`, `medium`, `high`, `xhigh`, and `max`; the default is `xhigh` for Claude
 and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. `--model <id>`
 overrides `review.<harness>Model` from `agent-tool.json` for that invocation
