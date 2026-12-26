@@ -1,6 +1,7 @@
 import { loadConfig, type RequiredCheck } from "../config";
 import { runRead } from "../git/prContext";
-import { assert, json, nativeBranch, option, output, repository } from "./core";
+import { TransientGitHubError } from "../system/githubRetry";
+import { assert, flag, json, nativeBranch, oid, option, output, pollUntil, repository, timeoutOptions } from "./core";
 
 /** The health of a branch's tip: one of four closed states. */
 export type BaseHealthStatus = "green" | "red" | "pending" | "no-ci";
@@ -14,6 +15,8 @@ export interface OpenPull { number: number; title: string; body: string; url: st
 export interface RangeCommit { sha: string; message: string }
 
 export const DEFAULT_LIMIT = 30;
+export const DEFAULT_WAIT_TIMEOUT_SECONDS = 600;
+export const DEFAULT_WAIT_INTERVAL_SECONDS = 15;
 const PASSING = ["success", "skipped", "neutral"];
 
 /** A finished run passes only with success, skipped, or neutral; cancelled, timed-out, and every other conclusion fail. */
@@ -94,24 +97,128 @@ export function openRepairs(pulls: OpenPull[], failing: { runId: number; jobIds:
 }
 
 export interface FailingJob { workflow: string | null; runId: number | null; runUrl: string | null; headOid: string; job: string; jobId: number | null; url: string | null; conclusion: string | null }
+export interface WorkflowState { name: string; runId: number; url: string; headOid: string; onTip: boolean; status: string; conclusion: string | null; outcome: Outcome }
+export interface BaseHealthReport {
+  repo: string;
+  branch: string;
+  status: BaseHealthStatus;
+  tip: { oid: string; hasRuns: boolean };
+  inProgress: boolean;
+  workflows: WorkflowState[];
+  requiredChecks: RequiredState[];
+  failingJobs: FailingJob[];
+  lastGreen: { oid: string; workflows: string[] } | null;
+  breakingRange: { from: string; to: string; merges: Merge[]; truncated: boolean } | null;
+  openRepairs: ReturnType<typeof openRepairs>;
+  limit: number;
+  notes: string[];
+}
+
+export type BaseHealthWaitDecision =
+  | { readonly status: "settled"; readonly report: BaseHealthReport }
+  | { readonly status: "waiting"; readonly report: BaseHealthReport; readonly reason: string };
+
+/** Pure settlement classifier for `repo base-health --wait`. */
+export function evaluateBaseHealthWait(
+  report: BaseHealthReport,
+  expectTip: string | null,
+  tipReached: boolean,
+): BaseHealthWaitDecision {
+  if (expectTip !== null && !tipReached) {
+    return {
+      status: "waiting",
+      report,
+      reason: `Expected tip ${expectTip} has not appeared on ${report.branch} yet (current tip: ${report.tip.oid}).`,
+    };
+  }
+  if (report.status === "no-ci") {
+    return { status: "settled", report };
+  }
+  if (report.status === "red") {
+    const failingOnTip = report.workflows.some(item => item.outcome === "failing" && item.onTip)
+      || report.requiredChecks.some(item => item.outcome === "failing");
+    if (failingOnTip || (report.tip.hasRuns && !report.inProgress)) {
+      return { status: "settled", report };
+    }
+    return {
+      status: "waiting",
+      report,
+      reason: report.tip.hasRuns
+        ? `Failing workflows on ${report.branch} are from an earlier commit while tip ${report.tip.oid} runs are still in progress.`
+        : `Failing workflows on ${report.branch} are from an earlier commit and no push run has started on tip ${report.tip.oid} yet.`,
+    };
+  }
+  if (report.status === "green" && report.tip.hasRuns) {
+    return { status: "settled", report };
+  }
+  const reason = report.status === "pending"
+    ? `Workflows or required checks on ${report.branch} are still pending.`
+    : `No push run has started on ${report.branch} tip ${report.tip.oid} yet.`;
+  return { status: "waiting", report, reason };
+}
+
+/**
+ * Poll `observe` until base health settles (`red` on tip or after tip runs finish,
+ * `no-ci`, or `green` with `tip.hasRuns` on or after `expectTip`) or the timeout expires.
+ * On timeout, returns the latest report with `timedOut: true` and an explanatory note.
+ */
+export async function waitForBaseHealth(
+  observe: () => BaseHealthReport,
+  options: {
+    timeoutMs: number;
+    intervalMs: number;
+    expectTip?: string | null;
+    isTipReached?: (tipOid: string, expectTip: string) => boolean;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<BaseHealthReport & { timedOut: boolean }> {
+  const expectTip = options.expectTip ? options.expectTip.toLowerCase() : null;
+  const isTipReached = options.isTipReached ?? ((tipOid, expected) => tipOid.toLowerCase() === expected.toLowerCase());
+  const outcome = await pollUntil<BaseHealthWaitDecision>(
+    () => {
+      const report = observe();
+      const reached = expectTip === null || isTipReached(report.tip.oid, expectTip);
+      const decision = evaluateBaseHealthWait(report, expectTip, reached);
+      return { done: decision.status === "settled", value: decision };
+    },
+    options,
+  );
+  if (outcome.status === "done") return { ...outcome.value.report, timedOut: false };
+  const waitedSeconds = Math.round(options.timeoutMs / 1000);
+  const reason = outcome.value.status === "waiting" ? outcome.value.reason : "Base health did not settle.";
+  const transientDetail = outcome.transientError
+    ? ` Last poll failed transiently (${outcome.transientError.message}); returning the last observed snapshot.`
+    : "";
+  const timeoutNote = `Timed out after ${waitedSeconds}s waiting for base-health on ${outcome.value.report.branch} to settle: ${reason}${transientDetail} Pass --timeout <seconds> to wait longer.`;
+  return { ...outcome.value.report, notes: [...outcome.value.report.notes, timeoutNote], timedOut: true };
+}
 
 const encode = (value: string) => value.split("/").map(encodeURIComponent).join("/");
 
-export function baseHealthCommand(args: string[]): number {
-  const branchOption = option(args, "--branch");
-  const limitOption = option(args, "--limit");
-  assert(!args.length, "Usage: repo base-health [--branch <name>] [--limit <n>]");
-  const limit = Number(limitOption ?? DEFAULT_LIMIT);
-  assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100, "--limit must be an integer from 1 to 100.");
-  const repo = repository();
-  const branch = branchOption ?? repo.defaultBranchRef.name;
-  assert(nativeBranch(branch), `Invalid branch name '${branch}'.`);
-  const name = repo.nameWithOwner;
+function isExpectedTipReached(repoName: string, tip: string, expectTip: string, cache: Map<string, boolean>): boolean {
+  const normalizedTip = tip.toLowerCase();
+  const normalizedExpect = expectTip.toLowerCase();
+  if (normalizedTip === normalizedExpect) return true;
+  const cached = cache.get(normalizedTip);
+  if (cached !== undefined) return cached;
+  try {
+    const compare = json<{ status?: string }>(["api", `repos/${repoName}/compare/${encodeURIComponent(normalizedExpect)}...${encodeURIComponent(normalizedTip)}`, "--jq", "{status}"]);
+    const reached = compare.status === "ahead" || compare.status === "identical";
+    cache.set(normalizedTip, reached);
+    return reached;
+  } catch (error) {
+    if (error instanceof TransientGitHubError) throw error;
+    if (/HTTP 404|Not Found/i.test((error as Error).message)) return false;
+    throw error;
+  }
+}
+
+function observeBaseHealth(name: string, branch: string, limit: number, required: RequiredCheck[]): BaseHealthReport {
   const tip = json<{ sha: string }>(["api", `repos/${name}/branches/${encode(branch)}`, "--jq", "{sha: .commit.sha}"]).sha;
   assert(/^[a-f0-9]{40,64}$/.test(tip), `Could not read the tip of ${name}:${branch}.`);
   const runs = json<WorkflowRun[]>(["api", `repos/${name}/actions/runs?branch=${encodeURIComponent(branch)}&event=push&per_page=${limit}`, "--jq", "[.workflow_runs[] | {id, workflowId: .workflow_id, name, headSha: .head_sha, status, conclusion, url: .html_url, createdAt: .created_at}]"]);
   assert(Array.isArray(runs), "Could not list workflow runs.");
-  const required = loadConfig().merge.requiredChecks;
   // Every page, one entry per line, so a failing required check is never past the first page. Required
   // checks are check runs or, for external CI, commit status contexts; the combined status keeps each context's latest.
   const lines = (args: string[]) => runRead("gh", args).split("\n").filter(Boolean).map(line => JSON.parse(line) as CheckRun);
@@ -161,6 +268,39 @@ export function baseHealthCommand(args: string[]): number {
     }
     repairs = openRepairs(pulls, [...cited].map(([runId, jobIds]) => ({ runId, jobIds })));
   }
-  output({ repo: name, branch, status, tip: { oid: tip, hasRuns: tipHasRuns }, inProgress: workflows.some(item => item.outcome === "pending"), workflows, requiredChecks, failingJobs, lastGreen: green, breakingRange, openRepairs: repairs, limit, notes });
-  return 0;
+  return { repo: name, branch, status, tip: { oid: tip, hasRuns: tipHasRuns }, inProgress: workflows.some(item => item.outcome === "pending"), workflows, requiredChecks, failingJobs, lastGreen: green, breakingRange, openRepairs: repairs, limit, notes };
+}
+
+export async function baseHealthCommand(args: string[]): Promise<number> {
+  const branchOption = option(args, "--branch");
+  const limitOption = option(args, "--limit");
+  const wait = flag(args, "--wait");
+  const hasWaitTiming = args.includes("--timeout") || args.includes("--interval");
+  const timing = timeoutOptions(args, DEFAULT_WAIT_TIMEOUT_SECONDS, DEFAULT_WAIT_INTERVAL_SECONDS);
+  const expectTipOption = option(args, "--expect-tip");
+  assert(!args.length, "Usage: repo base-health [--branch <name>] [--limit <n>] [--wait] [--timeout <seconds>] [--interval <seconds>] [--expect-tip <oid>]");
+  assert(wait || (!hasWaitTiming && expectTipOption === undefined), "--timeout, --interval, and --expect-tip require --wait.");
+  const limit = Number(limitOption ?? DEFAULT_LIMIT);
+  assert(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100, "--limit must be an integer from 1 to 100.");
+  const expectTip = expectTipOption === undefined ? null : oid(expectTipOption).toLowerCase();
+  const repo = repository();
+  const branch = branchOption ?? repo.defaultBranchRef.name;
+  assert(nativeBranch(branch), `Invalid branch name '${branch}'.`);
+  const name = repo.nameWithOwner;
+  const required = loadConfig().merge.requiredChecks;
+  if (!wait) {
+    output(observeBaseHealth(name, branch, limit, required));
+    return 0;
+  }
+  const compareCache = new Map<string, boolean>();
+  const settled = await waitForBaseHealth(
+    () => observeBaseHealth(name, branch, limit, required),
+    {
+      ...timing,
+      expectTip,
+      isTipReached: (tipOid, expected) => isExpectedTipReached(name, tipOid, expected, compareCache),
+    },
+  );
+  output(settled);
+  return settled.timedOut || settled.status === "red" ? 1 : 0;
 }

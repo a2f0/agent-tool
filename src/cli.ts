@@ -61,8 +61,9 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   push-gate hook | check                 Canonical pre-push body; static check: no tests, builds, or installs
   push-gate run --pre-push <remote> <url>  Built-in guards, then pushGate steps (the pre-push body)
   repo context [--fetch] | cleanup <PR> <shipped-head> [--apply] [--keep-branch]
-  repo base-health [--branch name] [--limit N]  CI health of the default branch's tip (GitHub only)
-  policy check | toolchain check
+  repo base-health [--branch name] [--limit N] [--wait] [--timeout seconds] [--interval seconds] [--expect-tip oid]
+                                        CI health of the default branch's tip (GitHub only); --wait polls until settled
+  policy check | toolchain check | toolchain env [--json]
   ci gate <needs.json|-> [--policy policy.json]
   ci timings [--workflow file] [--limit N] [--gate job] | --run <id> | --job <id> | --json --workflow file [--since date]
                                         Which jobs hold a workflow's wall clock; ci timings --help lists options
@@ -97,7 +98,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   bun update --resolved <name>... [--cwd <dir>]  Existing transitive resolutions only (Bun 1.4.4+)
   bun remove <name>... [--cwd <dir>]    Remove declared dependencies only
   bun test [--cwd <dir>] [--log] [-- args...]
-  bun x <executable> [--cwd <dir>] [--log] [-- args...]  Installed executables only, never fetched
+  bun x <executable> [--bun] [--cwd <dir>] [--log] [-- args...]  Installed executables only, never fetched
   permissions show [--harness <all|claude|codex>]
   permissions install [--harness <all|claude|codex>] [--apply]  Without --harness, the recorded scope (docs/permissions.md)
   permissions check [--harness <all|claude|codex>]  Without --harness, the recorded scope

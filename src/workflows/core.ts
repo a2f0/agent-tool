@@ -111,13 +111,61 @@ export function flag(args: string[], name: string): boolean {
   assert(!args.includes(name), `Duplicate ${name}.`);
   return true;
 }
-/** `--timeout` wins over the caller's default, which is 900 seconds unless a policy supplies one. */
-export function timeoutOptions(args: string[], defaultSeconds = 900): { timeoutMs: number; intervalMs: number } {
+/** `--timeout` and `--interval` win over the caller's defaults (900s and 10s unless supplied). */
+export function timeoutOptions(args: string[], defaultSeconds = 900, defaultInterval = 10): { timeoutMs: number; intervalMs: number } {
   const seconds = Number(option(args, "--timeout") ?? defaultSeconds);
-  const interval = Number(option(args, "--interval") ?? "10");
+  const interval = Number(option(args, "--interval") ?? defaultInterval);
   assert(Number.isFinite(seconds) && seconds >= 0 && seconds <= 86400 && Number.isFinite(interval) && interval >= 1 && interval <= 60, "Timeout must be 0–86400 seconds and interval 1–60 seconds.");
   return { timeoutMs: seconds * 1000, intervalMs: interval * 1000 };
 }
+export type PollOutcome<T> =
+  | { readonly status: "done"; readonly value: T }
+  | { readonly status: "timed-out"; readonly value: T; readonly transientError?: TransientGitHubError };
+
+/**
+ * Shared bounded polling loop. An inspection whose GitHub read still failed
+ * transiently after its retries is skipped while time remains; at the deadline
+ * it returns the last observed value (with `transientError`) when one exists,
+ * or rethrows if no observation ever succeeded.
+ */
+export async function pollUntil<T>(
+  inspect: () => { done: boolean; value: T } | Promise<{ done: boolean; value: T }>,
+  options: {
+    timeoutMs: number;
+    intervalMs: number;
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<PollOutcome<T>> {
+  const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const deadline = now() + options.timeoutMs;
+  let last: { readonly hasValue: true; readonly value: T } | { readonly hasValue: false } = { hasValue: false };
+  while (true) {
+    const callDeadline = options.now ? Date.now() + Math.max(0, deadline - now()) : deadline;
+    let result: { done: boolean; value: T } | undefined;
+    try {
+      // Each external call inside an inspection is bounded too, so a hung one cannot outlast the wait.
+      result = await withCallDeadline(callDeadline, inspect);
+    } catch (error) {
+      if (!(error instanceof TransientGitHubError) || now() >= deadline) {
+        if (error instanceof TransientGitHubError && last.hasValue) {
+          return { status: "timed-out", value: last.value, transientError: error };
+        }
+        throw error;
+      }
+    }
+    if (result) {
+      if (result.done) return { status: "done", value: result.value };
+      last = { hasValue: true, value: result.value };
+    }
+    if (now() >= deadline && last.hasValue) {
+      return { status: "timed-out", value: last.value };
+    }
+    await sleep(Math.max(0, Math.min(options.intervalMs, deadline - now())));
+  }
+}
+
 /**
  * Inspect until done or the deadline passes. An inspection whose GitHub read
  * still failed transiently after its retries is a missed observation rather
@@ -128,23 +176,12 @@ export async function poll<T>(
   options: { timeoutMs: number; intervalMs: number },
   onTimeout?: (value: T) => unknown,
 ): Promise<T> {
-  const deadline = Date.now() + options.timeoutMs;
-  while (true) {
-    let result: { done: boolean; value: T } | undefined;
-    try {
-      // Each external call inside an inspection is bounded too, so a hung one cannot outlast the wait.
-      result = await withCallDeadline(deadline, inspect);
-    } catch (error) {
-      if (!(error instanceof TransientGitHubError) || Date.now() >= deadline) throw error;
-    }
-    if (result?.done) return result.value;
-    if (result && Date.now() >= deadline) {
-      let finalValue: unknown = result.value;
-      if (onTimeout) {
-        try { finalValue = await withCallDeadline(deadline, () => onTimeout(result.value)); } catch {}
-      }
-      assert(false, `Timed out waiting: ${JSON.stringify(finalValue)} Pass --timeout <seconds> to wait longer.`);
-    }
-    await new Promise(resolve => setTimeout(resolve, Math.min(options.intervalMs, deadline - Date.now())));
+  const outcome = await pollUntil(inspect, options);
+  if (outcome.status === "done") return outcome.value;
+  if (outcome.transientError) throw outcome.transientError;
+  let finalValue: unknown = outcome.value;
+  if (onTimeout) {
+    try { finalValue = await withCallDeadline(Date.now(), () => onTimeout(outcome.value)); } catch {}
   }
+  assert(false, `Timed out waiting: ${JSON.stringify(finalValue)} Pass --timeout <seconds> to wait longer.`);
 }

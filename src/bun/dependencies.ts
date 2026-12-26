@@ -25,7 +25,7 @@ const USAGE = `Usage:
   agent-tool bun update --resolved <name>... [--cwd <dir>]
   agent-tool bun remove <name>... [--cwd <dir>]
   agent-tool bun test [--cwd <dir>] [--log] [-- args...]
-  agent-tool bun x <executable> [--cwd <dir>] [--log] [-- args...]`;
+  agent-tool bun x <executable> [--bun] [--cwd <dir>] [--log] [-- args...]`;
 
 type Manifest = Record<string, unknown> & Partial<Record<Section, Record<string, string>>>;
 interface Requested { name: string; spec?: string }

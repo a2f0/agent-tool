@@ -3,7 +3,20 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { breakingMerges, classify, lastGreen, latestRuns, openRepairs, outcome, requiredStates, type WorkflowRun } from "./baseHealth";
+import {
+  breakingMerges,
+  classify,
+  evaluateBaseHealthWait,
+  lastGreen,
+  latestRuns,
+  openRepairs,
+  outcome,
+  requiredStates,
+  waitForBaseHealth,
+  type BaseHealthReport,
+  type WorkflowRun,
+} from "./baseHealth";
+import { TransientGitHubError } from "../system/githubRetry";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
 const directories: string[] = [];
@@ -97,8 +110,20 @@ function githubFixture(state: Record<string, unknown>, config: Record<string, un
   const bin = path.join(root, ".git/bin"); mkdirSync(bin);
   const stateFile = path.join(root, ".git/state.json"); writeFileSync(stateFile, JSON.stringify(state));
   writeFileSync(path.join(bin, "gh"), `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
-const a = process.argv.slice(2), s = JSON.parse(readFileSync(process.env.API_STATE, "utf8"));
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const a = process.argv.slice(2);
+const raw = JSON.parse(readFileSync(process.env.API_STATE, "utf8"));
+let s = raw;
+if (Array.isArray(raw.sequence)) {
+  const counterFile = process.env.API_STATE + ".idx";
+  const count = existsSync(counterFile) ? Number(readFileSync(counterFile, "utf8")) : 0;
+  if (a[0] === "api" && (a[1] ?? "").startsWith("repos/o/r/branches/")) {
+    writeFileSync(counterFile, String(count + 1));
+    s = raw.sequence[Math.min(count, raw.sequence.length - 1)];
+  } else {
+    s = raw.sequence[Math.min(Math.max(0, count - 1), raw.sequence.length - 1)];
+  }
+}
 appendFileSync(process.env.API_STATE + ".calls", JSON.stringify(a) + "\\n");
 const say = value => console.log(JSON.stringify(value)), path = a[1] ?? "";
 if (a[0] === "repo") say({ nameWithOwner: "o/r", defaultBranchRef: { name: "main" }, url: "https://github.com/o/r", sshUrl: "git@github.com:o/r.git" });
@@ -106,8 +131,17 @@ else if (a[0] === "api" && path.startsWith("repos/o/r/branches/")) say({ sha: s.
 else if (a[0] === "api" && path.startsWith("repos/o/r/actions/runs?")) say(s.runs);
 else if (a[0] === "api" && a[1] === "--paginate" && /check-runs/.test(a[2])) for (const check of s.checkRuns ?? []) say(check);
 else if (a[0] === "api" && a[1] === "--paginate" && /\\/status\\?/.test(a[2])) for (const status of s.statuses ?? []) say(status);
-else if (a[0] === "api" && a[1] === "--paginate" && /actions\\/runs\\/\\d+\\/jobs/.test(a[2])) for (const job of s.jobs[a[2].match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
-else if (a[0] === "api" && path.includes("/compare/")) say({ commits: s.compare ?? [] });
+else if (a[0] === "api" && a[1] === "--paginate" && /actions\\/runs\\/\\d+\\/jobs/.test(a[2])) for (const job of (s.jobs ?? {})[a[2].match(/runs\\/(\\d+)\\/jobs/)[1]] ?? []) say(job);
+else if (a[0] === "api" && path.includes("/compare/")) {
+  if (a.includes("{status}")) {
+    const spec = path.split("/compare/")[1];
+    const status = (s.compareStatus ?? {})[spec] ?? "behind";
+    if (status === "404") { console.error("gh: Not Found (HTTP 404)"); process.exit(1); }
+    say({ status });
+  } else {
+    say({ commits: s.compare ?? [] });
+  }
+}
 else if (a[0] === "pr" && a.includes("merged")) say(s.merged ?? []);
 else if (a[0] === "pr" && a.includes("open")) say(s.open ?? []);
 else { console.error("unexpected gh call " + a.join(" ")); process.exit(1); }
@@ -196,6 +230,237 @@ test("a failure without a green run in the window says how to widen it, and opti
   const report = JSON.parse(f.health(["--branch", "main"]).stdout);
   expect(report).toMatchObject({ status: "red", lastGreen: null, breakingRange: null, failingJobs: [{ job: "test", conclusion: "timed_out" }] });
   expect(report.notes[0]).toContain("raise --limit");
-  for (const args of [["--limit", "0"], ["--limit", "101"], ["--limit", "x"], ["extra"]]) expect(f.health(args).status).toBe(1);
+  for (const args of [
+    ["--limit", "0"],
+    ["--limit", "101"],
+    ["--limit", "x"],
+    ["extra"],
+    ["--timeout", "10"],
+    ["--interval", "5"],
+    ["--expect-tip", tip],
+    ["--wait", "--timeout", "-1"],
+    ["--wait", "--interval", "0"],
+    ["--wait", "--interval", "61"],
+    ["--wait", "--expect-tip", "not-an-oid"],
+  ]) expect(f.health(args).status).toBe(1);
   expect(f.health(["--branch", "bad..name"]).stderr).toContain("Invalid branch name");
+}, 60_000);
+
+function sampleReport(overrides: Partial<BaseHealthReport> = {}): BaseHealthReport {
+  return {
+    repo: "o/r",
+    branch: "main",
+    status: "green",
+    tip: { oid: tip, hasRuns: true },
+    inProgress: false,
+    workflows: [],
+    requiredChecks: [],
+    failingJobs: [],
+    lastGreen: null,
+    breakingRange: null,
+    openRepairs: [],
+    limit: 30,
+    notes: [],
+    ...overrides,
+  };
+}
+
+test("evaluateBaseHealthWait classifies settled and waiting states cleanly", () => {
+  const failingOnTip = [{ name: "CI", runId: 2, url: "u2", headOid: tip, onTip: true, status: "completed", conclusion: "failure", outcome: "failing" as const }];
+  const failingOffTip = [{ name: "CI", runId: 1, url: "u1", headOid: older, onTip: false, status: "completed", conclusion: "failure", outcome: "failing" as const }];
+  expect(evaluateBaseHealthWait(sampleReport({ status: "red", workflows: failingOnTip }), null, true).status).toBe("settled");
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: false },
+    workflows: failingOffTip,
+    requiredChecks: [{ name: "verify", workflow: "CI", outcome: "failing", conclusion: "failure", url: "u" }],
+  }), null, true).status).toBe("settled");
+  // Red carried over from an older commit waits while the tip has no runs yet or still has in-progress runs.
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: false },
+    workflows: failingOffTip,
+  }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("earlier commit") });
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: true },
+    inProgress: true,
+    workflows: [...failingOffTip, { name: "Lint", runId: 3, url: "u3", headOid: tip, onTip: true, status: "in_progress", conclusion: null, outcome: "pending" }],
+  }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("in progress") });
+  // Once the tip's own runs have finished (e.g. a path-filtered workflow stayed red), red settles.
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: true },
+    inProgress: false,
+    workflows: [...failingOffTip, { name: "Docs", runId: 4, url: "u4", headOid: tip, onTip: true, status: "completed", conclusion: "success", outcome: "passing" }],
+  }), null, true).status).toBe("settled");
+  expect(evaluateBaseHealthWait(sampleReport({ status: "no-ci", tip: { oid: tip, hasRuns: false } }), null, true).status).toBe("settled");
+  expect(evaluateBaseHealthWait(sampleReport({ status: "green", tip: { oid: tip, hasRuns: true } }), null, true).status).toBe("settled");
+  expect(evaluateBaseHealthWait(sampleReport({ status: "green", tip: { oid: tip, hasRuns: false } }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("No push run has started") });
+  expect(evaluateBaseHealthWait(sampleReport({ status: "pending" }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("still pending") });
+  // When --expect-tip has not appeared yet, even red/green/no-ci on the prior tip keeps waiting.
+  for (const status of ["green", "red", "no-ci", "pending"] as const) {
+    expect(evaluateBaseHealthWait(sampleReport({ status, tip: { oid: older, hasRuns: true }, workflows: status === "red" ? failingOnTip : [] }), tip, false)).toMatchObject({
+      status: "waiting",
+      reason: expect.stringContaining(`Expected tip ${tip}`),
+    });
+  }
+});
+
+test("waitForBaseHealth polls instantaneously with fake clock until settled, retries transient errors, and emits timedOut on deadline", async () => {
+  let clock = 0;
+  const sleeps: number[] = [];
+  const sleep = async (ms: number) => { sleeps.push(ms); clock += ms; };
+  const newerTip = "d".repeat(40);
+
+  // Polls: lagging old tip -> expected tip without runs -> expected tip pending -> newer descendant green with runs.
+  const observations = [
+    sampleReport({ status: "green", tip: { oid: older, hasRuns: true } }),
+    sampleReport({ status: "green", tip: { oid: tip, hasRuns: false } }),
+    sampleReport({ status: "pending", tip: { oid: tip, hasRuns: true }, inProgress: true }),
+    sampleReport({ status: "green", tip: { oid: newerTip, hasRuns: true } }),
+  ];
+  let idx = 0;
+  const settled = await waitForBaseHealth(() => observations[idx++]!, {
+    timeoutMs: 600_000,
+    intervalMs: 15_000,
+    expectTip: tip,
+    isTipReached: (current, expected) => current === expected || current === newerTip,
+    now: () => clock,
+    sleep,
+  });
+  expect(settled.timedOut).toBe(false);
+  expect(settled.status).toBe("green");
+  expect(settled.tip).toEqual({ oid: newerTip, hasRuns: true });
+  expect(sleeps).toEqual([15_000, 15_000, 15_000]);
+
+  // Transient GitHub error before deadline is skipped and recovers on next tick.
+  clock = 0;
+  let attempts = 0;
+  const recovered = await waitForBaseHealth(() => {
+    attempts++;
+    if (attempts === 1) throw new TransientGitHubError(4, new Error("HTTP 502"));
+    return sampleReport({ status: "green", tip: { oid: tip, hasRuns: true } });
+  }, { timeoutMs: 30_000, intervalMs: 5_000, now: () => clock, sleep });
+  expect(recovered.timedOut).toBe(false);
+  expect(attempts).toBe(2);
+
+  // Deadline expiry returns latest report with timedOut: true and a clear note.
+  clock = 0;
+  const timedOut = await waitForBaseHealth(
+    () => sampleReport({ status: "green", tip: { oid: tip, hasRuns: false }, notes: ["path filter note"] }),
+    { timeoutMs: 25_000, intervalMs: 10_000, now: () => clock, sleep },
+  );
+  expect(timedOut.timedOut).toBe(true);
+  expect(timedOut.status).toBe("green");
+  expect(timedOut.notes).toEqual([
+    "path filter note",
+    expect.stringContaining("Timed out after 25s waiting for base-health on main to settle"),
+  ]);
+
+  // Transient error on the final poll after an earlier waiting snapshot preserves that snapshot with timedOut: true.
+  clock = 0;
+  let finalErrAttempts = 0;
+  const preserved = await waitForBaseHealth(() => {
+    finalErrAttempts++;
+    if (finalErrAttempts === 1) return sampleReport({ status: "pending", tip: { oid: tip, hasRuns: true }, inProgress: true });
+    throw new TransientGitHubError(4, new Error("HTTP 503"));
+  }, { timeoutMs: 10_000, intervalMs: 10_000, now: () => clock, sleep });
+  expect(preserved.timedOut).toBe(true);
+  expect(preserved.status).toBe("pending");
+  expect(preserved.notes.at(-1)).toContain("Last poll failed transiently");
+
+  // If no poll ever succeeded before the deadline, transient error still throws.
+  clock = 0;
+  await expect(waitForBaseHealth(() => {
+    throw new TransientGitHubError(4, new Error("HTTP 502"));
+  }, { timeoutMs: 0, intervalMs: 1_000, now: () => clock, sleep })).rejects.toThrow("HTTP 502");
+});
+
+test("CLI repo base-health --wait settles on green, red, no-ci, expect-tip, and timeout", () => {
+  // Pending -> green with runs settles with exit 0 and timedOut: false.
+  let f = githubFixture({
+    sequence: [
+      { tip, runs: [run(2, 1, "CI", tip, null, "2026-11-02T00:00:00Z", "in_progress")] },
+      { tip, runs: [run(2, 1, "CI", tip, "success", "2026-11-02T00:00:00Z")] },
+    ],
+  });
+  let res = f.health(["--wait", "--interval", "1", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
+
+  // Repair merge onto a red base: old failed run (no tip runs yet) -> tip pending -> tip green settles with exit 0.
+  f = githubFixture({
+    sequence: [
+      { tip, runs: [run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")], jobs: { 1: [{ id: 11, name: "verify", status: "completed", conclusion: "failure", url: "u1" }] }, open: [] },
+      { tip, runs: [run(2, 1, "CI", tip, null, "2026-11-02T00:00:00Z", "in_progress"), run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")] },
+      { tip, runs: [run(2, 1, "CI", tip, "success", "2026-11-02T00:00:00Z"), run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")] },
+    ],
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--interval", "1", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
+
+  // Red stops immediately with full report and exit 1.
+  f = githubFixture({
+    tip,
+    runs: [run(3, 1, "CI", tip, "failure", "2026-11-03T00:00:00Z")],
+    jobs: { 3: [{ id: 31, name: "verify", status: "completed", conclusion: "failure", url: "u" }] },
+    open: [],
+  });
+  res = f.health(["--wait", "--timeout", "10"]);
+  expect(res.status).toBe(1);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "red", timedOut: false, failingJobs: [{ job: "verify" }] });
+
+  // no-ci stops immediately with exit 0.
+  f = githubFixture({ tip, runs: [] });
+  res = f.health(["--wait", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "no-ci", timedOut: false });
+
+  // Timeout 0 on !tip.hasRuns returns timedOut: true with note and exit 1.
+  f = githubFixture({ tip, runs: [run(1, 1, "CI", older, "success", "2026-11-01T00:00:00Z")] });
+  res = f.health(["--wait", "--timeout", "0"]);
+  expect(res.status).toBe(1);
+  const timedReport = JSON.parse(res.stdout);
+  expect(timedReport).toMatchObject({ status: "green", timedOut: true, tip: { oid: tip, hasRuns: false } });
+  expect(timedReport.notes.at(-1)).toContain("Timed out after 0s");
+
+  // --expect-tip accepts a newer descendant commit via GitHub compare API.
+  const newerTip = "d".repeat(40);
+  f = githubFixture({
+    tip: newerTip,
+    runs: [run(4, 1, "CI", newerTip, "success", "2026-11-04T00:00:00Z")],
+    compareStatus: { [`${tip}...${newerTip}`]: "ahead" },
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--timeout", "0"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: newerTip, hasRuns: true } });
+
+  // --expect-tip waits when branch tip is still behind expectTip, timing out with a clear note.
+  f = githubFixture({
+    tip: older,
+    runs: [run(1, 1, "CI", older, "success", "2026-11-01T00:00:00Z")],
+    compareStatus: { [`${tip}...${older}`]: "behind" },
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--timeout", "0"]);
+  expect(res.status).toBe(1);
+  expect(JSON.parse(res.stdout)).toMatchObject({
+    status: "green",
+    timedOut: true,
+    tip: { oid: older, hasRuns: true },
+    notes: [expect.stringContaining(`Expected tip ${tip}`)],
+  });
+
+  // --expect-tip treats a GitHub compare 404 (commit not propagated yet) as waiting rather than throwing,
+  // and does not cache the 404 so a later poll succeeds once the tip catches up.
+  f = githubFixture({
+    sequence: [
+      { tip: older, runs: [run(1, 1, "CI", older, "success", "2026-11-01T00:00:00Z")], compareStatus: { [`${tip}...${older}`]: "404" } },
+      { tip, runs: [run(2, 1, "CI", tip, "success", "2026-11-02T00:00:00Z")] },
+    ],
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--interval", "1", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
 }, 60_000);
