@@ -3,6 +3,55 @@ import { stripVTControlCharacters } from "node:util";
 
 export interface OutputLimits { maxBytes: number; tailLines: number }
 export const DEFAULT_LIMITS: OutputLimits = { maxBytes: 4096, tailLines: 40 };
+export const FULL_FAILURE_LIMITS: OutputLimits = { maxBytes: 512 * 1024, tailLines: Infinity };
+export const RUN_NESTED_ENV = "AGENT_TOOL_RUN_NESTED";
+
+const sleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+const WRITE_RETRY_MS = 10_000;
+
+/** Write every byte to `fd`, retrying partial writes, EINTR, and transient EAGAIN on non-blocking pipes. */
+export function writeAllSync(fd: number, value: string): void {
+  const buffer = Buffer.from(value, "utf8");
+  let offset = 0;
+  let retryDeadline = 0;
+  while (offset < buffer.length) {
+    try {
+      const written = writeSync(fd, buffer, offset, buffer.length - offset);
+      if (written === 0) break;
+      offset += written;
+      retryDeadline = 0;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EINTR") continue;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+        const now = performance.now();
+        retryDeadline ||= now + WRITE_RETRY_MS;
+        if (now >= retryDeadline) throw error;
+        Atomics.wait(sleepBuffer, 0, 0, 5);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false" && normalized !== "no" && normalized !== "off";
+}
+
+export function isCi(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env.CI);
+}
+
+export function isGitHubActions(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env.GITHUB_ACTIONS);
+}
+
+export function isNestedRun(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTruthyEnv(env[RUN_NESTED_ENV]);
+}
 
 export function outputLimit(flag: string, value: string | undefined): number {
   const maximum = flag === "--max-bytes" ? 65536 : 1000;
@@ -23,11 +72,17 @@ export function logTail(file: string, limits: OutputLimits): { text: string; byt
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("Log inspection requires a regular file.");
     const buffer = Buffer.alloc(Math.min(stat.size, limits.maxBytes));
-    const size = readSync(fd, buffer, 0, buffer.length, Math.max(0, stat.size - buffer.length));
+    const start = Math.max(0, stat.size - buffer.length);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = readSync(fd, buffer, size, buffer.length - size, start + size);
+      if (read === 0) break;
+      size += read;
+    }
     let text = plainText(buffer.subarray(0, size).toString("utf8"));
     const lines = text.replace(/\n$/, "").split("\n");
     let truncated = stat.size > size || lines.length > limits.tailLines;
-    text = lines.slice(-limits.tailLines).join("\n");
+    text = Number.isFinite(limits.tailLines) ? lines.slice(-limits.tailLines).join("\n") : lines.join("\n");
     // Invalid UTF-8 can expand to replacement characters; enforce the byte cap
     // after decoding and terminal-control removal as well.
     const encoded = Buffer.from(text);
@@ -43,8 +98,8 @@ export function logTail(file: string, limits: OutputLimits): { text: string; byt
 
 export function printLogTail(file: string, limits: OutputLimits, fd = 1): void {
   const tail = logTail(file, limits);
-  writeSync(fd, `${JSON.stringify({ log: file, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
-  if (tail.text) writeSync(fd, `${tail.text}\n`);
+  writeAllSync(fd, `${JSON.stringify({ log: file, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
+  if (tail.text) writeAllSync(fd, `${tail.text}\n`);
 }
 
 export function inspectLog(args: string[]): number {

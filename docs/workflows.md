@@ -288,7 +288,9 @@ do not act on this one. It then runs, in order:
 2. The declared `steps`, through the run-group runner with the label
    `push-gate`, so every push leaves a source-bound report with per-step
    durations in `agent-tool runs list`. A failing step refuses the push with
-   that step's exit status. A push that only deletes refs skips the steps.
+   that step's exit status, and inherits run-group's CI/nested full-log default
+   on stderr (without an explicit `--on-fail` flag). A push that only deletes
+   refs skips the steps.
 3. A budget check: when the whole gate took longer than `budgetSeconds`, it
    warns on stderr with the three slowest steps and says to move them to CI.
    The warning never changes the exit status.
@@ -1182,7 +1184,7 @@ Relative run-group plan paths are resolved from the repository root, including
 when invoked from a subdirectory; child steps also run from that root.
 
 ```sh
-agent-tool run-group scripts/testing/verify.json
+agent-tool run-group scripts/testing/verify.json [--on-fail tail|full]
 agent-tool runs list --head <tested-head>
 agent-tool runs list --branch chore/maintenance --since 2026-10-01
 ```
@@ -1198,7 +1200,15 @@ after the group has finished changes neither its report nor its exit status. A S
 coordinator leaves an incomplete record, never a passed group. A child
 signal fails its step and finalizes the group report. Group stdout is one JSON
 report containing the per-step receipts. Failure
-stops subsequent steps, and source changes invalidate a zero-exit command.
+stops subsequent steps; source changes invalidate a zero-exit command (exit 1),
+while a failing step that also changes source state preserves its own exit code
+and receipt and records the drift in `error`. On failure, local runs print the
+compact 4 KiB / 40-line tail to stderr (`--on-fail tail`), whereas CI (`CI`
+truthy), nested invocations (`AGENT_TOOL_RUN_NESTED=1`), or `--on-fail full`
+emit the failing step's bounded sanitized log (up to 512 KiB) to stderr after
+the JSON report, wrapped in `::group::Failed step log: <label>` /
+`::endgroup::` for top-level GitHub Actions runs (`GITHUB_ACTIONS` truthy)
+unless the log already contains its own group markers.
 Reports are atomically updated under the common Git directory's
 `agent-tool/runs/`, persist across branch cleanup, and are not committed.
 Ignored dependencies/build outputs are excluded from source fingerprints. An
