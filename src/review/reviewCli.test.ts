@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -947,4 +947,49 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     expect(warningCount).toBe(1);
     expect(readFileSync(setup.cooldownsFile, "utf8")).toBe("{broken json");
   }, 60_000);
+
+  test("real SIGTERM during primary with --fallback never starts fallback and removes the snapshot", async () => {
+    const setup = createReviewFixture();
+    const readyFile = path.join(setup.root, "primary-ready.txt");
+    const fallbackMarker = path.join(setup.root, "fallback-started");
+    const q = (v: string) => JSON.stringify(v);
+
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\nawk '/^Repository root: /{print substr($0, 18)}' > ${q(readyFile)}\nsleep 30\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(setup.bin, "agy"),
+      `#!/bin/sh\ntouch ${q(fallbackMarker)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"VERDICT: CLEAN\\n"}}'\n`,
+      { mode: 0o755 },
+    );
+
+    const child = spawn(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "agy", "--base", "main"],
+      { cwd: setup.repo, env: setup.env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+
+    const deadline = Date.now() + 10_000;
+    while ((!existsSync(readyFile) || readFileSync(readyFile, "utf8").trim().length === 0) && Date.now() < deadline) {
+      await Bun.sleep(25);
+    }
+    const snapshotRoot = readFileSync(readyFile, "utf8").trim();
+    expect(snapshotRoot.length).toBeGreaterThan(0);
+    expect(existsSync(snapshotRoot)).toBe(true);
+
+    child.kill("SIGTERM");
+    const closed = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+
+    expect(closed.signal === "SIGTERM" || closed.code !== 0).toBe(true);
+    expect(existsSync(fallbackMarker)).toBe(false);
+    expect(existsSync(snapshotRoot)).toBe(false);
+    expect(parseReceipts(stderr)).toHaveLength(1);
+    expect(parseReceipts(stderr)[0]).toMatchObject({ reviewer: "claude", verdict: null, reason: "interrupted" });
+  }, 30_000);
 });

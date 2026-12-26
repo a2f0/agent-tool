@@ -785,7 +785,11 @@ dotfiles checkout. Without the file every reviewer is enabled.
 and `opencode`. Optional `review.order` lists distinct preferred reviewers in
 selection order for `review auto` and bare `--fallback` (any enabled reviewers
 not named follow in canonical order, and disabled reviewers are always
-excluded). `review` and the legacy `solicit*Review` actions refuse a
+excluded). Omitting `review.order` stays backwards compatible with older
+releases; setting `review.order` in a shared `config.json` requires
+`@a2f0/agent-tool` `0.1.114` or newer in every repository that reads that file,
+because earlier releases reject unknown `review.*` keys. `review` and the legacy
+`solicit*Review` actions refuse a
 disabled reviewer before taking a snapshot or starting a process, naming the
 file and the reviewers still enabled. `doctor` lists `reviewers.enabled`,
 `reviewers.disabled`, `reviewers.order`, and active non-expired

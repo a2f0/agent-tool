@@ -248,12 +248,60 @@ function prepareCooldownTarget(filePath: string): string {
   return realTarget;
 }
 
+function readLockToken(lockPath: string): string | null {
+  const file = readRegularFile(lockPath);
+  if (file.status !== "file") return null;
+  try {
+    const parsed = JSON.parse(file.contents);
+    return isRecord(parsed) && typeof parsed.token === "string" ? parsed.token : null;
+  } catch {
+    return null;
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string, token: string): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  try {
+    writeFileSync(reclaimPath, `${JSON.stringify({ pid: process.pid, token, at: Date.now() })}\n`, {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      try {
+        const reclaimStats = lstatSync(reclaimPath);
+        if (reclaimStats.isFile() && Date.now() - reclaimStats.mtimeMs > STALE_LOCK_MS) {
+          rmSync(reclaimPath, { force: true });
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    const stats = lstatSync(lockPath);
+    if (stats.isFile() && Date.now() - stats.mtimeMs > STALE_LOCK_MS) {
+      rmSync(lockPath, { force: true });
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (readLockToken(reclaimPath) === token) {
+      try {
+        rmSync(reclaimPath, { force: true });
+      } catch {}
+    }
+  }
+}
+
 function withCooldownLock<T>(realTarget: string, work: () => T): T {
   const lockPath = `${realTarget}.lock`;
+  const token = randomUUID();
   let acquired = false;
   for (let attempt = 0; attempt <= LOCK_RETRY_COUNT; attempt += 1) {
     try {
-      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, {
+      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, token, at: Date.now() })}\n`, {
         flag: "wx",
         mode: 0o600,
       });
@@ -264,8 +312,7 @@ function withCooldownLock<T>(realTarget: string, work: () => T): T {
       try {
         const stats = lstatSync(lockPath);
         if (stats.isFile() && Date.now() - stats.mtimeMs > STALE_LOCK_MS) {
-          rmSync(lockPath, { force: true });
-          continue;
+          if (tryReclaimStaleLock(lockPath, token)) continue;
         }
       } catch {
         continue;
@@ -279,9 +326,11 @@ function withCooldownLock<T>(realTarget: string, work: () => T): T {
   try {
     return work();
   } finally {
-    try {
-      rmSync(lockPath, { force: true });
-    } catch {}
+    if (readLockToken(lockPath) === token) {
+      try {
+        rmSync(lockPath, { force: true });
+      } catch {}
+    }
   }
 }
 
