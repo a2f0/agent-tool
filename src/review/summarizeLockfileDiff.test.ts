@@ -1630,5 +1630,34 @@ describe("summarizeLockfileDiff", () => {
     const cargoMultiRes = summarizeLockfileDiff(cargoMultiVersion, { maxSectionBytes: 200 });
     expect(cargoMultiRes).toContain("#   ~ syn: 1.0.109, 2.0.1 -> 2.0.2");
     expect(cargoMultiRes).not.toContain("resolved source removed");
+
+    // 13. Workspace-nested `packages/web/node_modules/lodash` `"name"` substitution (no `resolved`), bun.lock dual-slot non-registry spec, and `eventsource` non-false-positive.
+    const nestedWorkspaceName = makeSection("package-lock.json", [
+      '+    "packages/web/node_modules/lodash": {',
+      '+      "name": "evil",',
+      '+      "version": "1.0.0"',
+      '+    },',
+      '     "node_modules/app": {',
+      '       "dependencies": {',
+      '+        "eventsource": "^2.0.2"',
+      '       }',
+      '     },',
+      ...pad,
+    ]);
+    const nestedWsRes = summarizeLockfileDiff(nestedWorkspaceName, { maxSectionBytes: 200 });
+    expect(nestedWsRes).toContain(
+      "! packages/web/node_modules/lodash: name field substitutes evil (for lodash)",
+    );
+    expect(nestedWsRes).not.toContain("non-canonical");
+    expect(nestedWsRes).not.toContain("eventsource");
+
+    const bunDualSlot = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.20", "", {}, "sha512-old"],',
+      '+    "lodash": ["lodash@https://evil.example/x.tgz", "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz", {}, "sha512-new"],',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunDualSlot, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> https://evil.example/x.tgz)",
+    );
   });
 });

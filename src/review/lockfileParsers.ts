@@ -86,7 +86,7 @@ const SINGLE_BENIGN_METADATA_LINE =
 
 /** Detects smuggled/non-canonical resolution, integrity, URL, or JSON-escaped lines inside package entries. */
 const NON_CANONICAL_SECURITY_HINT =
-  /(?:["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=\s]|https?:\/\/|git\+|file:|\\u[0-9a-f]{4})/i;
+  /(?:(?<![\w-])["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=\s]|https?:\/\/|git\+|file:|\\u[0-9a-f]{4})/i;
 
 const BUN_DIRECTIVE_BLOCK_OPENER =
   /^(\s*)"(trustedDependencies|overrides|patchedDependencies)":\s*([\[{])(.*)$/;
@@ -482,35 +482,30 @@ export interface BunSectionTransition {
 const BUN_OTHER_SECTION: BunSection = { status: "other" };
 const BUN_PACKAGES_SECTION: BunSection = { status: "packages" };
 
-function resolveBunSectionFromBlob(
-  headLines: readonly string[],
-  newStartLine: number,
-): BunSection {
-  let sawBlockClose = false;
-  let sawTopClose = false;
-  for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
-    const line = headLines[i]!.replace(/\r$/, "");
-    if (!sawBlockClose) {
-      const open = BUN_DIRECTIVE_BLOCK_OPENER.exec(line);
-      if (open) {
-        const closer: "]" | "}" = open[3] === "[" ? "]" : "}";
-        if (!open[4]!.includes(closer)) {
-          return { status: "directive", name: open[2]!, indent: open[1]!.length, closer };
-        }
-      }
-    }
-    if (/^\s{0,4}"packages":\s*\{\s*$/.test(line)) {
-      return sawTopClose ? BUN_OTHER_SECTION : BUN_PACKAGES_SECTION;
-    }
-    if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(line)) return BUN_OTHER_SECTION;
-    if (/^  \},?\s*$/.test(line)) {
-      sawTopClose = true;
-      sawBlockClose = true;
-    } else if (/^\s{0,4}[\]}],?\s*$/.test(line) || /^\s*],?$/.test(line)) {
-      sawBlockClose = true;
-    }
+function buildBunHunkContexts(
+  blobLines: readonly string[],
+  startLines: readonly number[],
+): Map<number, BunSection> {
+  const contexts = new Map<number, BunSection>();
+  if (startLines.length === 0) return contexts;
+  const needed = new Set(startLines);
+  let maxStart = 0;
+  for (const s of needed) {
+    if (s > maxStart) maxStart = s;
   }
-  return BUN_OTHER_SECTION;
+  let state: BunSection = BUN_OTHER_SECTION;
+  const limit = Math.min(maxStart - 1, blobLines.length);
+  for (let i = 0; i < limit; i += 1) {
+    const oneBased = i + 1;
+    if (needed.has(oneBased)) contexts.set(oneBased, state);
+    const line = blobLines[i]!.replace(/\r$/, "");
+    if (line.length > MAX_PARSEABLE_LINE_LENGTH) continue;
+    state = transitionBunSection(state, line).next;
+  }
+  for (const s of needed) {
+    if (!contexts.has(s)) contexts.set(s, state);
+  }
+  return contexts;
 }
 
 export function transitionBunSection(current: BunSection, body: string): BunSectionTransition {
@@ -560,6 +555,19 @@ function parseBunLockHunks(
   baseLines: readonly string[] | null,
 ): void {
   const entryPattern = /^\s*"([^"]+)":\s*(\[\s*"([^"]+)"(.*))$/;
+  const oldStarts: number[] = [];
+  const newStarts: number[] = [];
+  if (headLines || baseLines) {
+    for (const line of hunkLines) {
+      const hm = HUNK_HEADER.exec(line);
+      if (hm) {
+        oldStarts.push(Number.parseInt(hm[1]!, 10));
+        newStarts.push(Number.parseInt(hm[2]!, 10));
+      }
+    }
+  }
+  const headContexts = headLines ? buildBunHunkContexts(headLines, newStarts) : null;
+  const baseContexts = baseLines ? buildBunHunkContexts(baseLines, oldStarts) : null;
   let oldSection: BunSection = BUN_OTHER_SECTION;
   let newSection: BunSection = BUN_OTHER_SECTION;
   for (const line of hunkLines) {
@@ -567,8 +575,8 @@ function parseBunLockHunks(
     if (hunkMatch) {
       const oldStart = Number.parseInt(hunkMatch[1]!, 10);
       const newStart = Number.parseInt(hunkMatch[2]!, 10);
-      const newResolved = headLines ? resolveBunSectionFromBlob(headLines, newStart) : BUN_OTHER_SECTION;
-      const oldResolved = baseLines ? resolveBunSectionFromBlob(baseLines, oldStart) : newResolved;
+      const newResolved = headContexts?.get(newStart) ?? BUN_OTHER_SECTION;
+      const oldResolved = baseContexts?.get(oldStart) ?? newResolved;
       oldSection = oldResolved;
       newSection = newResolved;
       continue;
@@ -645,10 +653,17 @@ function parseBunLockHunks(
     }
     recordEntry(target, key, displayVersion);
     if (rest.length > 0) recordMeta(metaTarget, key, displayVersion, rest);
-    const baseOrigin =
+    const specOrigin = classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey, false);
+    const regOrigin =
       registryUrl.length > 0
         ? classifySourceOrigin(registryUrl, "bun.lock", leafKey, true, rawSpecVersion)
-        : classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey, false) ?? "default";
+        : null;
+    const baseOrigin =
+      specOrigin !== null && specOrigin !== "default"
+        ? regOrigin !== null && regOrigin !== "default" && regOrigin !== specOrigin
+          ? `${specOrigin} / ${regOrigin}`
+          : specOrigin
+        : regOrigin ?? specOrigin ?? "default";
     const finalOrigin = substituted
       ? baseOrigin && baseOrigin !== "default"
         ? `${baseOrigin} / ${spec} (substitutes ${key})`
@@ -919,7 +934,7 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     const match = /^\s*"([^"]*)":\s*\{$/.exec(trimmedEnd);
     if (match) {
       const key = match[1]!;
-      const isNodeModules = key.startsWith("node_modules/");
+      const isNodeModules = /(?:^|\/)node_modules\//.test(key);
       return {
         pkg:
           key.length === 0 || PACKAGE_LOCK_META_KEYS.has(key)
@@ -968,7 +983,7 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
         return {
           pkg: key.replace(/^node_modules\//, ""),
           ver,
-          ...(key.startsWith("node_modules/") ? { isNodeModules: true } : {}),
+          ...(/(?:^|\/)node_modules\//.test(key) ? { isNodeModules: true } : {}),
         };
       }
     }
