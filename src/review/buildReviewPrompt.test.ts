@@ -270,18 +270,24 @@ describe("buildReviewPrompt", () => {
       sinceReview: {
         baseCommit: "1111111111111111111111111111111111111111",
         diff: "",
+        includesBaseMerge: true,
+        scopedToPrPaths: true,
       },
     });
     expect(emptyIncremental).not.toContain("## Additional Context (Untrusted Input)");
-    expect(emptyIncremental).toContain("No file content changes between previously reviewed commit");
+    expect(emptyIncremental).toContain("No file content changes on PR-touched paths between previously reviewed commit");
+    expect(emptyIncremental).toContain("commits from the base branch were merged after `1111111111111111111111111111111111111111`");
     expect(emptyIncremental).not.toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
 
     const offloadedContent = buildOffloadedDiffContents(params.diff, {
       baseCommit: "2222222222222222222222222222222222222222",
       diff: "+incremental-line",
+      includesBaseMerge: true,
+      scopedToPrPaths: true,
     });
     expect(offloadedContent).toContain("<BEGIN_UNTRUSTED_DIFF_");
     expect(offloadedContent).toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
+    expect(offloadedContent).toContain("scoped to PR-touched paths");
     expect(offloadedContent).toContain("+incremental-line");
 
     const offloadedPrompt = buildReviewPrompt({

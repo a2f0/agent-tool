@@ -216,16 +216,17 @@ Review prompts include the PR title (when open) and up to 50 commit subjects
 from `base..HEAD` inside a randomized untrusted metadata envelope, never as
 trusted instructions. Optional `--context-file <file>` reads a regular,
 non-symlink UTF-8 file of at most 64 KiB (resolved relative to the invoking
-directory) and wraps it in its own untrusted context envelope. Optional
-`--since-review <commit>` validates that `<commit>` is a strict ancestor of
-`HEAD` and includes the incremental diff since that commit in an untrusted
-envelope alongside the full PR diff (offloaded together when `agy` offloads
-oversized diffs). Oversized diff sections (over 50,000 bytes) for known
-lockfiles (`bun.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and
-`Cargo.lock`) are replaced with a deterministic summary of added, updated, and
-removed resolved package entries while leaving the full lockfile readable in
-the immutable snapshot; non-lockfile files and smaller lockfile diffs stay
-byte-for-byte unchanged.
+directory) and wraps it in its own untrusted context envelope. Optional `--since-review <commit>` validates that `<commit>` is a strict
+ancestor of `HEAD` and includes the incremental diff since that commit in an
+untrusted envelope alongside the full PR diff (scoped to PR-touched paths with
+a note when base commits were merged after `<commit>`, and offloaded together
+when `agy` offloads oversized diffs). Oversized diff sections (over 50,000
+bytes) for known lockfiles (`bun.lock`, `package-lock.json`, `pnpm-lock.yaml`,
+`yarn.lock`, and `Cargo.lock`) are replaced with a deterministic summary that
+flags same-version source/integrity changes and unparsed package keys first,
+followed by added, updated, and removed resolved package entries, while leaving
+the full lockfile readable in the immutable snapshot; non-lockfile files and
+smaller lockfile diffs stay byte-for-byte unchanged.
 
 #### Reviewer fallback and local cooldowns
 

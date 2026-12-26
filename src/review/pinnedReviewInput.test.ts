@@ -495,6 +495,7 @@ describe("withPinnedReviewInput", () => {
       featureContext,
       (input) => {
         expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
+        expect(input.sinceReview?.includesBaseMerge).toBeUndefined();
         expect(input.sinceReview?.diff).toContain("-reviewed");
         expect(input.sinceReview?.diff).toContain("+repaired");
         expect(input.sinceReview?.diff).toContain('# Binary files: 1 changed');
@@ -502,6 +503,36 @@ describe("withPinnedReviewInput", () => {
         // Full diff still shows base -> repaired.
         expect(input.diff).toContain("-base");
         expect(input.diff).toContain("+repaired");
+      },
+      { sinceReview: firstReviewHead },
+    );
+  });
+
+  test("scopes --since-review to PR-touched paths and flags base merges when base was merged after the previous review", async () => {
+    const { rootDir, headCommit: firstReviewHead } = createRepository();
+    // Advance main with an unrelated upstream file after the first review, then merge main into feature.
+    git(rootDir, "switch", "--quiet", "main");
+    writeFileSync(path.join(rootDir, "upstream-only.txt"), "upstream change\n");
+    git(rootDir, "add", "upstream-only.txt");
+    git(rootDir, "commit", "--quiet", "-m", "chore: upstream commit on main");
+    git(rootDir, "switch", "--quiet", "feature");
+    git(rootDir, "merge", "--quiet", "--no-edit", "main");
+    // Also make a follow-up edit to the PR's own file.
+    writeFileSync(path.join(rootDir, "tracked.txt"), "after-merge-repair\n");
+    git(rootDir, "add", "tracked.txt");
+    git(rootDir, "commit", "--quiet", "-m", "fix: post-merge repair");
+
+    await withPinnedReviewInput(
+      rootDir,
+      featureContext,
+      (input) => {
+        expect(input.sinceReview?.baseCommit).toBe(firstReviewHead);
+        expect(input.sinceReview?.includesBaseMerge).toBe(true);
+        expect(input.sinceReview?.scopedToPrPaths).toBe(true);
+        expect(input.sinceReview?.diff).toContain("+after-merge-repair");
+        // Unrelated upstream file merged from main is excluded from the incremental diff.
+        expect(input.sinceReview?.diff).not.toContain("upstream-only.txt");
+        expect(input.sinceReview?.diff).not.toContain("upstream change");
       },
       { sinceReview: firstReviewHead },
     );

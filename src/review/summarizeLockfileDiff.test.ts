@@ -207,4 +207,132 @@ describe("summarizeLockfileDiff", () => {
     expect(preserved).toContain("# Lockfile diff summarized");
     expect(preserved).toContain('# Binary files: 1 changed\nA "logo.png": absent -> binary 10 bytes (blob abc)');
   });
+
+  test("flags same-version source, registry, or integrity changes first across all five lockfile formats", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. bun.lock: same version, changed registry URL / integrity hash.
+    const bunTampered = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.21", "", {}, "sha512-good"],',
+      '+    "lodash": ["lodash@4.17.21", "https://evil.example/lodash.tgz", {}, "sha512-evil"],',
+      '+    "aaa-added": ["aaa-added@1.0.0", "", {}, "sha512-add"],',
+      ...pad,
+    ]);
+    const bunRes = summarizeLockfileDiff(bunTampered, { maxSectionBytes: 200, maxListedChanges: 1 });
+    expect(bunRes).toContain("1 source/integrity/flagged, 1 added, 0 removed, 0 updated");
+    // Flagged tamper entry appears BEFORE newly added entries even when truncated to 1!
+    expect(bunRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
+    expect(bunRes).toContain("#   ... (1 more package change omitted)");
+
+    // 2. package-lock.json: same context version, changed resolved URL & integrity.
+    const npmTampered = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '       "version": "4.17.21",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz",',
+      '-      "integrity": "sha512-good"',
+      '+      "resolved": "https://evil.example/lodash.tgz",',
+      '+      "integrity": "sha512-evil"',
+      '     },',
+      ...pad,
+    ]);
+    const npmRes = summarizeLockfileDiff(npmTampered, { maxSectionBytes: 200 });
+    expect(npmRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
+
+    // 3. pnpm-lock.yaml: same context package header, changed resolution integrity.
+    const pnpmTampered = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "   lodash@4.17.21:",
+      "-    resolution: {integrity: sha512-good}",
+      "+    resolution: {integrity: sha512-evil}",
+      ...pad,
+    ]);
+    const pnpmRes = summarizeLockfileDiff(pnpmTampered, { maxSectionBytes: 200 });
+    expect(pnpmRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
+
+    // 4. yarn.lock: same context version, changed resolved / checksum.
+    const yarnTampered = makeSection("yarn.lock", [
+      ' "lodash@^4.17.21":',
+      '   version "4.17.21"',
+      '-  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"',
+      '-  integrity sha512-good',
+      '+  resolved "https://evil.example/lodash.tgz"',
+      '+  integrity sha512-evil',
+      ...pad,
+    ]);
+    const yarnRes = summarizeLockfileDiff(yarnTampered, { maxSectionBytes: 200 });
+    expect(yarnRes).toContain("#   ! lodash@4.17.21: source/integrity changed");
+
+    // 5. Cargo.lock: same context version, changed source / checksum.
+    const cargoTampered = makeSection("Cargo.lock", [
+      " [[package]]",
+      ' name = "serde"',
+      ' version = "1.0.210"',
+      '-source = "registry+https://github.com/rust-lang/crates.io-index"',
+      '-checksum = "aaaa"',
+      '+source = "git+https://evil.example/serde.git#deadbeef"',
+      '+checksum = "bbbb"',
+      ...pad,
+    ]);
+    const cargoRes = summarizeLockfileDiff(cargoTampered, { maxSectionBytes: 200 });
+    expect(cargoRes).toContain("#   ! serde@1.0.210: source/integrity changed");
+  });
+
+  test("records package replacement at an unchanged context version for package-lock.json, yarn.lock, and Cargo.lock", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    const npmSwap = makeSection("package-lock.json", [
+      '-    "node_modules/old-dep": {',
+      '+    "node_modules/new-dep": {',
+      '       "version": "1.0.0",',
+      '     },',
+      ...pad,
+    ]);
+    const npmRes = summarizeLockfileDiff(npmSwap, { maxSectionBytes: 200 });
+    expect(npmRes).toContain("Resolved package changes (2 total: 1 added, 1 removed, 0 updated):");
+    expect(npmRes).toContain("#   + new-dep@1.0.0");
+    expect(npmRes).toContain("#   - old-dep@1.0.0");
+
+    const yarnSwap = makeSection("yarn.lock", [
+      '-"old-dep@^1.0.0":',
+      '+"new-dep@^1.0.0":',
+      '   version "1.0.0"',
+      ...pad,
+    ]);
+    const yarnRes = summarizeLockfileDiff(yarnSwap, { maxSectionBytes: 200 });
+    expect(yarnRes).toContain("Resolved package changes (2 total: 1 added, 1 removed, 0 updated):");
+    expect(yarnRes).toContain("#   + new-dep@1.0.0");
+    expect(yarnRes).toContain("#   - old-dep@1.0.0");
+
+    const cargoSwap = makeSection("Cargo.lock", [
+      " [[package]]",
+      '-name = "old_crate"',
+      '+name = "new_crate"',
+      ' version = "1.0.0"',
+      ...pad,
+    ]);
+    const cargoRes = summarizeLockfileDiff(cargoSwap, { maxSectionBytes: 200 });
+    expect(cargoRes).toContain("Resolved package changes (2 total: 1 added, 1 removed, 0 updated):");
+    expect(cargoRes).toContain("#   + new_crate@1.0.0");
+    expect(cargoRes).toContain("#   - old_crate@1.0.0");
+  });
+
+  test("parses pnpm URL, Git, and file dependency specs and flags unparseable pnpm package keys", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => `   # pad ${i} ${"p".repeat(50)}`);
+    const pnpmUrls = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  'foo@https://codeload.github.com/org/repo/tar.gz/deadbeef':",
+      "+  bar@git+ssh://git@github.com/org/repo.git#abc123:",
+      "+  'baz@file:../local-pkg(react@19.0.0)':",
+      "+  '@scope/qux@https://example.com/qux.tgz':",
+      "+  '@broken':",
+      ...pad,
+    ]);
+    const res = summarizeLockfileDiff(pnpmUrls, { maxSectionBytes: 200 });
+    expect(res).not.toContain("none parsed from hunk lines");
+    expect(res).toContain("#   ! unparsed pnpm package key (+): @broken");
+    expect(res).toContain("#   + @scope/qux@https://example.com/qux.tgz");
+    expect(res).toContain("#   + bar@git+ssh://git@github.com/org/repo.git#abc123");
+    expect(res).toContain("#   + baz@file:../local-pkg");
+    expect(res).toContain("#   + foo@https://codeload.github.com/org/repo/tar.gz/deadbeef");
+  });
 });

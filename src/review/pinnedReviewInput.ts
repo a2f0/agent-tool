@@ -328,6 +328,20 @@ function textPatch(rootDir: string, revisions: string[], pathspecs: string[]): s
 const literal = (assets: Asset[], magic: string) =>
   assets.map(({ path }) => `:(top,literal${magic})${path}`);
 
+const literalPaths = (paths: readonly string[]) =>
+  paths.map((filePath) => `:(top,literal)${filePath}`);
+
+/** Upper bound on pathspecs passed to scope a post-base-merge `--since-review` diff (avoids E2BIG). */
+const MAX_SCOPED_INCREMENTAL_PATHS = 2000;
+
+function tryMergeBase(rootDir: string, left: string, right: string): string | null {
+  try {
+    return git(rootDir, ["merge-base", left, right]);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The review patch: every change through `--text`, which keeps a branch's
  * attributes from hiding text, except binary asset files, which are listed;
@@ -344,11 +358,17 @@ function buildSafeDiff(
   leftCommit: string,
   rightCommit: string,
   threeDot: boolean,
+  scopedPaths?: readonly string[],
 ): string {
+  if (scopedPaths !== undefined && scopedPaths.length === 0) {
+    return "";
+  }
   const revisions = threeDot
     ? [`${leftCommit}...${rightCommit}`]
     : [leftCommit, rightCommit];
-  const changed = rawChanges(rootDir, revisions);
+  const scopeArgs =
+    scopedPaths !== undefined ? ["--", ...literalPaths(scopedPaths)] : [];
+  const changed = rawChanges(rootDir, [...revisions, ...scopeArgs]);
   if (changed.length === 0) {
     return "";
   }
@@ -376,11 +396,15 @@ function buildSafeDiff(
       .sort();
     return selected.join("\0") === [...expected].sort().join("\0");
   };
+  const mainPathspecs =
+    scopedPaths !== undefined
+      ? [...literalPaths(scopedPaths), ...literal(listed, ",exclude")]
+      : literal(listed, ",exclude");
   const exact =
     listed.length === 0 ||
     (selects(
       revisions,
-      literal(listed, ",exclude"),
+      mainPathspecs,
       changed.map(({ path }) => pathKey(path)).filter((key) => !listedKeys.has(key)),
     ) &&
       (removed.length === 0 ||
@@ -388,14 +412,14 @@ function buildSafeDiff(
       (added.length === 0 ||
         selects([emptyTree, rightCommit], literal(added, ""), keysOf(added))));
   if (!exact) {
-    return summarizeLockfileDiff(textPatch(rootDir, revisions, []));
+    return summarizeLockfileDiff(
+      textPatch(rootDir, revisions, scopedPaths !== undefined ? literalPaths(scopedPaths) : []),
+    );
   }
   return [
     // One argument per asset: past roughly ten thousand, the OS argument
     // limit (E2BIG) fails the review rather than patching their bytes.
-    summarizeLockfileDiff(
-      textPatch(rootDir, revisions, literal(listed, ",exclude")),
-    ),
+    summarizeLockfileDiff(textPatch(rootDir, revisions, mainPathspecs)),
     assetSummary(listed),
     removed.length === 0
       ? ""
@@ -404,6 +428,59 @@ function buildSafeDiff(
   ]
     .filter((part) => part.length > 0)
     .join("\n\n");
+}
+
+function buildIncrementalSinceReviewDiff(
+  rootDir: string,
+  baseCommit: string,
+  sinceCommit: string,
+  headCommit: string,
+): IncrementalReviewDiff {
+  const headMergeBase = tryMergeBase(rootDir, baseCommit, headCommit);
+  const sinceMergeBase = tryMergeBase(rootDir, baseCommit, sinceCommit);
+  const includesBaseMerge =
+    headMergeBase !== null &&
+    sinceMergeBase !== null &&
+    headMergeBase !== sinceMergeBase;
+  if (!includesBaseMerge) {
+    return {
+      baseCommit: sinceCommit,
+      diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
+    };
+  }
+  // Base commits were merged after `sinceCommit`. Scope the incremental diff to
+  // the union of paths touched by the PR at `HEAD` and at `sinceCommit` so
+  // unrelated upstream files stay out of the incremental section while reverts
+  // of earlier PR files remain visible.
+  const prChanges = [
+    ...rawChanges(rootDir, [`${baseCommit}...${headCommit}`]),
+    ...rawChanges(rootDir, [`${baseCommit}...${sinceCommit}`]),
+  ];
+  const decoded = new Set<string>();
+  let allExactUtf8 = true;
+  for (const { path: rawPath } of prChanges) {
+    const textPath = exactUtf8(rawPath);
+    if (textPath === null) {
+      allExactUtf8 = false;
+      break;
+    }
+    decoded.add(textPath);
+  }
+  if (allExactUtf8 && decoded.size <= MAX_SCOPED_INCREMENTAL_PATHS) {
+    const scoped = [...decoded].sort();
+    return {
+      baseCommit: sinceCommit,
+      diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false, scoped),
+      includesBaseMerge: true,
+      scopedToPrPaths: true,
+    };
+  }
+  return {
+    baseCommit: sinceCommit,
+    diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
+    includesBaseMerge: true,
+    scopedToPrPaths: false,
+  };
 }
 
 export function reviewDiff(
@@ -523,10 +600,7 @@ async function pinnedReviewInput<T>(
   const diff = reviewDiff(rootDir, baseCommit, headCommit);
   const sinceReview =
     sinceCommit !== undefined
-      ? {
-          baseCommit: sinceCommit,
-          diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
-        }
+      ? buildIncrementalSinceReviewDiff(rootDir, baseCommit, sinceCommit, headCommit)
       : undefined;
   const { subjects: commitSubjects, total: totalCommits } = readCommitSubjects(
     rootDir,
