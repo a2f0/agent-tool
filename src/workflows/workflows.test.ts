@@ -505,10 +505,31 @@ test("empty hook policy removes owned hooks without touching user hooks", () => 
   const f = hooksFixture(); expect(f.run(["hooks", "install", "--apply"]).status).toBe(0); writeFileSync(path.join(f.root, ".git/hooks/pre-commit"), "user hook"); writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, hooks: { files: [] } }));
   expect(f.run(["hooks", "install", "--apply"]).status).toBe(0); expect(existsSync(path.join(f.root, ".git/hooks/pre-push"))).toBe(false); expect(readFileSync(path.join(f.root, ".git/hooks/pre-commit"), "utf8")).toBe("user hook");
 });
-test("required skipped and neutral checks fail immediately instead of waiting", () => {
-  const f = githubFixture(); f.save({ checks: [{ name: "test", state: "NEUTRAL", workflow: "CI" }] }); let result = f.run(["pr", "checks", "--wait", "--timeout", "0"]); expect(result.status).toBe(1); expect(JSON.parse(result.stdout).waiting).toBe(false);
-  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, merge: { requiredChecks: [{ name: "test", workflow: "CI" }] } })); f.save({ checks: [{ name: "test", state: "SKIPPED", workflow: "CI" }] }); result = f.run(["pr", "checks", "--wait", "--timeout", "0"]); expect(result.status).toBe(1); expect(JSON.parse(result.stdout).waiting).toBe(false);
-}, 20_000);
+test("optional neutral checks pass while required skipped and neutral checks fail immediately instead of waiting", () => {
+  const f = githubFixture();
+  // Non-required NEUTRAL passes.
+  f.save({ checks: [{ name: "test", state: "NEUTRAL", workflow: "CI" }] });
+  let result = f.run(["pr", "checks", "--wait", "--timeout", "0"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, waiting: false });
+  // Required checks accept SUCCESS only, and fail immediately on SKIPPED or NEUTRAL.
+  writeFileSync(path.join(f.root, "agent-tool.json"), JSON.stringify({ schemaVersion: 1, merge: { requiredChecks: [{ name: "test", workflow: "CI" }] } }));
+  for (const state of ["SKIPPED", "NEUTRAL"] as const) {
+    f.save({ checks: [{ name: "test", state, workflow: "CI" }] });
+    result = f.run(["pr", "checks", "--wait", "--timeout", "0"]);
+    expect(result.status).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, waiting: false });
+  }
+  // A non-required NEUTRAL alongside a PENDING required check keeps waiting, and passes once required succeeds.
+  f.save({ checks: [{ name: "test", state: "PENDING", workflow: "CI" }, { name: "bot", state: "NEUTRAL", workflow: "" }] });
+  result = f.run(["pr", "checks"]);
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, waiting: true });
+  f.save({ checks: [{ name: "test", state: "SUCCESS", workflow: "CI" }, { name: "bot", state: "NEUTRAL", workflow: "" }] });
+  result = f.run(["pr", "checks", "--wait", "--timeout", "0"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, waiting: false });
+}, 30_000);
 test("toolchain diagnostics read pinned numeric mise versions", () => {
   const f = fixture(); writeFileSync(path.join(f.root, ".mise.toml"), `[tools]\nbun = "${Bun.version}"\n`);
   const result = f.run(["toolchain", "check"], { PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH }); expect(result.status).toBe(0); expect(JSON.parse(result.stdout).tools[0].actual).toBe(Bun.version);
@@ -579,12 +600,12 @@ test("history reports corrupt receipts without losing valid source-bound runs", 
   const f = fixture(); const folder = path.join(f.root, ".git/agent-tool/runs"); mkdirSync(folder, { recursive: true }); writeFileSync(path.join(folder, "bad.json"), "{bad"); writeFileSync(path.join(folder, "good.json"), JSON.stringify({ startedAt: "2026-01-01T00:00:00Z", before: { headOid: f.git(["rev-parse", "HEAD"]), branch: "main" } }));
   const result = f.run(["runs", "list"]); expect(result.status).toBe(0); const receipt = JSON.parse(result.stdout); expect(receipt.runs).toHaveLength(1); expect(receipt.skipped[0].file).toBe("bad.json");
 });
-test("release verify CLI polls the selected workflow and commit before verifying npm", () => {
+test("release verify CLI stops polling GitHub Actions after workflow success and retries transient npm errors", () => {
   const f = githubFixture(); const manifest = { name: "@owner/package", version: "1.2.3" }; const packageDir = path.join(f.root, ".git/package"); mkdirSync(packageDir); writeFileSync(path.join(packageDir, "package.json"), JSON.stringify(manifest)); execFileSync("tar", ["-czf", "package.tgz", "package"], { cwd: path.join(f.root, ".git") });
   const archive = path.join(f.root, ".git/package.tgz"); const preload = path.join(f.root, ".git/fetch.ts");
-  writeFileSync(preload, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';const archive=readFileSync(${JSON.stringify(archive)});let metadataCalls=0;globalThis.fetch=async(url)=>{if(String(url).endsWith('.tgz'))return new Response(archive);if(metadataCalls++===0)return new Response(null,{status:404});return Response.json({...${JSON.stringify(manifest)},gitHead:${JSON.stringify(f.commit)},dist:{tarball:'https://registry.npmjs.org/package.tgz',integrity:'sha512-'+createHash('sha512').update(archive).digest('base64')}});};`);
-  const result = spawnSync(process.execPath, ["--preload", preload, cli, "release", "verify", manifest.name, manifest.version, f.commit, "--workflow", "Publish fixture", "--timeout", "10", "--interval", "1"], { cwd: f.root, env: { ...f.env, PATH: f.bin + path.delimiter + process.env.PATH, API_STATE: f.stateFile }, encoding: "utf8", timeout: 15000 }); if (result.status !== 0) throw new Error(result.stderr); expect(JSON.parse(result.stdout).ok).toBe(true); expect(Number(readFileSync(f.stateFile + ".polls", "utf8"))).toBe(3);
-  const calls = readFileSync(f.stateFile + ".calls", "utf8").trim().split("\n").map(line => JSON.parse(line)); expect(calls.filter(call => call[0] === "run")).toEqual(Array(3).fill(["run", "list", "-R", "o/r", "--workflow", "Publish fixture", "--commit", f.commit, "--limit", "100", "--json", "databaseId,status,conclusion,headSha,url"]));
+  writeFileSync(preload, `import {readFileSync} from 'node:fs';import {createHash} from 'node:crypto';const archive=readFileSync(${JSON.stringify(archive)});let metadataCalls=0;globalThis.fetch=async(url)=>{if(String(url).endsWith('.tgz'))return new Response(archive);metadataCalls++;if(metadataCalls===1)return new Response(null,{status:404});if(metadataCalls===2)return new Response(null,{status:503});return Response.json({...${JSON.stringify(manifest)},gitHead:${JSON.stringify(f.commit)},dist:{tarball:'https://registry.npmjs.org/package.tgz',integrity:'sha512-'+createHash('sha512').update(archive).digest('base64')}});};`);
+  const result = spawnSync(process.execPath, ["--preload", preload, cli, "release", "verify", manifest.name, manifest.version, f.commit, "--workflow", "Publish fixture", "--timeout", "10", "--interval", "1"], { cwd: f.root, env: { ...f.env, PATH: f.bin + path.delimiter + process.env.PATH, API_STATE: f.stateFile }, encoding: "utf8", timeout: 15000 }); if (result.status !== 0) throw new Error(result.stderr); expect(JSON.parse(result.stdout).ok).toBe(true); expect(Number(readFileSync(f.stateFile + ".polls", "utf8"))).toBe(2);
+  const calls = readFileSync(f.stateFile + ".calls", "utf8").trim().split("\n").map(line => JSON.parse(line)); expect(calls.filter(call => call[0] === "run")).toEqual(Array(2).fill(["run", "list", "-R", "o/r", "--workflow", "Publish fixture", "--commit", f.commit, "--limit", "100", "--json", "databaseId,status,conclusion,headSha,url"]));
 }, 30_000);
 
 test("a nested checkout whose .git Git cannot open never resolves to the enclosing repository", () => {
@@ -694,3 +715,68 @@ test("dependency diff reports declared changes in every manifest and names new t
   const nested = spawnSync(process.execPath, [cli, "dependencies", "diff", "--base", base], { cwd: path.join(f.root, "packages/web"), env: f.env, encoding: "utf8" });
   expect(JSON.parse(nested.stdout).newPackages).toEqual(JSON.parse(f.run(["dependencies", "diff", "--base", base]).stdout).newPackages);
 }, 20_000);
+
+test("relative file arguments resolve against the caller's cwd under --repo and from subdirectories", () => {
+  const f = githubFixture();
+  const caller = mkdtempSync(path.join(tmpdir(), "workflow-caller-")); directories.push(caller);
+  const sub = path.join(f.root, "nested/sub"); mkdirSync(sub, { recursive: true });
+  const env = { ...f.env, PATH: f.bin + path.delimiter + process.env.PATH, API_STATE: f.stateFile };
+  const runFrom = (cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [cli, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8", timeout: 15000 });
+
+  // --repo followed by --config (and AGENT_TOOL_CONFIG env var) resolve relative config files from caller cwd.
+  writeFileSync(path.join(caller, "custom-config.json"), JSON.stringify({ schemaVersion: 1, subject: { maxLength: 42 } }));
+  let result = runFrom(caller, ["--repo", f.root, "--config", "custom-config.json", "config", "show"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).subject.maxLength).toBe(42);
+  result = runFrom(caller, ["--repo", f.root, "config", "show"], { AGENT_TOOL_CONFIG: "custom-config.json" });
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).subject.maxLength).toBe(42);
+
+  // pr threads reply --body-file resolves from caller cwd under --repo and from a checkout subdirectory.
+  writeFileSync(path.join(caller, "reply.txt"), "Reply from caller cwd.\n");
+  result = runFrom(caller, ["--repo", f.root, "pr", "threads", "reply", "11", "--body-file", "reply.txt"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(readFileSync(f.stateFile + ".reply", "utf8"))).toEqual({ body: "Reply from caller cwd.\n" });
+  writeFileSync(path.join(sub, "sub-reply.txt"), "Reply from subdirectory.\n");
+  result = runFrom(sub, ["pr", "threads", "reply", "11", "--body-file", "sub-reply.txt"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(readFileSync(f.stateFile + ".reply", "utf8"))).toEqual({ body: "Reply from subdirectory.\n" });
+
+  // commits check --message-file resolves from caller cwd under --repo and from a checkout subdirectory.
+  writeFileSync(path.join(caller, "msg.txt"), "feat: caller message\n");
+  result = runFrom(caller, ["--repo", f.root, "commits", "check", "--message-file", "msg.txt"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, messageFile: "msg.txt" });
+  writeFileSync(path.join(sub, "sub-msg.txt"), "feat: sub message\n");
+  result = runFrom(sub, ["commits", "check", "--message-file", "sub-msg.txt"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, messageFile: "sub-msg.txt" });
+
+  // ci gate <needs.json> --policy <policy.json> resolves both files from caller cwd under --repo.
+  writeFileSync(path.join(caller, "needs.json"), JSON.stringify({ lint: { result: "success" } }));
+  writeFileSync(path.join(caller, "gate-policy.json"), JSON.stringify({ required: ["lint"] }));
+  result = runFrom(caller, ["--repo", f.root, "ci", "gate", "needs.json", "--policy", "gate-policy.json"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ ok: true, errors: [] });
+
+  // dependencies check-terraform-plan <json-file> resolves from caller cwd under --repo.
+  writeFileSync(path.join(caller, "plan.json"), JSON.stringify({ format_version: "1.2", terraform_version: "1.14.0", complete: true, planned_values: {}, configuration: {}, resource_changes: [] }));
+  result = runFrom(caller, ["--repo", f.root, "dependencies", "check-terraform-plan", "plan.json"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).ok).toBe(true);
+
+  // logs <file> resolves from caller cwd under --repo.
+  writeFileSync(path.join(caller, "sample.log"), "hello from caller log\n");
+  result = runFrom(caller, ["--repo", f.root, "logs", "sample.log"]);
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("hello from caller log");
+
+  // Repeated --repo flags each resolve from caller cwd rather than chaining.
+  const other = fixture({ subject: { maxLength: 55 } });
+  const relA = path.relative(caller, f.root);
+  const relB = path.relative(caller, other.root);
+  result = runFrom(caller, ["--repo", relA, "--repo", relB, "config", "show"]);
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).subject.maxLength).toBe(55);
+}, 30_000);

@@ -26,7 +26,7 @@ bun run agent-tool doctor
 Restart the agent harness after installing skills if its discovery cache needs
 refreshing.
 
-The npm package ships source and embedded skills with no install script. Bun runs
+The npm package ships source, embedded skills, and docs with no install script. Bun runs
 the executable, so npm projects also need Bun on PATH:
 
 ```sh

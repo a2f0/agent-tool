@@ -30,6 +30,15 @@ function currentLimit(): number | undefined {
 }
 
 /**
+ * Effective timeout for a bounded command: inside a wait, capped by the wait's
+ * remaining call limit; outside any wait, `defaultMs`.
+ */
+export function boundedTimeout(defaultMs: number): number {
+  const limit = currentLimit();
+  return limit === undefined ? defaultMs : Math.min(defaultMs, limit);
+}
+
+/**
  * `execFileSync` that, inside a wait, is killed and fails once its call limit
  * passes. Bun returns as soon as the command itself is killed, even when a
  * descendant such as ssh still holds its output pipes; that descendant is left

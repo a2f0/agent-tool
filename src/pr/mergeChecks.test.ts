@@ -20,13 +20,14 @@ const assertMergeChecks = (source: string, head: string) => assertActualMergeChe
 const response = (checks: unknown[], headRefOid = "reviewed") =>
   JSON.stringify({ headRefOid, checks });
 
-test("accepts completed CI and deliberately skipped optional jobs", () => {
+test("accepts completed CI and deliberately skipped or neutral optional jobs", () => {
   expect(() =>
     assertMergeChecks(
       response([
         ...coreChecks(),
         check("Windows CEF persistence"),
         check("installer", "SKIPPED"),
+        check("optional-bot", "NEUTRAL", ""),
         check("external", "SUCCESS", ""),
       ]),
       "reviewed",
@@ -34,13 +35,12 @@ test("accepts completed CI and deliberately skipped optional jobs", () => {
   ).not.toThrow();
 });
 
-test("rejects failed, pending, cancelled, neutral and unknown optional checks", () => {
+test("rejects failed, pending, cancelled and unknown optional checks", () => {
   for (const conclusion of [
     "FAILURE",
     "CANCELLED",
     "TIMED_OUT",
     "ACTION_REQUIRED",
-    "NEUTRAL",
     "UNKNOWN",
   ]) {
     expect(() =>
@@ -73,18 +73,20 @@ test("rejects failed, pending, cancelled, neutral and unknown optional checks", 
   ).toThrow("has not passed");
 });
 
-test("rejects absent/skipped core checks, unreadable responses and changed heads", () => {
+test("rejects absent, skipped, or neutral core checks, unreadable responses and changed heads", () => {
   for (const omitted of coreChecks()) {
     const rest = coreChecks().filter(({ name }) => name !== omitted.name);
     expect(() => assertMergeChecks(response(rest), "reviewed")).toThrow(
       "Required CI check",
     );
-    expect(() =>
-      assertMergeChecks(
-        response([...rest, check(omitted.name, "SKIPPED")]),
-        "reviewed",
-      ),
-    ).toThrow("Required CI check");
+    for (const nonPassing of ["SKIPPED", "NEUTRAL"] as const) {
+      expect(() =>
+        assertMergeChecks(
+          response([...rest, check(omitted.name, nonPassing)]),
+          "reviewed",
+        ),
+      ).toThrow("Required CI check");
+    }
   }
   expect(() => assertMergeChecks(response([]), "reviewed")).toThrow(
     "no CI checks",

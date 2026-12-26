@@ -110,8 +110,8 @@ export function retryGitHubRead<T>(read: () => T): T {
  * `spawnSync` does, rather than by throwing. Once the budget runs out the last
  * result is returned for the caller to report as before.
  */
-export function retryGitHubResult<T extends { status: number | null; stderr?: string | null }>(read: () => T): T {
-  const { outcome } = repeat(read, result => result.ok && result.value.status !== 0 && transientGitHubFailure(result.value.stderr ?? ""));
+export function retryGitHubResult<T extends { status: number | null; stderr?: string | null; error?: Error }>(read: () => T): T {
+  const { outcome } = repeat(read, result => result.ok && !result.value.error && result.value.status !== 0 && transientGitHubFailure(result.value.stderr ?? ""));
   if (outcome.ok) return outcome.value;
   throw outcome.error;
 }

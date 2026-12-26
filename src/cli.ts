@@ -139,12 +139,13 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (process.env.AGENT_TOOL_USER_CONFIG) process.env.AGENT_TOOL_USER_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_USER_CONFIG);
   if (process.env.AGENT_TOOL_REVIEWS_DIR?.trim()) process.env.AGENT_TOOL_REVIEWS_DIR = path.resolve(invoked, process.env.AGENT_TOOL_REVIEWS_DIR.trim());
   if (process.env.AGENT_TOOL_TELEMETRY_CONFIG?.trim()) process.env.AGENT_TOOL_TELEMETRY_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_TELEMETRY_CONFIG.trim());
+  if (process.env.AGENT_TOOL_CONFIG) process.env.AGENT_TOOL_CONFIG = path.resolve(invoked, process.env.AGENT_TOOL_CONFIG);
   while (args[0] === "--repo" || args[0] === "--config") {
     const flag = args.shift()!;
     const value = args.shift();
     usage(!!value && !value.startsWith("--"), `${flag} requires a path.`);
-    if (flag === "--repo") process.chdir(value!);
-    else process.env.AGENT_TOOL_CONFIG = path.resolve(value!);
+    if (flag === "--repo") process.chdir(path.resolve(invoked, value!));
+    else process.env.AGENT_TOOL_CONFIG = path.resolve(invoked, value!);
   }
   const command = args.shift();
   if (!command || command === "--help" || command === "-h") {
@@ -157,19 +158,19 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     const action = args.shift();
     if (action === "timings") return ciTimingsCommand(args);
     usage(action === "gate", "Usage: ci gate <needs.json|-> [--policy policy.json] | ci timings [options]");
-    return gateCommand(args);
+    return gateCommand(args, invoked);
   }
   if (command === "release") return releaseCommand(args);
   if (command === "proc") return procCommand(args);
   if (command === "teardown") return teardownCommand(args);
-  if (command === "logs") return inspectLog(args);
+  if (command === "logs") return inspectLog(args, invoked);
   if (command === "dependencies" && args[0] === "diff") {
     usage(args.length === 3 && args[1] === "--base" && !!args[2] && !args[2].startsWith("-"), "Usage: agent-tool dependencies diff --base <ref>");
     output(dependencyDiff(args[2]!)); return 0;
   }
   if (command === "dependencies") {
     usage(args.length === 2 && args[0] === "check-terraform-plan", "Usage: agent-tool dependencies check-terraform-plan <json-file>");
-    const source = readFileSync(args[1], "utf8");
+    const source = readFileSync(path.resolve(invoked, args[1]!), "utf8");
     let plan: unknown;
     try { plan = JSON.parse(source); } catch { throw new Error("Invalid Terraform plan JSON."); }
     const result = checkTerraformPlan(plan);
@@ -273,7 +274,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   process.chdir(root);
   loadConfig(root); // Validate policy before running a reviewer or mutating GitHub.
   if (command === "branch") return branchCommand(args, invoked);
-  if (command === "commits") return commitsCommand(args);
+  if (command === "commits") return commitsCommand(args, invoked);
   if (command === "hooks") return hooksCommand(args);
   if (command === "repo") return repoCommand(args);
   if (command === "policy") return policyCommand(args);
@@ -287,7 +288,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     return review(root, parsed.name, parsed.effort, parsed.base, parsed.model);
   }
   if (command === "pr") {
-    if (["context", "checks", "cancel-runs", "logs", "preflight", "reviews", "threads"].includes(args[0]!)) return prWorkflowCommand(args);
+    if (["context", "checks", "cancel-runs", "logs", "preflight", "reviews", "threads"].includes(args[0]!)) return prWorkflowCommand(args, invoked);
     const action = args.shift();
     if (action === "open") {
       const index = args.indexOf("--body-file");

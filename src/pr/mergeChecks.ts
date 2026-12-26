@@ -23,9 +23,8 @@ export function assertMergeChecks(source: string, expectedHead: string, policy: 
   }
   for (const check of checks) {
     const name = field(check, "name");
-    const success = field(check, "state") === "SUCCESS";
-    const skipped = field(check, "state") === "SKIPPED";
-    if (!success && !skipped) {
+    const state = field(check, "state");
+    if (state !== "SUCCESS" && state !== "SKIPPED" && state !== "NEUTRAL") {
       throw new Error(
         `CI check '${String(name)}' has not passed; refusing to merge.`,
       );

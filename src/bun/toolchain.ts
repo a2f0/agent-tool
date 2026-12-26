@@ -56,3 +56,16 @@ export function pinnedBun(directory: string, root: string): BunExecutable {
   assert(!pin || version === pin || version.startsWith(`${pin}.`), `Bun ${pin} from the mise config is not installed, and PATH has ${version}. Install the pinned Bun before changing dependencies.`);
   return { path: found, version, source: "path", pinned: pin };
 }
+
+/**
+ * Environment with the resolved Bun's bin directory first on PATH when needed
+ * (for a mise install, or when another `bun` precedes it on PATH) so child
+ * scripts run under it without unnecessarily reordering unrelated tools on PATH.
+ */
+export function pinnedBunEnv(bun: BunExecutable, baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const firstOnPath = Bun.which("bun", { PATH: baseEnv.PATH ?? "" });
+  if (bun.source === "path" && firstOnPath !== null && path.resolve(firstOnPath) === path.resolve(bun.path)) {
+    return { ...baseEnv };
+  }
+  return { ...baseEnv, PATH: [path.dirname(bun.path), baseEnv.PATH].filter(Boolean).join(path.delimiter) };
+}

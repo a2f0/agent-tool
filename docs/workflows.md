@@ -252,11 +252,15 @@ agent-tool push-gate check
 `push-gate hook` prints the one canonical hook body. Commit it byte for byte as
 `scripts/git/hooks/pre-push`, keep it in `hooks.files` so `hooks install
 --apply` copies it, and regenerate it when an agent-tool release changes it
-(`push-gate check` says so). The body finds the repository root, takes `bun`
-from `PATH` or else from `mise which bun` (GUI Git clients start hooks without
-mise's shims), and otherwise explains what to install and exits 1. It then
-runs `exec "$bun" "$root/node_modules/@a2f0/agent-tool/src/index.ts" push-gate
-run --pre-push "$@"`, passing Git's stdin through.
+(`push-gate check` says so). The body finds the repository root, prefers the
+Bun version pinned in `.mise.toml` or `mise.toml` under mise's installs
+directory (`MISE_DATA_DIR`, `XDG_DATA_HOME/mise`, or `~/.local/share/mise`)
+before falling back to `PATH` or `mise which bun` (GUI Git clients and agent
+shells can start hooks without mise's shims), prepends a mise-resolved Bun's
+bin directory onto `PATH` for declared steps, and otherwise explains what to
+install and exits 1. It then runs
+`exec "$bun" "$root/node_modules/@a2f0/agent-tool/src/index.ts" push-gate run --pre-push "$@"`,
+passing Git's stdin through.
 
 `push-gate run --pre-push <remote> <url>` reads Git's four-field stdin once,
 refuses a terminal stdin, and unsets Git's local environment variables
@@ -523,15 +527,20 @@ Integrate that commit and pin it for review. `liveBaseOid` is a separate current
 observation, so a concurrently moving base remains visible.
 
 Checks reuse merge policy and inspect every returned workflow/job/event entry.
-No reported checks, missing required checks, and pending jobs keep waiting;
-failed jobs fail immediately. Duplicate jobs from push/PR workflows must all
-finish. A changed PR HEAD or state fails immediately. Timeout and interval are
-seconds (interval 1–60, default 10); `--timeout 0` performs one observation.
-Without `--timeout`, the wait is `merge.checksTimeoutSeconds` from
+Non-required checks pass on `SUCCESS`, `SKIPPED`, or `NEUTRAL`; configured
+`merge.requiredChecks` require `SUCCESS` and fail immediately on `SKIPPED` or
+`NEUTRAL`. No reported checks, missing required checks, and pending jobs keep
+waiting; failed jobs fail immediately. Duplicate jobs from push/PR workflows
+must all finish. A changed PR HEAD or state fails immediately. Timeout and
+interval are seconds (interval 1–60, default 10); `--timeout 0` performs one
+observation. Without `--timeout`, the wait is `merge.checksTimeoutSeconds` from
 `agent-tool.json`, or 900 seconds when that is unset. Each `gh` or `git` call
 during a wait may run for the time left before the deadline, but at least 15
 and at most 120 seconds; a call that runs longer is stopped and fails the wait,
-so a hung call ends it instead of keeping it running forever. An observation
+so a hung call ends it instead of keeping it running forever. Base fetches
+(`fetchBase`) and `pr logs` downloads (`gh run view --log-failed`) also enforce
+a 120-second per-call timeout outside waits, and `pr logs` retries transient
+GitHub failures within the read retry budget. An observation
 whose GitHub read still fails transiently after its retries (below) is
 skipped, and the wait observes again at its next interval; only at the
 deadline does that error end the wait, so the timeout stays the bound.
@@ -597,9 +606,11 @@ more runs is refused rather than partly cancelled.
 The read-only preflight additionally checks clean local state, exact local/PR
 HEAD and branch, OPEN/non-draft/MERGEABLE/CLEAN state (a conflict,
 `CONFLICTING` or `DIRTY`, says to integrate the base; `UNKNOWN` is reread for
-up to eight seconds while GitHub computes it), no queued/automatic merge, that
-the reviewed head contains the reviewed base, passing checks, and explicit
-package version policy. A base that moved since review is acceptable: the
+up to eight seconds while GitHub computes it; generic non-`CLEAN` states such
+as `BLOCKED` or `UNSTABLE` are enforced after evaluating CI checks so failing
+or pending checks report actionable diagnostics first), no queued/automatic
+merge, that the reviewed head contains the reviewed base, passing checks, and
+explicit package version policy. A base that moved since review is acceptable: the
 reviewed head stays bound through `expectedHeadOid`, and when
 `versions.packages` is configured the versions must still be current against
 the live base, because two merges that take the same version merge cleanly but
@@ -1156,9 +1167,14 @@ The command does not publish. Install the pinned agent-tool before running it;
 agent-tool itself can invoke the source CLI before dependency installation.
 
 Verify waits for the latest workflow run matching the exact merge SHA, then
-polls npm for the requested version. A failed publishing workflow fails
-immediately; propagation delays keep polling, including a listed version whose
-tarball still returns 404 or 410, and time out with the last reason. It verifies package identity,
+polls npm for the requested version; once the publishing workflow run has
+completed with `success`, subsequent propagation polls query npm only instead
+of re-polling `gh run list`. A failed publishing workflow fails immediately;
+propagation delays (HTTP 404, or 404/410 on the tarball) and transient npm
+registry errors (HTTP 429, 5xx, or network/timeout errors) keep polling and
+time out with the last reason. Terminal registry errors (other 4xx statuses,
+redirects, malformed JSON, mismatched `gitHead`, integrity, or embedded
+manifest) fail immediately. It verifies package identity,
 registry gitHead when present, SHA-512 tarball integrity, and the package.json
 inside the tarball. Tarballs must come from HTTPS registry.npmjs.org, are capped
 at 100 MiB, and are read with `tar -xzOf` without extraction to disk. `tar` must

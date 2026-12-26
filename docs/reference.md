@@ -40,10 +40,10 @@ bun add --dev --exact @a2f0/agent-tool
 npm install --save-dev --save-exact @a2f0/agent-tool
 ```
 
-The package ships the TypeScript source and embedded skills, with no install
-scripts or build step. Bun runs the executable, so Bun must be on `PATH`
-wherever it runs, including npm projects and CI; without it, the shell reports
-`env: bun: No such file or directory`.
+The package ships the TypeScript source, embedded skills, and documentation
+(`docs/`), with no install scripts or build step. Bun runs the executable, so
+Bun must be on `PATH` wherever it runs, including npm projects and CI; without
+it, the shell reports `env: bun: No such file or directory`.
 
 Add a script such as `"agent-tool": "agent-tool"` and run
 `bun run agent-tool --help`. For a command with an empty positional argument,
@@ -90,8 +90,9 @@ platform archives, a Homebrew formula, and Debian packages.
   reports 1.x as incompatible. Turn off a reviewer you cannot use, such as one
   whose subscription lapsed, in the [user configuration](#user-configuration).
 - Bun 1.3.11 or newer to run the npm package.
-- Bun 1.4 or newer on `PATH` for `versions prepare`, with either install,
-  because it refreshes workspace versions in `bun.lock`.
+- Bun 1.4 or newer (resolved from `.mise.toml` via mise installs before `PATH`)
+  for `versions prepare`, with either install, because it refreshes workspace
+  versions in `bun.lock`.
 - Bun 1.4 or newer to run `seo probe` from the npm package, because older Bun
   keeps only the last of repeated response headers, which can hide an
   `X-Robots-Tag: noindex`. The standalone executable embeds a newer Bun.
@@ -181,7 +182,12 @@ For repository workflow commands added alongside these interfaces, see
 | `init` / `config show` | Create or inspect data-only project policy |
 | `doctor` | Inspect local versions and required CLI flags without running a model, and list `reviewers.enabled` and `reviewers.disabled` from the [user configuration](#user-configuration); exit 1 without Git or a compatible enabled reviewer |
 
-Global options are `--repo <directory>` and `--config <file>`. Effort accepts
+Global options are `--repo <directory>` and `--config <file>`. User-supplied
+relative file arguments (`--config`, `--body-file`, `--message-file`, `ci gate`
+files, `dependencies check-terraform-plan`, `logs`) resolve against the
+directory where `agent-tool` was invoked before `--repo` or repository-root
+changes (`run-group` plans, `release plan` manifests, and `images`/`screenshots`
+`--out` directories stay repository-relative). Effort accepts
 `low`, `medium`, `high`, `xhigh`, and `max`; the default is `xhigh` for Claude
 and `high` for Antigravity CLI (`agy`), Codex, and OpenCode. `--model <id>`
 overrides `review.<harness>Model` from `agent-tool.json` for that invocation
@@ -655,7 +661,9 @@ for 12,000 files. With `--json`, every outcome is one JSON object with a
 file. Missing settings use defaults; misspelled keys, invalid types, and unknown
 schema versions fail before any work begins. `--config <file>` or
 `AGENT_TOOL_CONFIG` selects an explicit policy file, for example to review a
-feature checkout with policy from a trusted source.
+feature checkout with policy from a trusted source; relative paths resolve
+against the directory where `agent-tool` was invoked, before `--repo` or
+repository-root changes.
 
 ```json
 {
@@ -694,8 +702,8 @@ The policy is data only: no commitlint binary or JavaScript config runs.
 - **`subject`**: commit and PR titles default to conventional commits with a
   72-character limit.
 - **`merge`**: by default a PR must report at least one check, and every check
-  must succeed or be skipped. Named required checks must succeed; configure
-  them before shipping. `checksTimeoutSeconds` (an integer from 0 to 86400,
+  must succeed, be skipped, or be neutral. Named required checks must succeed;
+  configure them before shipping. `checksTimeoutSeconds` (an integer from 0 to 86400,
   default 900) is how long `pr checks --wait` waits when `--timeout` is not
   given; set it above the slowest required job so the plain command suffices.
   `requireStrictBaseFreshness` (default false) opts back into requiring the
@@ -771,10 +779,17 @@ version does not move the bundle.
    verifies that `bun.lock` records every workspace version, because Bun before
    1.4 exits successfully without refreshing them. Set `versions.lockfile` to
    null for projects without a Bun lockfile.
-3. Each `versions.validate` command runs without a shell against the staged
-   result. Commands resolve on `PATH` outside the repository.
-4. It commits with `versions.commitMessage`, running the project's commit hooks,
-   and requires the commit to reproduce the prepared tree.
+3. Each `versions.validate` command runs in the repository root without a shell
+   against the staged result. `bun` commands (both the lockfile refresh and any
+   `versions.validate` command starting with `bun`) resolve through `.mise.toml`
+   or `mise.toml` via mise installs before `PATH`, prepending that Bun's bin
+   directory onto `PATH` for child scripts; `versions prepare` fails if the
+   `.mise.toml` `bun` pin is not a version string (such as `latest`) or is not
+   installed while `PATH` holds a different version. Other `versions.validate`
+   commands resolve on `PATH` outside the repository.
+4. It commits with `versions.commitMessage`, running the project's commit hooks
+   (with an installed `.mise.toml` Bun pin first on `PATH` when configured), and
+   requires the commit to reproduce the prepared tree.
 
 On success it prints a JSON receipt with `baseOid`, `startHead`, `headOid`,
 `committed`, `lockfileChanged`, and the rewritten `versions`. A failure before

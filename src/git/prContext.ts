@@ -1,6 +1,6 @@
 import { gitEnvironment } from "./environment";
 import { spawnSync } from "node:child_process";
-import { boundedExecFileSync } from "../system/boundedCalls";
+import { boundedExecFileSync, boundedTimeout } from "../system/boundedCalls";
 import { retryGitHubRead } from "../system/githubRetry";
 import { outputTail } from "../system/outputTail";
 import { randomUUID } from "node:crypto";
@@ -200,20 +200,36 @@ export function buildBaseFetchArgs(
   ];
 }
 
+/** Default timeout for a single `git fetch` in `fetchBase`. Mutable for tests. */
+export const FETCH_BASE_LIMIT = { timeoutMs: 120_000 };
+
 /**
  * Fetch `target` into a private ref and return its commit. The fetch only
  * reads the repository, so a transient SSH or network failure is retried
- * within `retryGitHubRead`'s budget; Git's stderr explains a final failure.
+ * within `retryGitHubRead`'s budget, and each attempt is bounded by a timeout
+ * so a hung transport cannot stall forever; Git's stderr explains a final failure.
  */
 export function fetchBase(repositoryUrl: string, target: string): string {
   const temporaryRef = `refs/codex/review-base/${process.pid}-${randomUUID()}`;
   try {
     retryGitHubRead(() => {
+      const timeout = boundedTimeout(FETCH_BASE_LIMIT.timeoutMs);
       const result = spawnSync(
         "git",
         buildBaseFetchArgs(repositoryUrl, target, temporaryRef),
-        { stdio: ["ignore", "ignore", "pipe"], encoding: "utf8", env: gitEnvironment() },
+        {
+          stdio: ["ignore", "ignore", "pipe"],
+          encoding: "utf8",
+          env: gitEnvironment(),
+          timeout,
+          killSignal: "SIGKILL",
+        },
       );
+      if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+        throw new Error(
+          `Could not fetch base '${target}' from '${repositoryUrl}': git fetch did not finish within ${Math.ceil(timeout / 1000)} seconds; stopped it. Check network/SSH connectivity or run \`git fetch\` manually and retry.`,
+        );
+      }
       if (spawnExitCode("git fetch", result) === 0) return;
       const stderr = result.stderr ?? "";
       const detail = outputTail(stderr);

@@ -1,4 +1,5 @@
 import { closeSync, constants, fstatSync, openSync, readSync, writeSync } from "node:fs";
+import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
 export interface OutputLimits { maxBytes: number; tailLines: number }
@@ -102,7 +103,7 @@ export function printLogTail(file: string, limits: OutputLimits, fd = 1): void {
   if (tail.text) writeAllSync(fd, `${tail.text}\n`);
 }
 
-export function inspectLog(args: string[]): number {
+export function inspectLog(args: string[], invoked = process.cwd()): number {
   const file = args.shift();
   if (!file || file.startsWith("--")) throw new Error("Usage: agent-tool logs <file> [--max-bytes N] [--tail-lines N]");
   const limits = { ...DEFAULT_LIMITS };
@@ -112,6 +113,6 @@ export function inspectLog(args: string[]): number {
     else if (flag === "--tail-lines") limits.tailLines = outputLimit(flag, args.shift());
     else throw new Error(`Unknown logs argument '${flag}'.`);
   }
-  printLogTail(file, limits);
+  printLogTail(path.resolve(invoked, file), limits);
   return 0;
 }

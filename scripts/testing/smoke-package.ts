@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import metadata from "../../package.json";
@@ -15,10 +15,23 @@ const manager = process.argv[2] ?? "bun";
 assert.ok(manager === "bun" || manager === "npm", "Usage: smoke-package.ts [bun|npm]");
 try {
   execFileSync(process.execPath, ["pm", "pack", "--ignore-scripts", "--quiet", "--filename", archive], { cwd: root, env });
-  const packed = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).split("\n");
+  const packed = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).split("\n").filter(Boolean);
   assert.ok(packed.includes("package/src/index.ts"), "the package ships the CLI source");
   assert.deepEqual(packed.filter(file => /\.test(?:Utils)?\.ts$/.test(file)), [], "tests stay out of the package");
   for (const file of ["gallery.ts", "gallery.css", "manifest.ts"]) assert.ok(packed.includes(`package/src/screenshots/${file}`), `the package ships screenshots/${file}`);
+  const repoDocs = readdirSync(path.join(root, "docs")).filter(file => file.endsWith(".md")).sort();
+  assert.ok(repoDocs.includes("permissions.md"), "docs/permissions.md exists in the repository");
+  const packedDocs = packed.filter(file => file.startsWith("package/docs/")).sort();
+  assert.deepEqual(packedDocs, repoDocs.map(doc => `package/docs/${doc}`), "the package ships exactly the markdown docs and excludes inventory.json");
+  assert.equal(packed.includes("package/docs/inventory.json"), false, "docs/inventory.json stays out of the published package");
+  const allowedPackageEntry = (file: string) =>
+    file === "package/package.json"
+    || file === "package/README.md"
+    || file.startsWith("package/src/")
+    || file.startsWith("package/skills/")
+    || (file.startsWith("package/docs/") && file.endsWith(".md"));
+  const unexpected = packed.filter(file => !allowedPackageEntry(file) || /(?:^|\/)\.DS_Store$/.test(file));
+  assert.deepEqual(unexpected, [], "no unwanted files leak into the published package");
   mkdirSync(consumer);
   writeFileSync(path.join(consumer, "package.json"), JSON.stringify({
     name: "agent-tool-consumer-smoke",
@@ -28,6 +41,14 @@ try {
   }));
   if (manager === "npm") execFileSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: consumer, env, stdio: "pipe" });
   else execFileSync(process.execPath, ["install", "--ignore-scripts"], { cwd: consumer, env, stdio: "pipe" });
+  for (const doc of repoDocs) {
+    assert.equal(
+      readFileSync(path.join(consumer, "node_modules", metadata.name, "docs", doc), "utf8"),
+      readFileSync(path.join(root, "docs", doc), "utf8"),
+      `installed consumer package includes docs/${doc}`,
+    );
+  }
+  assert.equal(existsSync(path.join(consumer, "node_modules", metadata.name, "docs", "inventory.json")), false, "installed consumer package excludes docs/inventory.json");
   const executable = path.join(consumer, "node_modules/.bin/agent-tool");
   const run = (...args: string[]) => execFileSync(executable, args, { cwd: consumer, env, encoding: "utf8" });
   assert.equal(run("--version").trim(), metadata.version);
