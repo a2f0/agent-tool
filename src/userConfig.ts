@@ -6,13 +6,21 @@ import path from "node:path";
 export const REVIEWERS = ["agy", "claude", "codex", "opencode"] as const;
 export type ReviewerName = (typeof REVIEWERS)[number];
 
+/** Whether `value` is a known review adapter name. */
+export function isReviewerName(value: unknown): value is ReviewerName {
+  return REVIEWERS.includes(value as ReviewerName);
+}
+
 /**
  * Preferences of the person running agent-tool, shared by every repository on
  * the machine: which reviewers their accounts can use is not repository policy.
  */
 export interface UserConfig {
   readonly path: string;
-  readonly review: { readonly disabled: readonly ReviewerName[] };
+  readonly review: {
+    readonly disabled: readonly ReviewerName[];
+    readonly order?: readonly ReviewerName[];
+  };
 }
 
 /** `AGENT_TOOL_USER_CONFIG`, else `$XDG_CONFIG_HOME/agent-tool/config.json`, else `~/.config/agent-tool/config.json`. */
@@ -36,13 +44,26 @@ export function parseUserConfig(source: string, file: string): UserConfig {
   if (input.schemaVersion !== 1) invalid("schemaVersion must be 1");
   const review = input.review === undefined ? {} : input.review;
   if (!isObject(review)) return invalid("review must be an object");
-  for (const key of Object.keys(review)) if (key !== "disabled") invalid(`unknown setting 'review.${key}'`);
+  for (const key of Object.keys(review)) if (key !== "disabled" && key !== "order") invalid(`unknown setting 'review.${key}'`);
   const disabled = review.disabled === undefined ? [] : review.disabled;
-  const known = (name: unknown): name is ReviewerName => REVIEWERS.includes(name as ReviewerName);
-  if (!Array.isArray(disabled) || !disabled.every(known) || new Set(disabled).size !== disabled.length) {
+  if (!Array.isArray(disabled) || !disabled.every(isReviewerName) || new Set(disabled).size !== disabled.length) {
     invalid(`review.disabled must list distinct reviewers from ${REVIEWERS.join(", ")}`);
   }
-  return { path: file, review: { disabled: REVIEWERS.filter(name => (disabled as unknown[]).includes(name)) } };
+  let order: ReviewerName[] | undefined;
+  if (review.order !== undefined) {
+    const rawOrder = review.order;
+    if (!Array.isArray(rawOrder) || !rawOrder.every(isReviewerName) || new Set(rawOrder).size !== rawOrder.length) {
+      invalid(`review.order must list distinct reviewers from ${REVIEWERS.join(", ")}`);
+    }
+    order = (rawOrder as unknown[]).filter(isReviewerName);
+  }
+  return {
+    path: file,
+    review: {
+      disabled: REVIEWERS.filter(name => (disabled as unknown[]).includes(name)),
+      ...(order !== undefined ? { order } : {}),
+    },
+  };
 }
 
 /**
@@ -90,6 +111,19 @@ export function loadUserConfig(env: NodeJS.ProcessEnv = process.env): UserConfig
 
 export function enabledReviewers(config: UserConfig): ReviewerName[] {
   return REVIEWERS.filter(name => !config.review.disabled.includes(name));
+}
+
+/** Enabled reviewers ordered by `review.order` first, then remaining enabled reviewers in canonical order. */
+export function orderedEnabledReviewers(config: UserConfig): ReviewerName[] {
+  const remaining = new Set(enabledReviewers(config));
+  const ordered: ReviewerName[] = [];
+  for (const name of config.review.order ?? []) {
+    if (remaining.delete(name)) ordered.push(name);
+  }
+  for (const name of REVIEWERS) {
+    if (remaining.has(name)) ordered.push(name);
+  }
+  return ordered;
 }
 
 /** Refuse a reviewer the user turned off before any snapshot or reviewer process starts. */

@@ -82,6 +82,16 @@ const REPO_SLUG_PATTERN =
   /^([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)$/;
 const UTC_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
+/** Root state directory `${XDG_STATE_HOME:-~/.local/state}/agent-tool`. */
+export function agentToolStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_STATE_HOME;
+  const base =
+    xdg && path.isAbsolute(xdg)
+      ? xdg
+      : path.join(env.HOME || homedir(), ".local", "state");
+  return path.join(base, "agent-tool");
+}
+
 /**
  * Root directory for the machine-local review ledger:
  * `AGENT_TOOL_REVIEWS_DIR`, else `$XDG_STATE_HOME/agent-tool/reviews`, else
@@ -89,13 +99,7 @@ const UTC_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
  */
 export function reviewLedgerDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AGENT_TOOL_REVIEWS_DIR?.trim();
-  if (override) return path.resolve(override);
-  const xdg = env.XDG_STATE_HOME;
-  const base =
-    xdg && path.isAbsolute(xdg)
-      ? xdg
-      : path.join(env.HOME || homedir(), ".local", "state");
-  return path.join(base, "agent-tool", "reviews");
+  return override ? path.resolve(override) : path.join(agentToolStateDir(env), "reviews");
 }
 
 /** Deterministic immutable event path `<ledger>/v1/<YYYY-MM-DD>/<id>.<event>.json`. */
@@ -120,13 +124,13 @@ function isNonEmpty(value: string | undefined): boolean {
 }
 
 /**
- * Identify the coding-agent harness invoking `agent-tool`, returning `null`
- * unless exactly one known session marker is present (nested or ambiguous
- * environments stay `null`).
+ * Identify every coding-agent harness whose session marker is present in `env`.
+ * Used for cross-provider self-exclusion in nested sessions where multiple
+ * markers can be set simultaneously.
  */
-export function detectRequestedBy(
+export function detectCallers(
   env: NodeJS.ProcessEnv = process.env,
-): ReviewCaller | null {
+): ReviewCaller[] {
   const matches: ReviewCaller[] = [];
   if (isNonEmpty(env.ANTIGRAVITY_AGENT) || isNonEmpty(env.ANTIGRAVITY_CONVERSATION_ID)) {
     matches.push("agy");
@@ -146,6 +150,18 @@ export function detectRequestedBy(
   if (isNonEmpty(env.OMP_SESSION_ID) || isNonEmpty(env.OMP_AGENT)) {
     matches.push("omp");
   }
+  return matches;
+}
+
+/**
+ * Identify the coding-agent harness invoking `agent-tool`, returning `null`
+ * unless exactly one known session marker is present (nested or ambiguous
+ * environments stay `null`).
+ */
+export function detectRequestedBy(
+  env: NodeJS.ProcessEnv = process.env,
+): ReviewCaller | null {
+  const matches = detectCallers(env);
   return matches.length === 1 ? matches[0]! : null;
 }
 

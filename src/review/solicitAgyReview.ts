@@ -319,6 +319,7 @@ export async function spawnAgyReview(
       },
       options?.onOutcome,
       options?.onAttempt,
+      options?.writeOutput,
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

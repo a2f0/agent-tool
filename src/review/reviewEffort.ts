@@ -33,7 +33,7 @@ export const DEFAULT_OPENCODE_EFFORT: ReviewEffort = "high";
  * over `some()` rather than `includes()` so the check needs no type assertion
  * (see the package-no-type-assertions lint).
  */
-function isReviewEffort(value: string): value is ReviewEffort {
+export function isReviewEffort(value: string): value is ReviewEffort {
   return REVIEW_EFFORT_LEVELS.some((level) => level === value);
 }
 
