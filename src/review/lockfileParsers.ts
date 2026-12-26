@@ -58,6 +58,18 @@ const PNPM_META_KEYS = new Set([
 
 const PNPM_DIRECTIVE_SECTIONS = new Set(["overrides", "patchedDependencies"]);
 const PNPM_TOP_DEP_SECTIONS = new Set(["dependencies", "devDependencies", "optionalDependencies"]);
+const PNPM_METADATA_SECTIONS = new Set([
+  "settings",
+  "specifiers",
+  "time",
+  "catalogs",
+  "catalog",
+  "ignoredOptionalDependencies",
+  "neverBuiltDependencies",
+  "onlyBuiltDependencies",
+  "peerDependencyRules",
+  "sideEffectsCache",
+]);
 const GIT_TARBALL_HOSTS = new Set(["github.com", "codeload.github.com", "gitlab.com", "bitbucket.org"]);
 
 const NOTABLE_DIRECTIVE_PATTERN =
@@ -218,9 +230,12 @@ function classifySourceOrigin(
   raw: string,
   kind: LockfileKind,
   expectedEntryName?: string | null,
+  explicitSource = true,
 ): string | null {
   const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").trim();
   if (cleaned.length === 0) return "default";
+  // Fail closed on any backslash escape (`\u0068`, `\x68`, `\\`, etc.) so encoded URLs/sources are never treated as default or dropped.
+  if (cleaned.includes("\\")) return cleaned;
   if (kind === "Cargo.lock") {
     return cleaned === "registry+https://github.com/rust-lang/crates.io-index" ||
       cleaned === "sparse+https://index.crates.io/"
@@ -239,16 +254,25 @@ function classifySourceOrigin(
       if (locator.startsWith("npm:")) {
         const paramIdx = locator.indexOf("::");
         if (paramIdx === -1) return "default";
-        const archiveMatch = /(?:^|&)__archiveUrl=([^&]+)/.exec(locator.slice(paramIdx + 2));
-        if (!archiveMatch) return "default";
-        try {
-          return (
-            classifySourceOrigin(decodeURIComponent(archiveMatch[1]!), kind, expectedEntryName) ??
-            archiveMatch[1]!
-          );
-        } catch {
-          return archiveMatch[1]!;
+        const params = new URLSearchParams(locator.slice(paramIdx + 2));
+        const archiveUrls = params.getAll("__archiveUrl");
+        const otherParams: string[] = [];
+        for (const [k, v] of params.entries()) {
+          if (k !== "__archiveUrl") otherParams.push(`${k}=${v}`);
         }
+        if (archiveUrls.length === 1 && otherParams.length === 0) {
+          return classifySourceOrigin(archiveUrls[0]!, kind, expectedEntryName, true) ?? archiveUrls[0]!;
+        }
+        if (archiveUrls.length > 0) {
+          const classified = archiveUrls.map(
+            (url) => classifySourceOrigin(url, kind, expectedEntryName, true) ?? url,
+          );
+          return otherParams.length > 0
+            ? `${classified.join(", ")} (${otherParams.join(", ")})`
+            : classified.join(", ");
+        }
+        // Fail closed on unrecognized or empty `::` locator parameters.
+        return cleaned;
       }
       return locator;
     }
@@ -258,7 +282,8 @@ function classifySourceOrigin(
     return classifyUrlOrigin(cleaned, kind, expectedEntryName);
   }
   if (cleaned.includes(":") || cleaned.includes("/")) return cleaned;
-  return null;
+  // Explicit source fields (resolved/resolution/source/tarball/bun registry URL) fail closed on unrecognized values.
+  return explicitSource ? cleaned : null;
 }
 
 function recordSource(
@@ -266,11 +291,26 @@ function recordSource(
   rawName: string | null,
   rawSource: string,
   kind: LockfileKind,
+  explicitSource = true,
 ): void {
-  const origin = classifySourceOrigin(rawSource, kind, rawName);
+  const origin = classifySourceOrigin(rawSource, kind, rawName, explicitSource);
   if (origin === null) return;
   const name = rawName ? rawName.trim() : UNKNOWN_PACKAGE;
   addToMapSet(map, name, origin);
+}
+
+function recordDefaultSourceLine(
+  acc: LockfileAccumulator,
+  prefix: " " | "-" | "+",
+  oldPkg: string | null,
+  newPkg: string | null,
+): void {
+  if (prefix === "-") addToMapSet(acc.removedSources, oldPkg ? oldPkg.trim() : UNKNOWN_PACKAGE, "default");
+  else if (prefix === "+") addToMapSet(acc.addedSources, newPkg ? newPkg.trim() : UNKNOWN_PACKAGE, "default");
+  else if (oldPkg !== newPkg) {
+    if (oldPkg !== null) addToMapSet(acc.removedSources, oldPkg.trim(), "default");
+    if (newPkg !== null) addToMapSet(acc.addedSources, newPkg.trim(), "default");
+  }
 }
 
 /** Record a source line, including unchanged context lines whose enclosing package header changed. */
@@ -523,7 +563,7 @@ function parseBunLockHunks(
     const leafKey = scopedLeafName(key);
     const spec = match[3]!;
     const rest = match[4]!.trim();
-    const regMatch = /^,\s*"([^"]*)"/.exec(rest);
+    const regMatch = /^,\s*"((?:[^"\\]|\\.)*)"/.exec(rest);
     const registryUrl = regMatch ? regMatch[1]! : "";
     const specAt = spec.indexOf("@", 1);
     const target = prefix === "-" ? acc.removed : acc.added;
@@ -544,8 +584,8 @@ function parseBunLockHunks(
     if (rest.length > 0) recordMeta(metaTarget, key, displayVersion, rest);
     const baseOrigin =
       registryUrl.length > 0
-        ? classifySourceOrigin(registryUrl, "bun.lock", leafKey)
-        : classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey) ?? "default";
+        ? classifySourceOrigin(registryUrl, "bun.lock", leafKey, true)
+        : classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey, false) ?? "default";
     const finalOrigin = substituted
       ? baseOrigin && baseOrigin !== "default"
         ? `${baseOrigin} / ${spec} (substitutes ${key})`
@@ -746,7 +786,7 @@ const YARN_LOCK_SPEC: BlockLockfileSpec = {
   },
   matchVersion: (body) => /^  version:?\s+"?([^"\s]+)"?\s*$/.exec(body)?.[1] ?? null,
   matchMeta(body) {
-    const match = /^  (resolved|resolution|integrity|checksum):?\s+("[^"]+"|[^\s]+)\s*$/.exec(body);
+    const match = /^  (resolved|resolution|integrity|checksum):?\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s]+)\s*$/.exec(body);
     if (!match) return null;
     const field = match[1]!;
     return {
@@ -781,7 +821,7 @@ const CARGO_LOCK_SPEC: BlockLockfileSpec = {
   matchVersion: (body) => /^version\s*=\s*"([^"]+)"\s*$/.exec(body.trim())?.[1] ?? null,
   matchMeta(body) {
     const trimmed = body.trim();
-    const match = /^(source|checksum)\s*=\s*"([^"]+)"\s*$/.exec(trimmed);
+    const match = /^(source|checksum)\s*=\s*"((?:[^"\\]|\\.)*)"\s*$/.exec(trimmed);
     if (!match) return null;
     return {
       detail: trimmed,
@@ -916,22 +956,36 @@ function parsePnpmHeaderKey(body: string, inPackageSection: boolean): PnpmKeyPar
   return { kind: "package", name, version, source: version };
 }
 
-function extractPnpmResolutionSource(body: string): { readonly source?: string; readonly nonCanonical?: boolean } {
-  const tarball = /(?:^|[\s,{])['"]?tarball['"]?\s*:\s*['"]?([^'",}\s]+)['"]?/.exec(body);
-  if (tarball) return { source: tarball[1]! };
-  const repo = /(?:^|[\s,{])['"]?repo['"]?\s*:\s*['"]?([^'",}\s]+)['"]?/.exec(body);
-  if (repo) return { source: repo[1]! };
-  const dir = /(?:^|[\s,{])['"]?directory['"]?\s*:\s*['"]?([^'",}\s]+)['"]?/.exec(body);
-  if (dir) return { source: `file:${dir[1]!}` };
-  if (/(?:https?:\/\/|git\+|file:)/i.test(body)) return { nonCanonical: true };
-  if (/(?:^|[\s,{])['"]?integrity['"]?\s*:/.test(body)) return { source: "default" };
+function extractPnpmQuotedField(body: string, fieldName: string): string | null {
+  const re = new RegExp(
+    `(?:^|[\\s,{])['"]?${fieldName}['"]?\\s*:\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|([^'",}\\s]+))`,
+  );
+  const match = re.exec(body);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+}
+
+function extractPnpmResolutionSource(body: string): {
+  readonly source?: string;
+  readonly isDefaultIntegrity?: boolean;
+  readonly nonCanonical?: boolean;
+} {
+  const tarball = extractPnpmQuotedField(body, "tarball");
+  if (tarball !== null) return { source: tarball };
+  const repo = extractPnpmQuotedField(body, "repo");
+  if (repo !== null) return { source: repo };
+  const dir = extractPnpmQuotedField(body, "directory");
+  if (dir !== null) return { source: `file:${dir}` };
+  if (/(?:https?:\/\/|git\+|file:|\\x|\\u)/i.test(body)) return { nonCanonical: true };
+  if (/(?:^|[\s,{])['"]?integrity['"]?\s*:/.test(body)) return { isDefaultIntegrity: true };
   return {};
 }
 
 const PNPM_BENIGN_TOP_SCALAR = /^(?:lockfileVersion|pnpmfileChecksum):\s*\S/;
 
 function matchPnpmTopLevelSection(line: string): string | null {
-  const match = /^(?:([A-Za-z][A-Za-z0-9_-]*)|'([^']+)'|"([^"]+)"):\s*(?:#.*)?$/.exec(line);
+  // Only plain unescaped identifiers (optional matching quotes, optional trailing comment).
+  // Escaped headers such as `"\x70ackages":` deliberately do not match here so they are flagged and keep package parsing active.
+  const match = /^(?:([A-Za-z][A-Za-z0-9_-]*)|'([A-Za-z][A-Za-z0-9_-]*)'|"([A-Za-z][A-Za-z0-9_-]*)"):\s*(?:#.*)?$/.exec(line);
   return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
 }
 
@@ -939,14 +993,56 @@ function isPnpmColumnZeroStatement(line: string): boolean {
   return /^\S/.test(line) && !line.startsWith("#") && !/^(?:---|\.\.\.)\s*$/.test(line);
 }
 
+interface PnpmPkgRef {
+  readonly name: string;
+  readonly version: string;
+}
+
+type PnpmSection =
+  | { readonly status: "packages"; readonly pkg: PnpmPkgRef | null }
+  | { readonly status: "importers"; readonly depKey: string | null }
+  | { readonly status: "topDeps"; readonly depKey: string | null }
+  | { readonly status: "directive"; readonly name: string }
+  | { readonly status: "metadata" }
+  | { readonly status: "unknown"; readonly pkg: PnpmPkgRef | null };
+
+const PNPM_UNKNOWN_SECTION: PnpmSection = { status: "unknown", pkg: null };
+
+function pnpmSectionFromHeader(
+  sectionName: string,
+): { readonly section: PnpmSection; readonly recognized: boolean } {
+  if (sectionName === "packages" || sectionName === "snapshots") {
+    return { section: { status: "packages", pkg: null }, recognized: true };
+  }
+  if (PNPM_DIRECTIVE_SECTIONS.has(sectionName)) {
+    return { section: { status: "directive", name: sectionName }, recognized: true };
+  }
+  if (sectionName === "importers") {
+    return { section: { status: "importers", depKey: null }, recognized: true };
+  }
+  if (PNPM_TOP_DEP_SECTIONS.has(sectionName)) {
+    return { section: { status: "topDeps", depKey: null }, recognized: true };
+  }
+  if (PNPM_METADATA_SECTIONS.has(sectionName)) {
+    return { section: { status: "metadata" }, recognized: true };
+  }
+  return { section: PNPM_UNKNOWN_SECTION, recognized: false };
+}
+
+function activePnpmPkg(section: PnpmSection): PnpmPkgRef | null {
+  return section.status === "packages" || section.status === "unknown" ? section.pkg : null;
+}
+
+function withPnpmPkg(section: PnpmSection, pkg: PnpmPkgRef | null): PnpmSection {
+  if (section.status === "packages") return { status: "packages", pkg };
+  if (section.status === "unknown") return { status: "unknown", pkg };
+  return section;
+}
+
 function resolvePnpmContextFromBlob(
   headLines: readonly string[],
   newStartLine: number,
-): {
-  readonly section: string | null;
-  readonly pkg: { readonly name: string; readonly version: string } | null;
-  readonly depKey: string | null;
-} {
+): PnpmSection {
   let pkgLine: string | null = null;
   let importerDepKey: string | null = null;
   let topDepKey: string | null = null;
@@ -963,29 +1059,25 @@ function resolvePnpmContextFromBlob(
     if (pkgLine === null && /^  \S/.test(line) && line.trimEnd().endsWith(":")) {
       pkgLine = line;
     }
-    const section = matchPnpmTopLevelSection(line);
-    if (section !== null) {
-      if ((section === "packages" || section === "snapshots") && pkgLine !== null) {
-        const parsed = parsePnpmHeaderKey(pkgLine, true);
-        return {
-          section,
-          pkg: parsed.kind === "package" ? { name: parsed.name, version: parsed.version } : null,
-          depKey: null,
-        };
+    const headerName = matchPnpmTopLevelSection(line);
+    if (headerName !== null) {
+      const { section } = pnpmSectionFromHeader(headerName);
+      if (section.status === "packages" || section.status === "unknown") {
+        const parsed = pkgLine !== null ? parsePnpmHeaderKey(pkgLine, section.status === "packages") : null;
+        const pkg = parsed?.kind === "package" ? { name: parsed.name, version: parsed.version } : null;
+        return withPnpmPkg(section, pkg);
       }
-      const depKey =
-        section === "importers"
-          ? importerDepKey
-          : PNPM_TOP_DEP_SECTIONS.has(section)
-            ? topDepKey
-            : null;
-      return { section, pkg: null, depKey };
+      if (section.status === "importers") return { status: "importers", depKey: importerDepKey };
+      if (section.status === "topDeps") return { status: "topDeps", depKey: topDepKey };
+      return section;
     }
     if (isPnpmColumnZeroStatement(line)) {
-      return { section: null, pkg: null, depKey: null };
+      const parsed = pkgLine !== null ? parsePnpmHeaderKey(pkgLine, false) : null;
+      const pkg = parsed?.kind === "package" ? { name: parsed.name, version: parsed.version } : null;
+      return { status: "unknown", pkg };
     }
   }
-  return { section: null, pkg: null, depKey: null };
+  return PNPM_UNKNOWN_SECTION;
 }
 
 function flagPnpmAlias(acc: LockfileAccumulator, depName: string | null, rawValue: string): void {
@@ -1001,18 +1093,17 @@ function flagPnpmAlias(acc: LockfileAccumulator, depName: string | null, rawValu
 function checkPnpmAliasLine(
   acc: LockfileAccumulator,
   body: string,
-  activeSection: string | null,
-  activeDepKey: string | null,
+  section: PnpmSection,
 ): void {
-  if (activeSection === "importers") {
+  if (section.status === "importers") {
     const iv = /^ {8}(?:version|specifier):\s*(.+?)\s*$/.exec(body);
-    if (iv) flagPnpmAlias(acc, activeDepKey, iv[1]!);
+    if (iv) flagPnpmAlias(acc, section.depKey, iv[1]!);
     return;
   }
-  if (activeSection !== null && PNPM_TOP_DEP_SECTIONS.has(activeSection)) {
+  if (section.status === "topDeps") {
     const v6 = /^ {4}(?:version|specifier):\s*(.+?)\s*$/.exec(body);
     if (v6) {
-      flagPnpmAlias(acc, activeDepKey, v6[1]!);
+      flagPnpmAlias(acc, section.depKey, v6[1]!);
       return;
     }
     const v5 = /^ {2}['"]?([^'":\s]+)['"]?:\s*(.+?)\s*$/.exec(body);
@@ -1023,28 +1114,33 @@ function checkPnpmAliasLine(
   if (depMap && !PNPM_META_KEYS.has(depMap[1]!)) flagPnpmAlias(acc, depMap[1]!, depMap[2]!);
 }
 
+function transitionPnpmDepKey(section: PnpmSection, body: string): PnpmSection {
+  if (section.status === "importers") {
+    const dm = /^ {6}['"]?([^'":\s]+)['"]?:\s*$/.exec(body);
+    if (dm && !PNPM_META_KEYS.has(dm[1]!)) return { status: "importers", depKey: dm[1]! };
+  } else if (section.status === "topDeps") {
+    const tm = /^ {2}['"]?([^'":\s]+)['"]?:\s*$/.exec(body);
+    if (tm && !PNPM_META_KEYS.has(tm[1]!)) return { status: "topDeps", depKey: tm[1]! };
+  }
+  return section;
+}
+
 function parsePnpmLockHunks(
   hunkLines: readonly string[],
   acc: LockfileAccumulator,
   headLines: readonly string[] | null,
 ): void {
   const metaPattern = /^\s{4,}['"]?(?:resolution|integrity|tarball|commit|repo|directory)['"]?\s*:/;
-  let oldSection: string | null = null;
-  let newSection: string | null = null;
-  let oldPkg: { readonly name: string; readonly version: string } | null = null;
-  let newPkg: { readonly name: string; readonly version: string } | null = null;
-  let newDepKey: string | null = null;
+  let oldSection: PnpmSection = PNPM_UNKNOWN_SECTION;
+  let newSection: PnpmSection = PNPM_UNKNOWN_SECTION;
   for (const line of hunkLines) {
     const hunkMatch = HUNK_HEADER.exec(line);
     if (hunkMatch) {
       const resolved = headLines
         ? resolvePnpmContextFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
-        : { section: null, pkg: null, depKey: null };
-      oldSection = resolved.section;
-      newSection = resolved.section;
-      oldPkg = resolved.pkg;
-      newPkg = resolved.pkg;
-      newDepKey = resolved.depKey;
+        : PNPM_UNKNOWN_SECTION;
+      oldSection = resolved;
+      newSection = resolved;
       continue;
     }
     const prefix = line[0];
@@ -1052,14 +1148,11 @@ function parsePnpmLockHunks(
     const body = line.slice(1).replace(/\r$/, "");
     const topSection = matchPnpmTopLevelSection(body);
     if (topSection !== null) {
-      if (prefix !== "+") {
-        oldSection = topSection;
-        oldPkg = null;
-      }
-      if (prefix !== "-") {
-        newSection = topSection;
-        newPkg = null;
-        newDepKey = null;
+      const { section, recognized } = pnpmSectionFromHeader(topSection);
+      if (prefix !== "+") oldSection = section;
+      if (prefix !== "-") newSection = section;
+      if ((prefix === "-" || prefix === "+") && !recognized) {
+        acc.flaggedRaw.add(`! non-canonical pnpm top-level line (${prefix}): ${sanitizeToken(body)}`);
       }
       if ((prefix === "-" || prefix === "+") && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
         recordDirective(acc, prefix, body);
@@ -1067,54 +1160,42 @@ function parsePnpmLockHunks(
       continue;
     }
     if (isPnpmColumnZeroStatement(body)) {
-      if (prefix !== "+") {
-        oldSection = null;
-        oldPkg = null;
-      }
-      if (prefix !== "-") {
-        newSection = null;
-        newPkg = null;
-        newDepKey = null;
-      }
+      if (prefix !== "+") oldSection = PNPM_UNKNOWN_SECTION;
+      if (prefix !== "-") newSection = PNPM_UNKNOWN_SECTION;
       if ((prefix === "-" || prefix === "+") && !PNPM_BENIGN_TOP_SCALAR.test(body)) {
         acc.flaggedRaw.add(`! non-canonical pnpm top-level line (${prefix}): ${sanitizeToken(body)}`);
       }
       continue;
     }
-    const activeSection = prefix === "-" ? oldSection : prefix === "+" ? newSection : newSection ?? oldSection;
-    if (activeSection === "importers") {
-      const dm = /^ {6}['"]?([^'":\s]+)['"]?:\s*$/.exec(body);
-      if (dm && !PNPM_META_KEYS.has(dm[1]!) && prefix !== "-") newDepKey = dm[1]!;
-    } else if (activeSection !== null && PNPM_TOP_DEP_SECTIONS.has(activeSection)) {
-      const tm = /^ {2}['"]?([^'":\s]+)['"]?:\s*$/.exec(body);
-      if (tm && !PNPM_META_KEYS.has(tm[1]!) && prefix !== "-") newDepKey = tm[1]!;
-    }
-    if (activeSection !== null && PNPM_DIRECTIVE_SECTIONS.has(activeSection)) {
+    if (prefix !== "+") oldSection = transitionPnpmDepKey(oldSection, body);
+    if (prefix !== "-") newSection = transitionPnpmDepKey(newSection, body);
+    const activeSection = prefix === "-" ? oldSection : newSection;
+    if (activeSection.status === "directive") {
       if ((prefix === "-" || prefix === "+") && !BENIGN_DELIMITER_LINE.test(body)) {
-        recordDirective(acc, prefix, body, activeSection);
+        recordDirective(acc, prefix, body, activeSection.name);
       }
       continue;
     }
-    const inPackageSection = activeSection === "packages" || activeSection === "snapshots";
-    const allowPackageParsing = inPackageSection || activeSection === null;
+    const inPackageSection = activeSection.status === "packages";
+    const allowPackageParsing = inPackageSection || activeSection.status === "unknown";
     if (allowPackageParsing) {
       const header = parsePnpmHeaderKey(body, inPackageSection);
       if (header.kind === "package") {
-        const ref = { name: header.name, version: header.version };
-        if (prefix !== "+") oldPkg = ref;
-        if (prefix !== "-") newPkg = ref;
+        const ref: PnpmPkgRef = { name: header.name, version: header.version };
+        if (prefix !== "+") oldSection = withPnpmPkg(oldSection, ref);
+        if (prefix !== "-") newSection = withPnpmPkg(newSection, ref);
         if (prefix === "-") {
           recordEntry(acc.removed, ref.name, ref.version);
-          if (header.source) recordSource(acc.removedSources, ref.name, header.source, "pnpm-lock.yaml");
+          if (header.source) recordSource(acc.removedSources, ref.name, header.source, "pnpm-lock.yaml", false);
         } else if (prefix === "+") {
           recordEntry(acc.added, ref.name, ref.version);
-          if (header.source) recordSource(acc.addedSources, ref.name, header.source, "pnpm-lock.yaml");
+          if (header.source) recordSource(acc.addedSources, ref.name, header.source, "pnpm-lock.yaml", false);
         }
         continue;
       }
       if (header.kind === "unparsed") {
-        if (prefix !== "+") oldPkg = null;
-        if (prefix !== "-") newPkg = null;
+        if (prefix !== "+") oldSection = withPnpmPkg(oldSection, null);
+        if (prefix !== "-") newSection = withPnpmPkg(newSection, null);
         if (prefix === "-" || prefix === "+") {
           acc.flaggedRaw.add(`! unparsed pnpm package key (${prefix}): ${sanitizeToken(header.rawKey)}`);
         }
@@ -1123,6 +1204,8 @@ function parsePnpmLockHunks(
     }
     if (allowPackageParsing && metaPattern.test(body)) {
       const extracted = extractPnpmResolutionSource(body);
+      const oldPkg = activePnpmPkg(oldSection);
+      const newPkg = activePnpmPkg(newSection);
       if (prefix === "-" || prefix === "+") {
         const active = prefix === "-" ? oldPkg : newPkg;
         recordMeta(prefix === "-" ? acc.removedMeta : acc.addedMeta, active?.name ?? null, active?.version ?? null, body.trim());
@@ -1133,12 +1216,14 @@ function parsePnpmLockHunks(
       }
       if (extracted.source !== undefined) {
         recordSourceLine(acc, prefix, oldPkg?.name ?? null, newPkg?.name ?? null, extracted.source, "pnpm-lock.yaml");
+      } else if (extracted.isDefaultIntegrity) {
+        recordDefaultSourceLine(acc, prefix, oldPkg?.name ?? null, newPkg?.name ?? null);
       }
       continue;
     }
     if (prefix === "-" || prefix === "+") {
-      const active = prefix === "-" ? oldPkg : newPkg;
-      if (prefix === "+") checkPnpmAliasLine(acc, body, activeSection, newDepKey);
+      const active = activePnpmPkg(activeSection);
+      if (prefix === "+") checkPnpmAliasLine(acc, body, activeSection);
       recordUnhandledLine(acc, prefix, body, active?.name ?? null, allowPackageParsing);
     }
   }

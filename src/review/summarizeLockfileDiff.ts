@@ -97,7 +97,10 @@ function collectFlaggedChanges(
   acc: LockfileAccumulator,
   changedVersionsByName: ReadonlyMap<string, ReadonlySet<string>>,
 ): { readonly critical: string[]; readonly secondary: string[] } {
-  const critical = new Set<string>(acc.criticalFlags);
+  // Tier 1A: highest-risk alerts (mixed headers, alias substitutions, package substitutions, default->non-default hijacks)
+  // ranked ahead of Tier 1B (non-default->non-default bumps, bulk origins, integrity alerts) so caps never hide them.
+  const priorityCritical = new Set<string>(acc.criticalFlags);
+  const standardCritical = new Set<string>();
   const nonDefaultByOrigin = new Map<string, string[]>();
   const changedByTransition = new Map<string, string[]>();
 
@@ -113,10 +116,11 @@ function collectFlaggedChanges(
     const displayName = sanitizeToken(name);
     const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
     const hasSubstitution = newNonDefault.some((origin) => origin.includes("(substitutes "));
+    const fromDefault = oldOrigins.includes("default");
     if (oldOrigins.length > 0) {
       const transition = `${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))}`;
       if (hasSubstitution) {
-        critical.add(`! ${displayName}: source changed (${transition})`);
+        priorityCritical.add(`! ${displayName}: source changed (${transition})`);
       } else {
         let bucket = changedByTransition.get(transition);
         if (!bucket) {
@@ -130,7 +134,7 @@ function collectFlaggedChanges(
     const substitutions = newNonDefault.filter((origin) => origin.includes("(substitutes "));
     const plainOrigins = newNonDefault.filter((origin) => !origin.includes("(substitutes "));
     if (substitutions.length > 0) {
-      critical.add(`! ${displayName}: non-default source (${sanitizeToken(substitutions.join(", "))})`);
+      priorityCritical.add(`! ${displayName}: non-default source (${sanitizeToken(substitutions.join(", "))})`);
     }
     if (plainOrigins.length === 1) {
       const originKey = plainOrigins[0]!;
@@ -141,28 +145,31 @@ function collectFlaggedChanges(
       }
       bucket.push(displayName);
     } else if (plainOrigins.length > 1) {
-      critical.add(`! ${displayName}: non-default source (${sanitizeToken(plainOrigins.join(", "))})`);
+      const targetSet = fromDefault ? priorityCritical : standardCritical;
+      targetSet.add(`! ${displayName}: non-default source (${sanitizeToken(plainOrigins.join(", "))})`);
     }
   }
 
   for (const [transition, pkgs] of [...changedByTransition.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const isFromDefault = transition.startsWith("default -> ") || transition.includes(", default -> ");
+    const targetSet = isFromDefault ? priorityCritical : standardCritical;
     if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
       const sample = pkgs.slice(0, 3).join(", ");
-      critical.add(`! ${pkgs.length} packages changed source (${transition}; e.g. ${sample}, ...)`);
+      targetSet.add(`! ${pkgs.length} packages changed source (${transition}; e.g. ${sample}, ...)`);
     } else {
-      for (const pkg of pkgs) critical.add(`! ${pkg}: source changed (${transition})`);
+      for (const pkg of pkgs) targetSet.add(`! ${pkg}: source changed (${transition})`);
     }
   }
 
   for (const [origin, pkgs] of [...nonDefaultByOrigin.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
       const sample = pkgs.slice(0, 3).join(", ");
-      critical.add(
+      standardCritical.add(
         `! ${pkgs.length} packages use non-default source ${sanitizeToken(origin)} (e.g. ${sample}, ...)`,
       );
     } else {
       for (const pkg of pkgs) {
-        critical.add(`! ${pkg}: non-default source (${sanitizeToken(origin)})`);
+        standardCritical.add(`! ${pkg}: non-default source (${sanitizeToken(origin)})`);
       }
     }
   }
@@ -188,11 +195,11 @@ function collectFlaggedChanges(
     integrityAlerts.push(`! ${displayName}${displayVer}: source/integrity changed`);
   }
   for (const alert of integrityAlerts.slice(0, MAX_INDIVIDUAL_INTEGRITY_ALERTS)) {
-    critical.add(alert);
+    standardCritical.add(alert);
   }
   const omittedIntegrity = integrityAlerts.length - MAX_INDIVIDUAL_INTEGRITY_ALERTS;
   if (omittedIntegrity > 0) {
-    critical.add(
+    standardCritical.add(
       `! ... (${omittedIntegrity} more package${omittedIntegrity === 1 ? "" : "s"} had same-version source/integrity changes)`,
     );
   }
@@ -215,7 +222,11 @@ function collectFlaggedChanges(
     );
   }
 
-  return { critical: [...critical].sort(), secondary };
+  const orderedCritical = [
+    ...[...priorityCritical].sort(),
+    ...[...standardCritical].filter((entry) => !priorityCritical.has(entry)).sort(),
+  ];
+  return { critical: orderedCritical, secondary };
 }
 
 function parseLockfileChanges(

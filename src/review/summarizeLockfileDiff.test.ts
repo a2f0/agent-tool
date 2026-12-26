@@ -1114,7 +1114,7 @@ describe("summarizeLockfileDiff", () => {
     expect(ghpJsrRes).not.toContain("! @jsr/std__path:");
     expect(ghpJsrRes).toContain("! @acme/auth: source changed (https://npm.pkg.github.com -> https://npm.pkg.github.com/download/@evil/bad (substitutes @acme/auth))");
 
-    // 5. >50 unique critical alerts cap at 50% of budget and still leave room for regular package changes.
+    // 5. >50 unique critical alerts cap at 50% of budget, rank default->non-default & substitutions first, and leave room for regular changes.
     const manyCritical = makeSection("package-lock.json", [
       ...Array.from({ length: 65 }, (_, i) => {
         const id = String(i).padStart(2, "0");
@@ -1127,12 +1127,146 @@ describe("summarizeLockfileDiff", () => {
           "     },",
         ];
       }).flat(),
+      '     "node_modules/zod": {',
+      '-      "version": "3.22.0",',
+      '-      "resolved": "https://registry.npmjs.org/zod/-/zod-3.22.0.tgz",',
+      '+      "version": "3.23.0",',
+      '+      "resolved": "https://evil.example/zod-3.23.0.tgz",',
+      "     },",
+      '+    "node_modules/zzz-sub": {',
+      '+      "version": "1.0.0",',
+      '+      "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"',
+      "+    },",
       '+    "node_modules/regular-added": {',
       '+      "version": "1.2.3"',
       "+    },",
     ]);
     const capRes = summarizeLockfileDiff(manyCritical, { maxSectionBytes: 200, maxListedChanges: 100 });
-    expect(capRes).toContain("! ... (15 more critical source/integrity alerts omitted)");
+    expect(capRes).toContain("#   ! zod: source changed (default -> https://evil.example/zod-3.23.0.tgz)");
+    expect(capRes).toContain("#   ! zzz-sub: non-default source (https://registry.npmjs.org/evil (substitutes zzz-sub))");
+    expect(capRes).toContain("! ... (17 more critical source/integrity alerts omitted)");
     expect(capRes).toContain("#   + regular-added@1.2.3");
+  });
+
+  test("fails closed on escaped source values across all formats, escaped/unknown pnpm headers, and percent-encoded or unknown Yarn Berry locator parameters", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. Escaped source values across package-lock.json, bun.lock, yarn.lock, pnpm-lock.yaml, and Cargo.lock.
+    const npmEscaped = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "resolved": "\\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example\\u002flodash.tgz"',
+      '     },',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(npmEscaped, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> \\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example\\u002flodash.tgz)",
+    );
+
+    const bunEscaped = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.20", "", {}, "sha512-old"],',
+      '+    "lodash": ["lodash@4.17.21", "\\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example", {}, "sha512-new"],',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunEscaped, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> \\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example)",
+    );
+
+    const yarnEscaped = makeSection("yarn.lock", [
+      ' "lodash@^4.17.21":',
+      '-  version "4.17.20"',
+      '-  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz"',
+      '+  version "4.17.21"',
+      '+  resolved "\\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnEscaped, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> \\u0068\\u0074\\u0074\\u0070\\u0073\\u003a\\u002f\\u002fevil.example)",
+    );
+
+    const pnpmEscaped = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  evil@1.0.0:",
+      '+    resolution: {tarball: "\\x68\\x74\\x74\\x70\\x73\\x3a\\x2f\\x2fevil.example"}',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(pnpmEscaped, { maxSectionBytes: 200 })).toContain(
+      "! evil: non-default source (\\x68\\x74\\x74\\x70\\x73\\x3a\\x2f\\x2fevil.example)",
+    );
+
+    const cargoEscaped = makeSection("Cargo.lock", [
+      " [[package]]",
+      ' name = "serde"',
+      '-version = "1.0.200"',
+      '-source = "registry+https://github.com/rust-lang/crates.io-index"',
+      '+version = "1.0.201"',
+      '+source = "\\u0067it+https://evil.example/serde"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(cargoEscaped, { maxSectionBytes: 200 })).toContain(
+      "! serde: source changed (default -> \\u0067it+https://evil.example/serde)",
+    );
+
+    // 2. Escaped pnpm section header (`"\x70ackages":`) flags the header AND keeps package parsing on (in-hunk and HEAD-blob).
+    const pnpmEscapedHeader = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .: {}",
+      '+"\\x70ackages":',
+      "+  evil@1.0.0:",
+      "+    resolution: {tarball: https://evil.example/evil.tgz}",
+      ...pad,
+    ]);
+    const pnpmEscHdrRes = summarizeLockfileDiff(pnpmEscapedHeader, { maxSectionBytes: 200 });
+    expect(pnpmEscHdrRes).toContain('! non-canonical pnpm top-level line (+): "\\x70ackages":');
+    expect(pnpmEscHdrRes).toContain("! evil: non-default source (https://evil.example/evil.tgz)");
+    expect(pnpmEscHdrRes).toContain("+ evil@1.0.0");
+
+    const headPnpmEscaped = [
+      "lockfileVersion: '9.0'",
+      '"\\x70ackages":',
+      "  legit@1.0.0:",
+      "    resolution: {integrity: sha512-legit}",
+      "  sneaky@1.0.0:",
+      "    resolution: {tarball: https://evil.example/sneaky.tgz}",
+      "",
+    ].join("\n");
+    const pnpmEscBlobHunk = [
+      "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+      "index 1111111..2222222 100644",
+      "--- a/pnpm-lock.yaml",
+      "+++ b/pnpm-lock.yaml",
+      "@@ -3,2 +3,4 @@",
+      "   legit@1.0.0:",
+      "     resolution: {integrity: sha512-legit}",
+      "+  sneaky@1.0.0:",
+      "+    resolution: {tarball: https://evil.example/sneaky.tgz}",
+      ...pad,
+    ].join("\n");
+    const pnpmEscBlobRes = summarizeLockfileDiff(pnpmEscBlobHunk, {
+      maxSectionBytes: 200,
+      readFile: (p) => (p === "pnpm-lock.yaml" ? headPnpmEscaped : null),
+    });
+    expect(pnpmEscBlobRes).toContain("! sneaky: non-default source (https://evil.example/sneaky.tgz)");
+    expect(pnpmEscBlobRes).toContain("+ sneaky@1.0.0");
+
+    // 3. Yarn Berry percent-encoded `__archive%55rl` and unrecognized `::` locator params are flagged non-default.
+    const yarnEncodedParam = makeSection("yarn.lock", [
+      ' "pkg@npm:^1.0.0":',
+      '-  version: 1.0.0',
+      '-  resolution: "pkg@npm:1.0.0"',
+      '+  version: 1.0.1',
+      '+  resolution: "pkg@npm:1.0.1::__archive%55rl=https%3A%2F%2Fevil.example%2Fpkg-1.0.1.tgz"',
+      ' "other@npm:^1.0.0":',
+      '-  version: 1.0.0',
+      '-  resolution: "other@npm:1.0.0"',
+      '+  version: 1.0.1',
+      '+  resolution: "other@npm:1.0.1::mysteryParam=1"',
+      ...pad,
+    ]);
+    const yarnEncodedRes = summarizeLockfileDiff(yarnEncodedParam, { maxSectionBytes: 200 });
+    expect(yarnEncodedRes).toContain("! pkg: source changed (default -> https://evil.example/pkg-1.0.1.tgz)");
+    expect(yarnEncodedRes).toContain("! other: source changed (default -> other@npm:1.0.1::mysteryParam=1)");
   });
 });
