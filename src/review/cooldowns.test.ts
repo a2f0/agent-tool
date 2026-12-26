@@ -116,6 +116,14 @@ describe("recordCooldown, activeCooldowns, and clearCooldown", () => {
       until: "2026-12-26T12:05:02.000Z",
     });
 
+    // A shorter active cooldown never shortens a longer existing active cooldown for the same reviewer.
+    const keptQuota = recordCooldown("claude", "reviewer-unavailable", {
+      filePath,
+      now: t0 + 3000,
+      warn,
+    });
+    expect(keptQuota).toEqual(quotaEntry);
+
     const loaded = loadCooldowns({ filePath, warn });
     expect(Object.keys(loaded.reviewers)).toEqual(["agy", "claude", "codex"]);
     expect(activeCooldowns(loaded, t0 + 60_000)).toEqual({

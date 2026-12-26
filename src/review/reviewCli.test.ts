@@ -1091,5 +1091,39 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     const warnings = autoCorrupt.stderr.match(/agent-tool review cooldowns warning:/g) ?? [];
     expect(warnings.length).toBe(1);
     expect(readFileSync(setup.cooldownsFile, "utf8")).toBe("{corrupt");
+
+    // 4. Closed stdout (EPIPE) still finalizes the review ledger and receipt instead of leaving an unpaired started event.
+    rmSync(setup.cooldownsFile, { force: true });
+    const epipeLedger = path.join(setup.root, "epipe-ledger");
+    const bigLine = "x".repeat(4096);
+    const bigReview = `${Array.from({ length: 40 }, () => bigLine).join("\n")}\nVERDICT: CLEAN\n`;
+    const bigPayload = path.join(setup.root, "big-payload.json");
+    writeFileSync(
+      bigPayload,
+      `${JSON.stringify({ type: "result", subtype: "success", is_error: false, result: bigReview })}\n`,
+    );
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > /dev/null\ncat ${q(bigPayload)}\n`,
+      { mode: 0o755 },
+    );
+    const epipeStderr = path.join(setup.root, "epipe-stderr.log");
+    spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        `${q(process.execPath)} ${q(cli)} review claude --base main 2>${q(epipeStderr)} | head -c 1 > /dev/null`,
+      ],
+      {
+        cwd: setup.repo,
+        env: { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig, AGENT_TOOL_REVIEWS_DIR: epipeLedger },
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    );
+    const epipeRecords = readReviewLedger(epipeLedger).reviews;
+    expect(epipeRecords).toHaveLength(1);
+    expect(epipeRecords[0]!.status).not.toBe("in-progress");
+    expect(parseReceipts(readFileSync(epipeStderr, "utf8"))).toHaveLength(1);
   }, 60_000);
 });

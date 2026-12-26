@@ -416,13 +416,19 @@ export function recordCooldown(
         return null;
       }
       const baseStore = existing.status === "loaded" ? existing.store : emptyStore();
-      const entry: ReviewerCooldown = {
+      const candidate: ReviewerCooldown = {
         reason,
         recordedAt: new Date(nowMs).toISOString(),
         until: new Date(nowMs + ttlMs).toISOString(),
       };
+      const currentActive = activeCooldowns(baseStore, nowMs);
+      const prior = currentActive[reviewer];
+      const entry =
+        prior !== undefined && Date.parse(prior.until) > Date.parse(candidate.until)
+          ? prior
+          : candidate;
       const merged: CooldownMap = {
-        ...activeCooldowns(baseStore, nowMs),
+        ...currentActive,
         [reviewer]: entry,
       };
       const ordered: CooldownMap = {};
