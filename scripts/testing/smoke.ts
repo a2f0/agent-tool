@@ -33,7 +33,7 @@ try {
   const q = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   stub("agy", `cat > ${q(prompt)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"Compiled agy review\\nVERDICT: CLEAN\\n"}}'`);
   stub("claude", `cat > ${q(prompt)}\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Compiled Claude review\\nVERDICT: CLEAN\\n","modelUsage":{"claude-opus-5-5":{"inputTokens":10,"outputTokens":5,"costUSD":0.01}}}'`);
-  stub("opencode", `cat > ${q(prompt)}\nprintf 'Compiled OpenCode review\\nVERDICT: CLEAN\\n'`);
+  stub("opencode", `cat > ${q(prompt)}\nprintf '%s\\n' '{"type":"text","part":{"id":"prt_1","type":"text","text":"Compiled OpenCode review\\nVERDICT: CLEAN\\n"}}' '{"type":"step_finish","part":{"type":"step-finish","reason":"stop","cost":0.01,"tokens":{"input":10,"output":5}}}'`);
   stub("codex", `cat > ${q(prompt)}\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = '--output-last-message' ]; then shift; printf 'Compiled Codex review\\nVERDICT: CLEAN\\n' > "$1"; exit 0; fi\n  shift\ndone\nexit 92`);
   assert.equal(run("--version").status, 0);
   assert.equal(run("--help").status, 0);

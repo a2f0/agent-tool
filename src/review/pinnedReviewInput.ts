@@ -3,15 +3,27 @@ import { execFileSync, spawnSync } from "node:child_process";
 
 import { MAX_BUFFER_BYTES, type PrContext } from "../git/prContext";
 import { changedGeneratedFiles, type GeneratedFiles } from "./generatedFiles";
-import { readReviewInstructions } from "./reviewPrompt";
+import { type IncrementalReviewDiff, readReviewInstructions } from "./reviewPrompt";
 import { withReviewInterrupts } from "./reviewerProcess";
 import { withReviewSnapshot } from "./reviewSnapshot";
+import { summarizeLockfileDiff } from "./summarizeLockfileDiff";
+
+/** Maximum commit subjects extracted from `baseCommit..headCommit`. */
+export const MAX_COMMIT_SUBJECTS = 50;
+
+export interface PinnedReviewInputOptions {
+  /** Optional commit ref/OID from an earlier review on this branch. */
+  readonly sinceReview?: string;
+}
 
 interface PinnedReviewInput {
   readonly baseCommit: string;
   readonly headCommit: string;
   readonly diff: string;
   readonly changedFiles: number;
+  readonly commitSubjects: readonly string[];
+  readonly totalCommits: number;
+  readonly sinceReview?: IncrementalReviewDiff;
   readonly reviewInstructions: string;
   readonly snapshotRoot: string;
   /** Changed files agent-tool generated, from the snapshot's manifests. */
@@ -38,34 +50,40 @@ function resolveCommit(rootDir: string, ref: string): string {
   return git(rootDir, ["rev-parse", "--verify", `${ref}^{commit}`]);
 }
 
+function gitBooleanExit(
+  rootDir: string,
+  args: string[],
+  errorPrefix: string,
+): 0 | 1 {
+  const result = spawnSync("git", args, {
+    cwd: rootDir,
+    env: gitEnv,
+    stdio: "ignore",
+  });
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status === 0 || result.status === 1) {
+    return result.status;
+  }
+  const detail =
+    result.status === null ? "on a signal" : `code ${result.status}`;
+  throw new Error(`${errorPrefix} (git exited ${detail}).`);
+}
+
 function ensureChanges(
   rootDir: string,
   baseCommit: string,
   headCommit: string,
 ): void {
-  const range = `${baseCommit}...${headCommit}`;
-  const result = spawnSync(
-    "git",
-    ["diff", "--quiet", "--text", "--no-textconv", "--no-ext-diff", range],
-    {
-      cwd: rootDir,
-      env: gitEnv,
-      stdio: "ignore",
-    },
+  const status = gitBooleanExit(
+    rootDir,
+    ["diff", "--quiet", "--text", "--no-textconv", "--no-ext-diff", `${baseCommit}...${headCommit}`],
+    "Could not diff pinned review commits",
   );
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status === 0) {
+  if (status === 0) {
     throw new Error(
       `No changes found between ${baseCommit} and ${headCommit}.`,
-    );
-  }
-  if (result.status !== 1) {
-    const detail =
-      result.status === null ? "on a signal" : `code ${result.status}`;
-    throw new Error(
-      `Could not diff pinned review commits (git exited ${detail}).`,
     );
   }
 }
@@ -321,13 +339,19 @@ const literal = (assets: Asset[], magic: string) =>
  * pathspec that reaches further would cause, nothing is listed and every
  * change is patched in full.
  */
-export function reviewDiff(
+function buildSafeDiff(
   rootDir: string,
-  baseCommit: string,
-  headCommit: string,
+  leftCommit: string,
+  rightCommit: string,
+  threeDot: boolean,
 ): string {
-  const range = `${baseCommit}...${headCommit}`;
-  const changed = rawChanges(rootDir, [range]);
+  const revisions = threeDot
+    ? [`${leftCommit}...${rightCommit}`]
+    : [leftCommit, rightCommit];
+  const changed = rawChanges(rootDir, revisions);
+  if (changed.length === 0) {
+    return "";
+  }
   const listed = binaryAssets(rootDir, changed);
   const readable = (value: Side | null) =>
     value !== null && !(value.kind === "blob" && value.binary);
@@ -337,13 +361,17 @@ export function reviewDiff(
     removed.length + added.length === 0
       ? ""
       : gitOutput(rootDir, ["hash-object", "-t", "tree", "--stdin"], "").trim();
-  const mergeBase =
-    removed.length === 0 ? "" : git(rootDir, ["merge-base", baseCommit, headCommit]);
+  const leftBase =
+    removed.length === 0
+      ? ""
+      : threeDot
+        ? git(rootDir, ["merge-base", leftCommit, rightCommit])
+        : leftCommit;
   const keysOf = (assets: Asset[]) =>
     assets.map(({ path }) => pathKey(Buffer.from(path, "utf8")));
   const listedKeys = new Set(keysOf(listed));
-  const selects = (revisions: string[], pathspecs: string[], expected: string[]) => {
-    const selected = rawChanges(rootDir, [...revisions, "--", ...pathspecs])
+  const selects = (revs: string[], pathspecs: string[], expected: string[]) => {
+    const selected = rawChanges(rootDir, [...revs, "--", ...pathspecs])
       .map(({ path }) => pathKey(path))
       .sort();
     return selected.join("\0") === [...expected].sort().join("\0");
@@ -351,29 +379,114 @@ export function reviewDiff(
   const exact =
     listed.length === 0 ||
     (selects(
-      [range],
+      revisions,
       literal(listed, ",exclude"),
       changed.map(({ path }) => pathKey(path)).filter((key) => !listedKeys.has(key)),
     ) &&
       (removed.length === 0 ||
-        selects([mergeBase, emptyTree], literal(removed, ""), keysOf(removed))) &&
+        selects([leftBase, emptyTree], literal(removed, ""), keysOf(removed))) &&
       (added.length === 0 ||
-        selects([emptyTree, headCommit], literal(added, ""), keysOf(added))));
+        selects([emptyTree, rightCommit], literal(added, ""), keysOf(added))));
   if (!exact) {
-    return textPatch(rootDir, [range], []);
+    return summarizeLockfileDiff(textPatch(rootDir, revisions, []));
   }
   return [
     // One argument per asset: past roughly ten thousand, the OS argument
     // limit (E2BIG) fails the review rather than patching their bytes.
-    textPatch(rootDir, [range], literal(listed, ",exclude")),
+    summarizeLockfileDiff(
+      textPatch(rootDir, revisions, literal(listed, ",exclude")),
+    ),
     assetSummary(listed),
     removed.length === 0
       ? ""
-      : textPatch(rootDir, [mergeBase, emptyTree], literal(removed, "")),
-    added.length === 0 ? "" : textPatch(rootDir, [emptyTree, headCommit], literal(added, "")),
+      : textPatch(rootDir, [leftBase, emptyTree], literal(removed, "")),
+    added.length === 0 ? "" : textPatch(rootDir, [emptyTree, rightCommit], literal(added, "")),
   ]
     .filter((part) => part.length > 0)
     .join("\n\n");
+}
+
+export function reviewDiff(
+  rootDir: string,
+  baseCommit: string,
+  headCommit: string,
+): string {
+  return buildSafeDiff(rootDir, baseCommit, headCommit, true);
+}
+
+/**
+ * Extract bounded commit subjects for `baseCommit..headCommit` directly from Git.
+ * Returns up to `limit` subjects plus the exact total commit count when truncated.
+ */
+export function readCommitSubjects(
+  rootDir: string,
+  baseCommit: string,
+  headCommit: string,
+  limit = MAX_COMMIT_SUBJECTS,
+): { readonly subjects: readonly string[]; readonly total: number } {
+  const raw = gitOutput(rootDir, [
+    "log",
+    "--format=%H%x09%s",
+    `--max-count=${limit + 1}`,
+    `${baseCommit}..${headCommit}`,
+  ]);
+  const lines = raw.split("\n").filter((line) => line.length > 0);
+  if (lines.length === 0) {
+    return { subjects: [], total: 0 };
+  }
+  const truncated = lines.length > limit;
+  const visible = truncated ? lines.slice(0, limit) : lines;
+  const subjects = visible.map((line) => {
+    const tab = line.indexOf("\t");
+    return (tab >= 0 ? line.slice(tab + 1) : line).replace(/\r/g, "");
+  });
+  const total = truncated
+    ? Number.parseInt(
+        git(rootDir, ["rev-list", "--count", `${baseCommit}..${headCommit}`]),
+        10,
+      )
+    : visible.length;
+  return { subjects, total: Number.isSafeInteger(total) ? total : visible.length };
+}
+
+/**
+ * Resolve `--since-review <ref>` to a commit OID and require that it be a
+ * strict ancestor of `headCommit` (an ancestor and not equal to `headCommit`).
+ */
+export function resolveSinceReviewCommit(
+  rootDir: string,
+  sinceRef: string,
+  headCommit: string,
+): string {
+  let sinceCommit: string;
+  try {
+    sinceCommit = git(rootDir, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${sinceRef}^{commit}`,
+    ]);
+  } catch {
+    throw new Error(
+      `Invalid --since-review commit '${sinceRef}': could not resolve to a local commit.`,
+    );
+  }
+  if (sinceCommit === headCommit) {
+    throw new Error(
+      `--since-review commit '${sinceCommit}' is equal to HEAD; there are no new commits since the previous review.`,
+    );
+  }
+  const status = gitBooleanExit(
+    rootDir,
+    ["merge-base", "--is-ancestor", sinceCommit, headCommit],
+    "Could not verify --since-review ancestry",
+  );
+  if (status === 1) {
+    throw new Error(
+      `--since-review commit '${sinceCommit}' is not an ancestor of HEAD (${headCommit}).`,
+    );
+  }
+  return sinceCommit;
 }
 
 /**
@@ -385,20 +498,41 @@ export function withPinnedReviewInput<T>(
   rootDir: string,
   context: PrContext,
   callback: (input: PinnedReviewInput) => T | Promise<T>,
+  options?: PinnedReviewInputOptions,
 ): Promise<T> {
-  return withReviewInterrupts(() => pinnedReviewInput(rootDir, context, callback));
+  return withReviewInterrupts(() =>
+    pinnedReviewInput(rootDir, context, callback, options),
+  );
 }
 
 async function pinnedReviewInput<T>(
   rootDir: string,
   context: PrContext,
   callback: (input: PinnedReviewInput) => T | Promise<T>,
+  options?: PinnedReviewInputOptions,
 ): Promise<T> {
   const baseCommit = resolveCommit(rootDir, context.baseRef);
   const headCommit = resolveCommit(rootDir, "HEAD");
   ensureChanges(rootDir, baseCommit, headCommit);
 
+  const sinceCommit =
+    options?.sinceReview !== undefined
+      ? resolveSinceReviewCommit(rootDir, options.sinceReview, headCommit)
+      : undefined;
+
   const diff = reviewDiff(rootDir, baseCommit, headCommit);
+  const sinceReview =
+    sinceCommit !== undefined
+      ? {
+          baseCommit: sinceCommit,
+          diff: buildSafeDiff(rootDir, sinceCommit, headCommit, false),
+        }
+      : undefined;
+  const { subjects: commitSubjects, total: totalCommits } = readCommitSubjects(
+    rootDir,
+    baseCommit,
+    headCommit,
+  );
   // NUL-separated and untrimmed, so a path is never quoted or altered; a rename counts as both paths.
   const changedPaths = gitOutput(rootDir, [
     "diff",
@@ -416,6 +550,9 @@ async function pinnedReviewInput<T>(
       headCommit,
       diff,
       changedFiles: changedPaths.length,
+      commitSubjects,
+      totalCommits,
+      ...(sinceReview !== undefined ? { sinceReview } : {}),
       reviewInstructions,
       snapshotRoot,
       generatedFiles: changedGeneratedFiles(snapshotRoot, changedPaths),

@@ -39,6 +39,8 @@ export interface ParsedReviewArgs {
   readonly fallback?: ReviewFallbackSpec;
   readonly exclude?: readonly ReviewerName[];
   readonly ignoreCooldown?: boolean;
+  readonly contextFile?: string;
+  readonly sinceReview?: string;
 }
 
 export interface SkippedCooldownCandidate {
@@ -126,7 +128,7 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
   const name = args.shift();
   if (!name || name.startsWith("-")) {
     throw new Error(
-      "Usage: agent-tool review <auto|agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown]",
+      "Usage: agent-tool review <auto|agy|claude|codex|opencode> [effort] [--base <local-ref>] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <commit>]",
     );
   }
   let effort: string | undefined;
@@ -135,6 +137,8 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
   let fallback: ReviewFallbackSpec | undefined;
   let exclude: ReviewerName[] | undefined;
   let ignoreCooldown = false;
+  let contextFile: string | undefined;
+  let sinceReview: string | undefined;
   while (args.length) {
     const value = args.shift()!;
     if (value === "--base") {
@@ -163,6 +167,18 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
     } else if (value === "--ignore-cooldown") {
       if (ignoreCooldown) throw new Error("Duplicate --ignore-cooldown.");
       ignoreCooldown = true;
+    } else if (value === "--context-file") {
+      if (contextFile !== undefined) throw new Error("Duplicate --context-file.");
+      if (!args[0] || args[0].startsWith("-")) {
+        throw new Error("--context-file requires one file path.");
+      }
+      contextFile = args.shift();
+    } else if (value === "--since-review") {
+      if (sinceReview !== undefined) throw new Error("Duplicate --since-review.");
+      if (!args[0] || args[0].startsWith("-")) {
+        throw new Error("--since-review requires one commit ref or OID.");
+      }
+      sinceReview = args.shift();
     } else {
       if (effort !== undefined || value.startsWith("-")) {
         throw new Error(`Unexpected review argument '${value}'.`);
@@ -179,6 +195,8 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
     ...(fallback !== undefined ? { fallback } : {}),
     ...(exclude !== undefined ? { exclude } : {}),
     ...(ignoreCooldown ? { ignoreCooldown: true } : {}),
+    ...(contextFile !== undefined ? { contextFile } : {}),
+    ...(sinceReview !== undefined ? { sinceReview } : {}),
   };
 }
 

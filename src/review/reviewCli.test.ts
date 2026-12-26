@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -206,9 +207,35 @@ describe("parseReviewArgs", () => {
       ["claude", "--exclude", "claude"],
       ["claude", "--fallback", "agy", "--exclude", "agy"],
       ["auto", "--ignore-cooldown", "--ignore-cooldown"],
+      ["claude", "--context-file"],
+      ["claude", "--context-file", "--base"],
+      ["claude", "--context-file", "a.md", "--context-file", "b.md"],
+      ["claude", "--since-review"],
+      ["claude", "--since-review", "--base"],
+      ["claude", "--since-review", "abc", "--since-review", "def"],
     ]) {
       expect(() => parseReviewArgs(bad)).toThrow();
     }
+
+    expect(
+      parseReviewArgs([
+        "auto",
+        "--context-file",
+        "notes.md",
+        "--since-review",
+        "HEAD~1",
+        "medium",
+        "--base",
+        "main",
+      ]),
+    ).toEqual({
+      name: "auto",
+      effort: "medium",
+      base: "main",
+      model: undefined,
+      contextFile: "notes.md",
+      sinceReview: "HEAD~1",
+    });
   });
 });
 
@@ -332,7 +359,7 @@ describe("review --model validation and stderr review-receipt", () => {
     );
     writeFileSync(
       path.join(setup.bin, "opencode"),
-      `#!/bin/sh\ncat > /dev/null\nprintf '%s' "$*" > ${q(argvFile)}\nprintf '%s' "$OPENCODE_CONFIG_CONTENT" > ${q(configEnvFile)}\nprintf 'OpenCode notes\\n\`VERDICT: CLEAN\`\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s' "$*" > ${q(argvFile)}\nprintf '%s' "$OPENCODE_CONFIG_CONTENT" > ${q(configEnvFile)}\nprintf '%s\\n' '{"type":"text","part":{"id":"prt_1","type":"text","text":"OpenCode notes\\n\`VERDICT: CLEAN\`\\n"}}'\n`,
       { mode: 0o755 },
     );
 
@@ -658,7 +685,7 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     );
     writeFileSync(
       path.join(setup.bin, "opencode"),
-      `#!/bin/sh\ncat > /dev/null\nprintf 'OpenCode fallback review\\nVERDICT: CLEAN\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"text","part":{"id":"prt_1","type":"text","text":"OpenCode fallback review\\nVERDICT: CLEAN\\n"}}'\n`,
       { mode: 0o755 },
     );
     const baseEnv = { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig };
@@ -933,7 +960,7 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     writeFileSync(setup.cooldownsFile, "{broken json");
     writeFileSync(
       path.join(setup.bin, "opencode"),
-      `#!/bin/sh\ncat > /dev/null\nprintf 'OK review\\nVERDICT: CLEAN\\n'\n`,
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"text","part":{"id":"prt_1","type":"text","text":"OK review\\nVERDICT: CLEAN\\n"}}'\n`,
       { mode: 0o755 },
     );
     const plainExplicit = spawnSync(
@@ -1125,5 +1152,121 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     expect(epipeRecords).toHaveLength(1);
     expect(epipeRecords[0]!.status).not.toBe("in-progress");
     expect(parseReceipts(readFileSync(epipeStderr, "utf8"))).toHaveLength(1);
+  }, 60_000);
+
+  test("CLI end-to-end: --context-file (relative to invoked cwd), --since-review, commit subjects, and pre-snapshot rejection", () => {
+    const setup = createReviewFixture();
+    const firstHead = setup.headCommit;
+    writeFileSync(path.join(setup.repo, "file.txt"), "repaired-after-review\n");
+    setup.git("add", "file.txt");
+    setup.git("commit", "-q", "-m", "fix: address first review");
+    const secondHead = setup.git("rev-parse", "HEAD");
+
+    const promptFile = path.join(setup.root, "captured-prompt.txt");
+    const spawnedMarker = path.join(setup.root, "spawned-ctx");
+    const q = (v: string) => JSON.stringify(v);
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ntouch ${q(spawnedMarker)}\ncat > ${q(promptFile)}\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Reviewed\\nVERDICT: CLEAN\\n"}'\n`,
+      { mode: 0o755 },
+    );
+
+    // Relative --context-file resolves against invoked cwd BEFORE --repo chdir.
+    const callerDir = path.join(setup.root, "caller");
+    mkdirSync(callerDir);
+    writeFileSync(path.join(callerDir, "notes.txt"), "Extra review context from caller\n");
+    const linkPath = path.join(callerDir, "link.txt");
+    symlinkSync(path.join(callerDir, "notes.txt"), linkPath);
+
+    // Symlink --context-file and invalid --since-review both fail BEFORE snapshotting or spawning.
+    const badLink = spawnSync(
+      process.execPath,
+      [cli, "--repo", setup.repo, "review", "claude", "--base", "main", "--context-file", "link.txt"],
+      { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(badLink.status).toBe(1);
+    expect(badLink.stderr).toContain("symbolic link");
+
+    const badSince = spawnSync(
+      process.execPath,
+      [cli, "--repo", setup.repo, "review", "claude", "--base", "main", "--since-review", secondHead],
+      { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(badSince.status).toBe(1);
+    expect(badSince.stderr).toContain("is equal to HEAD");
+    expect(existsSync(spawnedMarker)).toBe(false);
+    expect(readdirSync(setup.temp)).toEqual([]);
+
+    // Valid --context-file (relative to callerDir) + --since-review + commit subjects.
+    const ok = spawnSync(
+      process.execPath,
+      [
+        cli,
+        "--repo",
+        setup.repo,
+        "review",
+        "claude",
+        "--base",
+        "main",
+        "--context-file",
+        "notes.txt",
+        "--since-review",
+        firstHead,
+      ],
+      { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(ok.status).toBe(0);
+    const prompt = readFileSync(promptFile, "utf8");
+    expect(prompt).toContain("## PR Metadata (Untrusted Input)");
+    expect(prompt).toContain("<BEGIN_UNTRUSTED_PR_METADATA_");
+    expect(prompt).toContain("- fix: address first review");
+    expect(prompt).toContain("- feat: change");
+    expect(prompt).toContain("## Additional Context (Untrusted Input)");
+    expect(prompt).toContain("<BEGIN_UNTRUSTED_CONTEXT_");
+    expect(prompt).toContain("Extra review context from caller");
+    expect(prompt).toContain("## Incremental Diff Since Previous Review (Untrusted Input)");
+    expect(prompt).toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
+    expect(prompt).toContain("-changed");
+    expect(prompt).toContain("+repaired-after-review");
+
+    // Verify agy offload puts both full diff and --since-review incremental diff into diff.patch.
+    writeFileSync(path.join(setup.repo, "large.txt"), `${"x".repeat(200)}\n`.repeat(900));
+    setup.git("add", "large.txt");
+    setup.git("commit", "-q", "-m", "feat: add large diff for offload");
+    const agyStdin = path.join(setup.root, "agy-offload-stdin.json");
+    const agyPatch = path.join(setup.root, "agy-offload-diff.patch");
+    writeFileSync(
+      path.join(setup.bin, "agy"),
+      `#!/bin/sh\ncat > ${q(agyStdin)}\ncp "$(dirname "$(pwd)")/diff.patch" ${q(agyPatch)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"Reviewed offloaded\\nVERDICT: CLEAN\\n"}}'\n`,
+      { mode: 0o755 },
+    );
+    const agyOffload = spawnSync(
+      process.execPath,
+      [
+        cli,
+        "--repo",
+        setup.repo,
+        "review",
+        "agy",
+        "--base",
+        "main",
+        "--since-review",
+        secondHead,
+      ],
+      { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(agyOffload.status).toBe(0);
+    const agyContent = (
+      JSON.parse(readFileSync(agyStdin, "utf8").trim()) as {
+        message: { content: string };
+      }
+    ).message.content;
+    expect(agyContent).toContain("diff.patch");
+    expect(agyContent).toContain(`incremental diff since previous review \`${secondHead}\``);
+    expect(agyContent).not.toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
+    const offloadedPatch = readFileSync(agyPatch, "utf8");
+    expect(offloadedPatch).toContain("<BEGIN_UNTRUSTED_DIFF_");
+    expect(offloadedPatch).toContain("<BEGIN_UNTRUSTED_INCREMENTAL_DIFF_");
+    expect(offloadedPatch).toContain("large.txt");
   }, 60_000);
 });

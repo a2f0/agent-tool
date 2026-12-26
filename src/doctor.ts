@@ -9,8 +9,8 @@ const specifications = [
   { name: "agy", help: ["--help"], flags: ["--input-format", "--output-format", "--disable-slash-commands", "--settings", "--effort"] },
   { name: "claude", help: ["--help"], flags: ["--safe-mode", "--permission-mode", "--effort", "--output-format"] },
   { name: "codex", help: ["exec", "--help"], flags: ["--ignore-user-config", "--ignore-rules", "--strict-config", "--ephemeral", "--output-last-message", "--json"] },
-  // OpenCode 2: the variant rides in --model as provider/model#variant, and --standalone runs a private server.
-  { name: "opencode", help: ["run", "--help"], flags: ["--standalone", "--agent", "--archived", "provider/model#variant"] },
+  // OpenCode 2: the variant rides in --model as provider/model#variant, --format json emits structured NDJSON events, and --standalone runs a private server.
+  { name: "opencode", help: ["run", "--help"], flags: ["--standalone", "--agent", "--archived", "--format", "provider/model#variant"] },
 ];
 
 export interface DoctorReport {

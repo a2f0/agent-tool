@@ -29,7 +29,7 @@ beforeEach(() => {
   stub("agy", "1.5.18", "--input-format --output-format --disable-slash-commands --settings --effort");
   stub("claude", "2.1.0", "--safe-mode --permission-mode --effort --output-format");
   stub("codex", "codex-cli 0.160.0", "--ignore-user-config --ignore-rules --strict-config --ephemeral --output-last-message --json");
-  stub("opencode", "opencode v2.3.2", "--model, -m string  Model to use in the format provider/model#variant --agent --archived --standalone");
+  stub("opencode", "opencode v2.3.2", "--model, -m string  Model to use in the format provider/model#variant --agent --archived --format --standalone");
 });
 
 afterEach(() => {
@@ -59,7 +59,7 @@ test("reports OpenCode 2, whose run takes provider/model#variant and --standalon
 
 test("flags OpenCode 1, whose run has --pure and --variant instead", () => {
   stub("opencode", "1.17.0", "--model provider/model --variant --agent --pure");
-  expect(opencode(binDir)).toEqual({ name: "opencode", version: "1.17.0", compatible: false, missingFlags: ["--standalone", "--archived", "provider/model#variant"] });
+  expect(opencode(binDir)).toEqual({ name: "opencode", version: "1.17.0", compatible: false, missingFlags: ["--standalone", "--archived", "--format", "provider/model#variant"] });
 });
 
 const agy = (rootDir: string) => doctor(rootDir).tools.find((tool) => tool.name === "agy");

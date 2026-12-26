@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
+import path from "node:path";
 import { type AgentToolConfig, loadConfig } from "./config";
 import { type PrContext, resolveReviewContext, run } from "./git/prContext";
 import { activeCooldowns, clearCooldown, type CooldownMap, isCooldownReason, loadCooldowns, recordCooldown } from "./review/cooldowns";
@@ -32,11 +33,12 @@ import { withPinnedReviewInput } from "./review/pinnedReviewInput";
 import { DEFAULT_AGY_EFFORT, resolveReviewEffort, type ReviewEffort } from "./review/reviewEffort";
 import {
   AGY_ACCESS_NOTE,
+  buildOffloadedDiffContents,
   buildReviewPrompt,
-  buildUntrustedDiffEnvelope,
   CLAUDE_ACCESS_NOTE,
   CODEX_ACCESS_NOTE,
   OPENCODE_ACCESS_NOTE,
+  readReviewContextFile,
   type ReviewPromptParams,
 } from "./review/reviewPrompt";
 import { currentReviewInterruptSignal, handlePendingSignals } from "./review/reviewerProcess";
@@ -125,6 +127,8 @@ export interface ReviewCommandOptions {
   readonly fallback?: ReviewFallbackSpec;
   readonly exclude?: readonly ReviewerName[];
   readonly ignoreCooldown?: boolean;
+  readonly contextFile?: string;
+  readonly sinceReview?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly harnesses?: readonly Harness[];
 }
@@ -242,7 +246,7 @@ async function executeCandidate(params: {
 }): Promise<CandidateRunResult> {
   const { rootDir, harness, effort, model, promptParams, input, env, onAttempt } = params;
   const offload: OffloadDiffBuilder = diffFile => {
-    const diffContents = buildUntrustedDiffEnvelope(input.diff);
+    const diffContents = buildOffloadedDiffContents(input.diff, input.sinceReview);
     return {
       prompt: buildReviewPrompt({
         ...promptParams,
@@ -285,6 +289,7 @@ async function runCandidateReview(params: {
   readonly modelOverride: string | undefined;
   readonly reviewConfig: AgentToolConfig["review"];
   readonly context: PrContext;
+  readonly contextFileContent?: string;
   readonly input: PinnedInput;
   readonly ledger: ReturnType<typeof createReviewLedgerWriter>;
   readonly repoSlug: string | null;
@@ -295,7 +300,7 @@ async function runCandidateReview(params: {
   readonly mayFallback: boolean;
   readonly warnCooldown: (message: string) => void;
 }): Promise<CandidateRunResult> {
-  const { rootDir, harness, effortArg, effortSource, modelOverride, reviewConfig, context, input, ledger, repoSlug, branch, prNumber, requestedBy, env, mayFallback, warnCooldown } = params;
+  const { rootDir, harness, effortArg, effortSource, modelOverride, reviewConfig, context, contextFileContent, input, ledger, repoSlug, branch, prNumber, requestedBy, env, mayFallback, warnCooldown } = params;
   const effort = resolveReviewEffort(effortArg, harness.defaultEffort);
   const model = modelOverride ?? harness.configuredModel(reviewConfig);
   const id = randomUUID();
@@ -312,6 +317,10 @@ async function runCandidateReview(params: {
     accessNote: harness.accessNote,
     repositoryRoot: input.snapshotRoot,
     generatedFiles: input.generatedFiles,
+    commitSubjects: input.commitSubjects,
+    totalCommits: input.totalCommits,
+    ...(contextFileContent !== undefined ? { contextFileContent } : {}),
+    ...(input.sinceReview !== undefined ? { sinceReview: input.sinceReview } : {}),
   };
   const runResult = await executeCandidate({
     rootDir,
@@ -431,6 +440,10 @@ export async function review(
     warnCooldown,
   });
   const candidates = selection.candidates.map(reviewer => harnessNamed(reviewer, harnesses));
+  const contextFileContent =
+    options.contextFile !== undefined
+      ? readReviewContextFile(path.resolve(rootDir, options.contextFile))
+      : undefined;
   const effortSource: ReviewEffortSource =
     effortArg !== undefined && effortArg.trim().length > 0 ? "cli" : "default";
   const reviewConfig = loadConfig(rootDir).review;
@@ -485,7 +498,7 @@ export async function review(
       attemptedCount += 1;
       const result = await runCandidateReview({
         rootDir, harness: candidate, effortArg, effortSource, modelOverride, reviewConfig,
-        context, input, ledger, repoSlug, branch, prNumber, requestedBy: selection.requestedBy, env,
+        context, contextFileContent, input, ledger, repoSlug, branch, prNumber, requestedBy: selection.requestedBy, env,
         mayFallback: index + 1 < candidates.length,
         warnCooldown,
       });
@@ -519,6 +532,8 @@ export async function review(
     }
     if (skippedCoolingDown.length > 0) throw new Error(formatAllCoolingDownError(skippedCoolingDown));
     return 1;
+  }, {
+    ...(options.sinceReview !== undefined ? { sinceReview: options.sinceReview } : {}),
   });
 }
 

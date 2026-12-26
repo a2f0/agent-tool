@@ -57,20 +57,24 @@ Pin the fetched base from that JSON output and invoke the reviewer directly:
 ```sh
 AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> \
 AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
-  agent-tool review <agy|claude|codex|opencode> [effort] [--model <id>]
+  agent-tool review <agy|claude|codex|opencode> [effort] [--model <id>] [--context-file <file>] [--since-review <prev-head>]
 
 # Or with automatic selection / single-snapshot fallback (incompatible with --model):
 AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> \
 AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
-  agent-tool review auto [effort] [--exclude <r1,r2>] [--ignore-cooldown]
+  agent-tool review auto [effort] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <prev-head>]
 AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> \
 AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
-  agent-tool review <agy|claude|codex|opencode> [effort] --fallback [r1,r2] [--exclude <r1,r2>] [--ignore-cooldown]
+  agent-tool review <agy|claude|codex|opencode> [effort] --fallback [r1,r2] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <prev-head>]
 ```
 
 `AGENT_TOOL_REVIEW_BASE_REF` is the branch name such as `main`, never a
 remote-tracking ref like `origin/main`. For a local or non-GitHub repository,
-omit those env vars and pass `--base <commit-or-ref>` instead.
+omit those env vars and pass `--base <commit-or-ref>` instead. For follow-up
+repair rounds, pass `--since-review <prev-head>` (a strict ancestor of `HEAD`)
+to highlight changes since the last review alongside the full PR diff, and
+optionally `--context-file <file>` (regular UTF-8 file, up to 64 KiB) to attach
+bounded untrusted review context.
 
 Keep `agent-tool review` direct (never wrap it in `agent-tool run`): it saves
 reviewer stderr in a private log, emits one compact JSON `review-receipt` line
