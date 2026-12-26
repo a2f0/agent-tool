@@ -674,17 +674,26 @@ function parseBunLockHunks(
   }
 }
 
+export type BlockFrame =
+  | {
+      readonly kind: "package";
+      readonly name: string;
+      readonly version: string | null;
+      readonly inFundingArray: boolean;
+      readonly isNodeModules?: boolean;
+      readonly pendingSource?: string;
+    }
+  | { readonly kind: "depContainer" }
+  | { readonly kind: "metadata" };
+
 interface BlockContext {
-  readonly pkg: string | null;
-  readonly ver: string | null;
-  readonly isNodeModules?: boolean;
-  readonly nestedDepth?: number;
+  readonly frames: readonly BlockFrame[];
 }
 
 interface HeaderMatch {
   readonly pkg: string | null;
   readonly isNodeModules?: boolean;
-  readonly nestedMeta?: boolean;
+  readonly containerKind?: "depContainer" | "metadata";
   readonly criticalFlag?: string;
   readonly rawFlag?: string;
 }
@@ -699,31 +708,51 @@ interface BlockLockfileSpec {
 
 export type BlockEntryState =
   | { readonly status: "none" }
-  | {
-      readonly status: "package";
-      readonly name: string;
-      readonly version: string | null;
-      readonly inFundingArray: boolean;
-      readonly nestedDepth: number;
-      readonly isNodeModules?: boolean;
-      readonly pendingSource?: string;
-    };
+  | { readonly status: "active"; readonly frames: readonly BlockFrame[] };
 
 export type BlockEntryEvent =
+  | { readonly type: "reset"; readonly frames: readonly BlockFrame[] }
   | {
-      readonly type: "reset";
+      readonly type: "header";
       readonly pkg: string | null;
-      readonly ver: string | null;
       readonly isNodeModules?: boolean;
-      readonly nestedDepth?: number;
+      readonly containerKind?: "depContainer" | "metadata";
+      readonly stackAware?: boolean;
     }
-  | { readonly type: "header"; readonly pkg: string | null; readonly isNodeModules?: boolean }
+  | { readonly type: "closeObject" }
   | { readonly type: "version"; readonly version: string }
   | { readonly type: "fundingArray"; readonly open: boolean }
-  | { readonly type: "nestedObject"; readonly open: boolean }
   | { readonly type: "pendingSource"; readonly source: string };
 
 const BLOCK_ENTRY_NONE: BlockEntryState = { status: "none" };
+
+function topBlockFrame(state: BlockEntryState): BlockFrame | null {
+  return state.status === "active" && state.frames.length > 0
+    ? state.frames[state.frames.length - 1]!
+    : null;
+}
+
+function enclosingPackageName(state: BlockEntryState): string | null {
+  if (state.status !== "active") return null;
+  for (let i = state.frames.length - 1; i >= 0; i -= 1) {
+    const frame = state.frames[i]!;
+    if (frame.kind === "package") return frame.name;
+  }
+  return null;
+}
+
+function replaceTopPackageFrame(
+  state: BlockEntryState,
+  update: (frame: Extract<BlockFrame, { readonly kind: "package" }>) => Extract<BlockFrame, { readonly kind: "package" }>,
+): BlockEntryState {
+  if (state.status !== "active" || state.frames.length === 0) return state;
+  const top = state.frames[state.frames.length - 1]!;
+  if (top.kind !== "package") return state;
+  return {
+    status: "active",
+    frames: [...state.frames.slice(0, -1), update(top)],
+  };
+}
 
 export function transitionBlockEntry(
   state: BlockEntryState,
@@ -731,87 +760,56 @@ export function transitionBlockEntry(
 ): BlockEntryState {
   switch (event.type) {
     case "reset":
-      return event.pkg !== null
-        ? {
-            status: "package",
-            name: event.pkg,
-            version: event.ver,
-            inFundingArray: false,
-            nestedDepth: event.nestedDepth ?? 0,
-            ...(event.isNodeModules ? { isNodeModules: true } : {}),
-          }
-        : BLOCK_ENTRY_NONE;
-    case "header":
-      return event.pkg !== null
-        ? {
-            status: "package",
-            name: event.pkg,
-            version: null,
-            inFundingArray: false,
-            nestedDepth: 0,
-            ...(event.isNodeModules ? { isNodeModules: true } : {}),
-          }
-        : BLOCK_ENTRY_NONE;
+      return event.frames.length > 0 ? { status: "active", frames: event.frames } : BLOCK_ENTRY_NONE;
+    case "header": {
+      const existing = state.status === "active" ? state.frames : [];
+      const top = existing.length > 0 ? existing[existing.length - 1]! : null;
+      if (event.containerKind !== undefined) {
+        if (top?.kind === "metadata") {
+          return { status: "active", frames: [...existing, { kind: "metadata" }] };
+        }
+        return { status: "active", frames: [...existing, { kind: event.containerKind }] };
+      }
+      if (event.pkg === null) return BLOCK_ENTRY_NONE;
+      if (event.stackAware && top?.kind === "metadata" && !event.isNodeModules) {
+        return { status: "active", frames: [...existing, { kind: "metadata" }] };
+      }
+      const nextFrame: Extract<BlockFrame, { readonly kind: "package" }> = {
+        kind: "package",
+        name: event.pkg,
+        version: null,
+        inFundingArray: false,
+        ...(event.isNodeModules || top?.kind === "depContainer" ? { isNodeModules: true } : {}),
+      };
+      if (event.stackAware && top?.kind === "depContainer") {
+        return { status: "active", frames: [...existing, nextFrame] };
+      }
+      return { status: "active", frames: [nextFrame] };
+    }
+    case "closeObject": {
+      if (state.status !== "active" || state.frames.length === 0) return BLOCK_ENTRY_NONE;
+      const top = state.frames[state.frames.length - 1]!;
+      if (top.kind === "package" && top.inFundingArray) return state;
+      const nextFrames = state.frames.slice(0, -1);
+      return nextFrames.length > 0 ? { status: "active", frames: nextFrames } : BLOCK_ENTRY_NONE;
+    }
     case "version":
-      return state.status === "package"
-        ? {
-            status: "package",
-            name: state.name,
-            version: event.version,
-            inFundingArray: state.inFundingArray,
-            nestedDepth: state.nestedDepth,
-            ...(state.isNodeModules ? { isNodeModules: true } : {}),
-          }
-        : state;
+      return replaceTopPackageFrame(state, (frame) => ({
+        kind: "package",
+        name: frame.name,
+        version: event.version,
+        inFundingArray: frame.inFundingArray,
+        ...(frame.isNodeModules ? { isNodeModules: true } : {}),
+      }));
     case "fundingArray":
-      return state.status === "package"
-        ? {
-            status: "package",
-            name: state.name,
-            version: state.version,
-            inFundingArray: event.open,
-            nestedDepth: state.nestedDepth,
-            ...(state.isNodeModules ? { isNodeModules: true } : {}),
-            ...(state.pendingSource !== undefined ? { pendingSource: state.pendingSource } : {}),
-          }
-        : state;
-    case "nestedObject":
-      if (state.status !== "package") return state;
-      if (event.open) {
-        return {
-          status: "package",
-          name: state.name,
-          version: state.version,
-          inFundingArray: state.inFundingArray,
-          nestedDepth: state.nestedDepth + 1,
-          ...(state.isNodeModules ? { isNodeModules: true } : {}),
-          ...(state.pendingSource !== undefined ? { pendingSource: state.pendingSource } : {}),
-        };
-      }
-      if (state.nestedDepth > 0) {
-        return {
-          status: "package",
-          name: state.name,
-          version: state.version,
-          inFundingArray: state.inFundingArray,
-          nestedDepth: state.nestedDepth - 1,
-          ...(state.isNodeModules ? { isNodeModules: true } : {}),
-          ...(state.pendingSource !== undefined ? { pendingSource: state.pendingSource } : {}),
-        };
-      }
-      return BLOCK_ENTRY_NONE;
+      return replaceTopPackageFrame(state, (frame) => ({
+        ...frame,
+        inFundingArray: event.open,
+      }));
     case "pendingSource":
-      return state.status === "package" && state.version === null
-        ? {
-            status: "package",
-            name: state.name,
-            version: null,
-            inFundingArray: state.inFundingArray,
-            nestedDepth: state.nestedDepth,
-            ...(state.isNodeModules ? { isNodeModules: true } : {}),
-            pendingSource: event.source,
-          }
-        : state;
+      return replaceTopPackageFrame(state, (frame) =>
+        frame.version === null ? { ...frame, pendingSource: event.source } : frame,
+      );
   }
 }
 
@@ -831,24 +829,12 @@ function parseBlockLockfileHunks(
       const newStart = Number.parseInt(hunkMatch[2]!, 10);
       const newResolved = headLines
         ? spec.resolveContextFromBlob(headLines, newStart)
-        : { pkg: null, ver: null };
+        : { frames: [] };
       const oldResolved = baseLines
         ? spec.resolveContextFromBlob(baseLines, oldStart)
         : newResolved;
-      oldEntry = transitionBlockEntry(oldEntry, {
-        type: "reset",
-        pkg: oldResolved.pkg,
-        ver: oldResolved.ver,
-        ...(oldResolved.isNodeModules ? { isNodeModules: true } : {}),
-        ...(oldResolved.nestedDepth !== undefined ? { nestedDepth: oldResolved.nestedDepth } : {}),
-      });
-      newEntry = transitionBlockEntry(newEntry, {
-        type: "reset",
-        pkg: newResolved.pkg,
-        ver: newResolved.ver,
-        ...(newResolved.isNodeModules ? { isNodeModules: true } : {}),
-        ...(newResolved.nestedDepth !== undefined ? { nestedDepth: newResolved.nestedDepth } : {}),
-      });
+      oldEntry = transitionBlockEntry(oldEntry, { type: "reset", frames: oldResolved.frames });
+      newEntry = transitionBlockEntry(newEntry, { type: "reset", frames: newResolved.frames });
       continue;
     }
     const prefix = line[0];
@@ -868,9 +854,11 @@ function parseBlockLockfileHunks(
         if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, openEvent);
         continue;
       }
+      const oldTop = topBlockFrame(oldEntry);
+      const newTop = topBlockFrame(newEntry);
       const anyFunding =
-        (oldEntry.status === "package" && oldEntry.inFundingArray) ||
-        (newEntry.status === "package" && newEntry.inFundingArray);
+        (oldTop?.kind === "package" && oldTop.inFundingArray) ||
+        (newTop?.kind === "package" && newTop.inFundingArray);
       if (anyFunding && /^\s*\],?$/.test(trimmedEnd)) {
         const closeEvent: BlockEntryEvent = { type: "fundingArray", open: false };
         if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, closeEvent);
@@ -878,42 +866,28 @@ function parseBlockLockfileHunks(
         continue;
       }
       if (/^\s*\},?$/.test(trimmedEnd)) {
-        const closeObj: BlockEntryEvent = { type: "nestedObject", open: false };
-        if (prefix !== "+" && !(oldEntry.status === "package" && oldEntry.inFundingArray)) {
-          oldEntry = transitionBlockEntry(oldEntry, closeObj);
-        }
-        if (prefix !== "-" && !(newEntry.status === "package" && newEntry.inFundingArray)) {
-          newEntry = transitionBlockEntry(newEntry, closeObj);
-        }
+        const closeObj: BlockEntryEvent = { type: "closeObject" };
+        if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, closeObj);
+        if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, closeObj);
         continue;
       }
     }
-    const oldInFunding = oldEntry.status === "package" && oldEntry.inFundingArray;
-    const newInFunding = newEntry.status === "package" && newEntry.inFundingArray;
+    const oldTopFrame = topBlockFrame(oldEntry);
+    const newTopFrame = topBlockFrame(newEntry);
+    const oldInFunding = oldTopFrame?.kind === "package" && oldTopFrame.inFundingArray;
+    const newInFunding = newTopFrame?.kind === "package" && newTopFrame.inFundingArray;
     const activeInFunding = prefix === "-" ? oldInFunding : prefix === "+" ? newInFunding : oldInFunding || newInFunding;
     const header = spec.matchPackageHeader(body, activeInFunding);
     if (header !== undefined) {
-      const applyHeader = (entry: BlockEntryState): BlockEntryState => {
-        if (header.nestedMeta) {
-          return transitionBlockEntry(entry, { type: "nestedObject", open: true });
-        }
-        if (
-          spec.kind === "package-lock.json" &&
-          entry.status === "package" &&
-          entry.nestedDepth > 0 &&
-          header.pkg !== null &&
-          !header.isNodeModules
-        ) {
-          return transitionBlockEntry(entry, { type: "nestedObject", open: true });
-        }
-        return transitionBlockEntry(entry, {
-          type: "header",
-          pkg: header.pkg,
-          ...(header.isNodeModules ? { isNodeModules: true } : {}),
-        });
+      const headerEvent: BlockEntryEvent = {
+        type: "header",
+        pkg: header.pkg,
+        ...(header.isNodeModules ? { isNodeModules: true } : {}),
+        ...(header.containerKind !== undefined ? { containerKind: header.containerKind } : {}),
+        ...(spec.kind === "package-lock.json" ? { stackAware: true } : {}),
       };
-      if (prefix !== "+") oldEntry = applyHeader(oldEntry);
-      if (prefix !== "-") newEntry = applyHeader(newEntry);
+      if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, headerEvent);
+      if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, headerEvent);
       if (prefix === "+" && header.criticalFlag) acc.criticalFlags.add(header.criticalFlag);
       if ((prefix === "-" || prefix === "+") && header.rawFlag) acc.flaggedRaw.add(header.rawFlag);
       if ((prefix === "-" || prefix === "+") && header.pkg === null && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
@@ -921,36 +895,38 @@ function parseBlockLockfileHunks(
       }
       continue;
     }
-    const oldNested = oldEntry.status === "package" && oldEntry.nestedDepth > 0;
-    const newNested = newEntry.status === "package" && newEntry.nestedDepth > 0;
-    const oldPkg = oldEntry.status === "package" && !oldNested ? oldEntry.name : null;
-    const newPkg = newEntry.status === "package" && !newNested ? newEntry.name : null;
-    const oldVer = oldEntry.status === "package" && !oldNested ? oldEntry.version : null;
-    const newVer = newEntry.status === "package" && !newNested ? newEntry.version : null;
-    const inNestedMeta =
-      prefix === "-" ? oldNested : prefix === "+" ? newNested : oldNested && newNested;
-    if (inNestedMeta) {
+    const oldPkgFrame = oldTopFrame?.kind === "package" ? oldTopFrame : null;
+    const newPkgFrame = newTopFrame?.kind === "package" ? newTopFrame : null;
+    const oldPkg = oldPkgFrame?.name ?? null;
+    const newPkg = newPkgFrame?.name ?? null;
+    const oldVer = oldPkgFrame?.version ?? null;
+    const newVer = newPkgFrame?.version ?? null;
+    const inNonPackageContainer =
+      prefix === "-"
+        ? oldTopFrame !== null && oldTopFrame.kind !== "package"
+        : prefix === "+"
+          ? newTopFrame !== null && newTopFrame.kind !== "package"
+          : oldTopFrame !== null && oldTopFrame.kind !== "package" && newTopFrame !== null && newTopFrame.kind !== "package";
+    if (inNonPackageContainer) {
       if (prefix === "-" || prefix === "+") {
-        const enclosing = prefix === "-"
-          ? (oldEntry.status === "package" ? oldEntry.name : null)
-          : (newEntry.status === "package" ? newEntry.name : null);
+        const enclosing = prefix === "-" ? enclosingPackageName(oldEntry) : enclosingPackageName(newEntry);
         recordUnhandledLine(acc, prefix, body, enclosing);
       }
       continue;
     }
     if (
       spec.kind === "package-lock.json" &&
-      newEntry.status === "package" &&
-      newEntry.isNodeModules === true &&
+      newPkgFrame !== null &&
+      newPkgFrame.isNodeModules === true &&
       (prefix === "+" || (prefix === " " && oldPkg !== newPkg))
     ) {
       const nameMatch = /^\s*"name":\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
       if (nameMatch) {
         const declaredName = nameMatch[1]!;
-        const expectedLeaf = expectedPackageLeaf(newEntry.name);
+        const expectedLeaf = expectedPackageLeaf(newPkgFrame.name);
         if (declaredName.includes("\\") || declaredName !== expectedLeaf) {
           acc.criticalFlags.add(
-            `! ${sanitizeToken(newEntry.name)}: name field substitutes ${sanitizeToken(declaredName)} (for ${sanitizeToken(expectedLeaf)})`,
+            `! ${sanitizeToken(newPkgFrame.name)}: name field substitutes ${sanitizeToken(declaredName)} (for ${sanitizeToken(expectedLeaf)})`,
           );
         }
         continue;
@@ -958,8 +934,8 @@ function parseBlockLockfileHunks(
     }
     const version = spec.matchVersion(body);
     if (version !== null) {
-      const prevOldPending = oldEntry.status === "package" ? oldEntry.pendingSource : undefined;
-      const prevNewPending = newEntry.status === "package" ? newEntry.pendingSource : undefined;
+      const prevOldPending = oldPkgFrame?.pendingSource;
+      const prevNewPending = newPkgFrame?.pendingSource;
       const versionEvent: BlockEntryEvent = { type: "version", version };
       if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, versionEvent);
       if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, versionEvent);
@@ -984,11 +960,11 @@ function parseBlockLockfileHunks(
     const meta = spec.matchMeta(body);
     if (meta !== null) {
       if (prefix === "-" || prefix === "+") {
-        const active = prefix === "-" ? oldEntry : newEntry;
+        const active = prefix === "-" ? oldPkgFrame : newPkgFrame;
         recordMeta(
           prefix === "-" ? acc.removedMeta : acc.addedMeta,
-          active.status === "package" ? active.name : null,
-          active.status === "package" ? active.version : null,
+          active?.name ?? null,
+          active?.version ?? null,
           meta.detail,
         );
       }
@@ -1014,7 +990,8 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     if (match) {
       const key = match[1]!;
       if (key.length === 0 || key === "packages") return { pkg: null };
-      if (PACKAGE_LOCK_META_KEYS.has(key)) return { pkg: null, nestedMeta: true };
+      if (key === "dependencies") return { pkg: null, containerKind: "depContainer" };
+      if (PACKAGE_LOCK_META_KEYS.has(key)) return { pkg: null, containerKind: "metadata" };
       const isNodeModules = /(?:^|\/)node_modules\//.test(key);
       return {
         pkg: key.replace(/^node_modules\//, ""),
@@ -1043,18 +1020,24 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
     };
   },
   resolveContextFromBlob(headLines, newStartLine) {
-    let ver: string | null = null;
+    // Walk upward tracking `{`/`}` balance (including bare `{` in `"funding": [ { ... } ]`)
+    // to reconstruct the exact stack of unclosed enclosing frames.
+    const unclosed: { readonly key: string; readonly ver: string | null }[] = [];
     let closedBraces = 0;
-    let openNestedDepth = 0;
+    let pendingVer: string | null = null;
     for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
       const line = headLines[i]!.replace(/\r$/, "").trimEnd();
       if (/^\s*\},?$/.test(line)) {
         closedBraces += 1;
         continue;
       }
-      if (ver === null && closedBraces === 0 && openNestedDepth === 0) {
+      if (/^\s*\{$/.test(line)) {
+        if (closedBraces > 0) closedBraces -= 1;
+        continue;
+      }
+      if (pendingVer === null && closedBraces === 0) {
         const vm = /^\s+"version":\s*"([^"]+)",?$/.exec(line);
-        if (vm) ver = vm[1]!;
+        if (vm) pendingVer = vm[1]!;
       }
       const pm = /^\s+"([^"]*)":\s*\{$/.exec(line);
       if (pm) {
@@ -1063,21 +1046,30 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
           continue;
         }
         const key = pm[1]!;
-        if (key === "" || key === "packages") return { pkg: null, ver: null };
-        if (PACKAGE_LOCK_META_KEYS.has(key)) {
-          openNestedDepth += 1;
-          ver = null;
-          continue;
-        }
-        return {
-          pkg: key.replace(/^node_modules\//, ""),
-          ver,
-          ...(/(?:^|\/)node_modules\//.test(key) ? { isNodeModules: true } : {}),
-          ...(openNestedDepth > 0 ? { nestedDepth: openNestedDepth } : {}),
-        };
+        if (key === "" || key === "packages") break;
+        unclosed.push({ key, ver: pendingVer });
+        pendingVer = null;
       }
     }
-    return { pkg: null, ver: null };
+    // Replay outer-to-inner through `transitionBlockEntry` so blob context matches hunk parsing identically.
+    let state: BlockEntryState = BLOCK_ENTRY_NONE;
+    for (let i = unclosed.length - 1; i >= 0; i -= 1) {
+      const { key, ver } = unclosed[i]!;
+      if (key === "dependencies") {
+        state = transitionBlockEntry(state, { type: "header", pkg: null, containerKind: "depContainer", stackAware: true });
+      } else if (PACKAGE_LOCK_META_KEYS.has(key)) {
+        state = transitionBlockEntry(state, { type: "header", pkg: null, containerKind: "metadata", stackAware: true });
+      } else {
+        state = transitionBlockEntry(state, {
+          type: "header",
+          pkg: key.replace(/^node_modules\//, ""),
+          ...(/(?:^|\/)node_modules\//.test(key) ? { isNodeModules: true } : {}),
+          stackAware: true,
+        });
+        if (ver !== null) state = transitionBlockEntry(state, { type: "version", version: ver });
+      }
+    }
+    return { frames: state.status === "active" ? state.frames : [] };
   },
 };
 
@@ -1164,10 +1156,13 @@ const YARN_LOCK_SPEC: BlockLockfileSpec = {
       }
       if (line.length > 0 && !line.startsWith(" ") && !line.startsWith("\t") && !line.startsWith("#")) {
         const headerMatch = /^(.+?):\s*(?:#.*)?$/.exec(line);
-        return { pkg: headerMatch ? parseYarnHeaderSelectors(`${headerMatch[1]!}:`).pkg : null, ver };
+        const pkg = headerMatch ? parseYarnHeaderSelectors(`${headerMatch[1]!}:`).pkg : null;
+        return {
+          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+        };
       }
     }
-    return { pkg: null, ver: null };
+    return { frames: [] };
   },
 };
 
@@ -1194,7 +1189,11 @@ const CARGO_LOCK_SPEC: BlockLockfileSpec = {
     let ver: string | null = null;
     for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
       const trimmed = headLines[i]!.replace(/\r$/, "").trim();
-      if (trimmed === "[[package]]") return { pkg, ver };
+      if (trimmed === "[[package]]") {
+        return {
+          frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+        };
+      }
       if (ver === null) {
         const vm = /^version\s*=\s*"([^"]+)"\s*$/.exec(trimmed);
         if (vm) ver = vm[1]!;
@@ -1204,7 +1203,9 @@ const CARGO_LOCK_SPEC: BlockLockfileSpec = {
         if (nm) pkg = nm[1]!;
       }
     }
-    return { pkg, ver };
+    return {
+      frames: pkg !== null ? [{ kind: "package", name: pkg, version: ver, inFundingArray: false }] : [],
+    };
   },
 };
 

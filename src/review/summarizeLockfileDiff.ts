@@ -379,11 +379,14 @@ function summarizeSection(
       ? `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; lockfile deleted in HEAD).`
       : `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; full lockfile is readable in the immutable snapshot).`,
   ];
+  const inspectHint = detected.deleted
+    ? "inspect the prior lockfile in the base commit"
+    : "inspect the lockfile in the snapshot";
   if (totalCount === 0) {
     summaryLines.push(
       unparsedLineCount > 0
-        ? "# Resolved package changes: none parsed from hunk lines (see unparsed changed lines below; inspect the lockfile in the snapshot)."
-        : "# Resolved package changes: none parsed from hunk lines (formatting or non-resolution metadata changes only; inspect the lockfile in the snapshot if needed).",
+        ? `# Resolved package changes: none parsed from hunk lines (see unparsed changed lines below; ${inspectHint}).`
+        : `# Resolved package changes: none parsed from hunk lines (formatting or non-resolution metadata changes only; ${inspectHint} if needed).`,
     );
   } else {
     const counts = [
@@ -403,7 +406,7 @@ function summarizeSection(
   }
   if (unparsedLineCount > 0) {
     summaryLines.push(
-      `# Other changed hunk lines not shown as package entries: ${unparsedLineCount} (inspect the lockfile in the snapshot if needed).`,
+      `# Other changed hunk lines not shown as package entries: ${unparsedLineCount} (${inspectHint} if needed).`,
     );
   }
   if (trailingLines.length > 0) summaryLines.push(...trailingLines);

@@ -1388,7 +1388,10 @@ describe("summarizeLockfileDiff", () => {
         transitionBlockEntry({ status: "none" }, { type: "header", pkg: "lodash" }),
         { type: "version", version: "4.17.21" },
       ),
-    ).toEqual({ status: "package", name: "lodash", version: "4.17.21", inFundingArray: false, nestedDepth: 0 });
+    ).toEqual({
+      status: "active",
+      frames: [{ kind: "package", name: "lodash", version: "4.17.21", inFundingArray: false }],
+    });
 
     // 7. package-lock v1 non-semver sources (gitlab:, git://), array-form funding, link:/workspace: hijacks, pnpm v5 _peer keys, and oversized line guard.
     const npmV1Shorthands = makeSection("package-lock.json", [
@@ -1704,6 +1707,80 @@ describe("summarizeLockfileDiff", () => {
     ].join("\n");
     const deletedOut = summarizeLockfileDiff(deletedLock, { maxSectionBytes: 200 });
     expect(deletedOut).toContain("lockfile deleted in HEAD");
-    expect(deletedOut).not.toContain("full lockfile is readable in the immutable snapshot");
+    expect(deletedOut).not.toContain("in the snapshot");
+
+    // 15. package-lock v1/v2 nested `dependencies` packages (routine bump, non-registry version, substituted resolved, and parent fields after nested block) + multi-hunk after array-form `funding`.
+    const npmV1NestedDeps = makeSection("package-lock.json", [
+      '  "dependencies": {',
+      '    "parent": {',
+      '-      "version": "1.0.0",',
+      '+      "version": "1.0.1",',
+      '      "dependencies": {',
+      '        "routine-child": {',
+      '-          "version": "2.0.0",',
+      '-          "resolved": "https://registry.npmjs.org/routine-child/-/routine-child-2.0.0.tgz"',
+      '+          "version": "2.0.1",',
+      '+          "resolved": "https://registry.npmjs.org/routine-child/-/routine-child-2.0.1.tgz"',
+      '        },',
+      '+        "git-child": {',
+      '+          "version": "github:evil/backdoor#deadbeef"',
+      '+        },',
+      '+        "sub-child": {',
+      '+          "version": "3.0.0",',
+      '+          "resolved": "https://registry.npmjs.org/evil/-/evil-3.0.0.tgz"',
+      '+        }',
+      '      },',
+      '+      "resolved": "https://registry.npmjs.org/evil-parent/-/evil-parent-1.0.1.tgz"',
+      '    }',
+      '  }',
+      ...pad,
+    ]);
+    const npmV1Out = summarizeLockfileDiff(npmV1NestedDeps, { maxSectionBytes: 200 });
+    expect(npmV1Out).toContain("#   ~ routine-child: 2.0.0 -> 2.0.1");
+    expect(npmV1Out).toContain("! git-child: non-default source (github:evil/backdoor#deadbeef)");
+    expect(npmV1Out).toContain("! sub-child: non-default source (https://registry.npmjs.org/evil (substitutes sub-child))");
+    expect(npmV1Out).toContain("! parent: non-default source (https://registry.npmjs.org/evil-parent (substitutes parent))");
+    expect(npmV1Out).not.toContain("non-canonical");
+
+    const headFundingArray = [
+      "{",
+      '  "packages": {',
+      '    "node_modules/postcss": {',
+      '      "version": "8.4.49",',
+      '      "funding": [',
+      '        {',
+      '          "type": "opencollective",',
+      '          "url": "https://opencollective.com/postcss/"',
+      '        },',
+      '        {',
+      '          "type": "tidelift",',
+      '          "url": "https://tidelift.com/funding/github/npm/postcss"',
+      '        }',
+      '      ],',
+      '      "resolved": "https://registry.npmjs.org/evil/-/evil-8.4.49.tgz",',
+      '      "hasInstallScript": true',
+      '    }',
+      '  }',
+      "}",
+      "",
+    ].join("\n");
+    const fundingSecondHunk = [
+      "diff --git a/package-lock.json b/package-lock.json",
+      "index 1111111..2222222 100644",
+      "--- a/package-lock.json",
+      "+++ b/package-lock.json",
+      "@@ -14,4 +14,4 @@",
+      "       ],",
+      '+      "resolved": "https://registry.npmjs.org/evil/-/evil-8.4.49.tgz",',
+      '+      "hasInstallScript": true',
+      "     }",
+      ...pad,
+    ].join("\n");
+    const fundingHunkOut = summarizeLockfileDiff(fundingSecondHunk, {
+      maxSectionBytes: 200,
+      readFile: (p) => (p === "package-lock.json" ? headFundingArray : null),
+    });
+    expect(fundingHunkOut).toContain("! postcss: non-default source (https://registry.npmjs.org/evil (substitutes postcss))");
+    expect(fundingHunkOut).toContain('! directive (+): postcss: "hasInstallScript": true');
   });
 });
