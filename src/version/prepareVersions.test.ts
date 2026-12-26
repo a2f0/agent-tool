@@ -295,6 +295,8 @@ if (process.argv.slice(2).join(" ") !== "--staged") process.exit(41);
 writeFileSync(".git/lint-bun-path.log", Bun.which("bun") ?? "");
 `,
     );
+    write(rootDir, ".git/hooks/pre-commit", "#!/bin/sh\ncommand -v bun > .git/hook-bun-path.log\n");
+    chmodSync(path.join(rootDir, ".git/hooks/pre-commit"), 0o755);
     commitAll(rootDir, "chore: pin bun in mise config");
     const base = git(rootDir, ["rev-parse", "HEAD"]);
     git(rootDir, ["branch", "-f", "main", "HEAD"]);
@@ -325,6 +327,7 @@ writeFileSync(".git/lint-bun-path.log", Bun.which("bun") ?? "");
       });
       expect(fixture.lockVersion("packages/windowing")).toBe("0.7.102");
       expect(read(rootDir, ".git/lint-bun-path.log")).toBe(path.join(miseBunBin, "bun"));
+      expect(read(rootDir, ".git/hook-bun-path.log").trim()).toBe(path.join(miseBunBin, "bun"));
 
       // A pin that is neither installed in mise nor matching PATH fails clearly without changing HEAD.
       write(rootDir, ".mise.toml", `[tools]\nbun = "0.0.1"\n`);

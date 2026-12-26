@@ -661,7 +661,9 @@ for 12,000 files. With `--json`, every outcome is one JSON object with a
 file. Missing settings use defaults; misspelled keys, invalid types, and unknown
 schema versions fail before any work begins. `--config <file>` or
 `AGENT_TOOL_CONFIG` selects an explicit policy file, for example to review a
-feature checkout with policy from a trusted source.
+feature checkout with policy from a trusted source; relative paths resolve
+against the directory where `agent-tool` was invoked, before `--repo` or
+repository-root changes.
 
 ```json
 {
@@ -700,8 +702,8 @@ The policy is data only: no commitlint binary or JavaScript config runs.
 - **`subject`**: commit and PR titles default to conventional commits with a
   72-character limit.
 - **`merge`**: by default a PR must report at least one check, and every check
-  must succeed or be skipped. Named required checks must succeed; configure
-  them before shipping. `checksTimeoutSeconds` (an integer from 0 to 86400,
+  must succeed, be skipped, or be neutral. Named required checks must succeed;
+  configure them before shipping. `checksTimeoutSeconds` (an integer from 0 to 86400,
   default 900) is how long `pr checks --wait` waits when `--timeout` is not
   given; set it above the slowest required job so the plain command suffices.
   `requireStrictBaseFreshness` (default false) opts back into requiring the
@@ -777,10 +779,17 @@ version does not move the bundle.
    verifies that `bun.lock` records every workspace version, because Bun before
    1.4 exits successfully without refreshing them. Set `versions.lockfile` to
    null for projects without a Bun lockfile.
-3. Each `versions.validate` command runs without a shell against the staged
-   result. Commands resolve on `PATH` outside the repository.
-4. It commits with `versions.commitMessage`, running the project's commit hooks,
-   and requires the commit to reproduce the prepared tree.
+3. Each `versions.validate` command runs in the repository root without a shell
+   against the staged result. `bun` commands (both the lockfile refresh and any
+   `versions.validate` command starting with `bun`) resolve through `.mise.toml`
+   or `mise.toml` via mise installs before `PATH`, prepending that Bun's bin
+   directory onto `PATH` for child scripts; `versions prepare` fails if the
+   `.mise.toml` `bun` pin is not a version string (such as `latest`) or is not
+   installed while `PATH` holds a different version. Other `versions.validate`
+   commands resolve on `PATH` outside the repository.
+4. It commits with `versions.commitMessage`, running the project's commit hooks
+   (with an installed `.mise.toml` Bun pin first on `PATH` when configured), and
+   requires the commit to reproduce the prepared tree.
 
 On success it prints a JSON receipt with `baseOid`, `startHead`, `headOid`,
 `committed`, `lockfileChanged`, and the rewritten `versions`. A failure before

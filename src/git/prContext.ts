@@ -227,7 +227,7 @@ export function fetchBase(repositoryUrl: string, target: string): string {
       );
       if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
         throw new Error(
-          `Could not fetch base '${target}' from '${repositoryUrl}': git fetch did not finish within ${Math.ceil(timeout / 1000)} seconds; stopped it.`,
+          `Could not fetch base '${target}' from '${repositoryUrl}': git fetch did not finish within ${Math.ceil(timeout / 1000)} seconds; stopped it. Check network/SSH connectivity or run \`git fetch\` manually and retry.`,
         );
       }
       if (spawnExitCode("git fetch", result) === 0) return;

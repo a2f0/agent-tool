@@ -26,8 +26,15 @@ function errorMessage(error: unknown): string {
 
 function isRedirectError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  const cause = error.cause instanceof Error ? error.cause.message : "";
-  return /redirect/i.test(`${error.message} ${cause}`);
+  const code = Reflect.get(error, "code");
+  const cause = error.cause;
+  const causeCode = typeof cause === "object" && cause !== null ? Reflect.get(cause, "code") : undefined;
+  const causeMessage = cause instanceof Error ? cause.message : "";
+  return code === "UnexpectedRedirect"
+    || code === "ERR_UNEXPECTED_REDIRECT"
+    || causeCode === "UnexpectedRedirect"
+    || causeCode === "ERR_UNEXPECTED_REDIRECT"
+    || /^unexpected redirect$/i.test(causeMessage);
 }
 
 /**
@@ -82,7 +89,7 @@ export async function verifyTarball(metadata: { name: string; version: string; d
 export async function inspectRelease(
   runs: ReleaseRun[],
   expected: { name: string; version: string; commit: string },
-  readMetadata = () => fetch(`https://registry.npmjs.org/${encodeURIComponent(expected.name)}/${expected.version}`, { signal: AbortSignal.timeout(30_000) }),
+  readMetadata = () => fetch(`https://registry.npmjs.org/${encodeURIComponent(expected.name)}/${expected.version}`, { signal: AbortSignal.timeout(30_000), redirect: "error" }),
   checkArtifact = verifyTarball,
 ) {
   const run = runs.filter(run => run.headSha === expected.commit).sort((a, b) => b.databaseId - a.databaseId)[0];

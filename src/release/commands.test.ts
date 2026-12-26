@@ -98,10 +98,38 @@ test("a listed version whose tarball is missing or transiently failing keeps pol
     await expect(poll(() => inspectRelease([run], expected, read), { timeoutMs: 1000, intervalMs: 1 })).rejects.toThrow("Could not download the published tarball (HTTP 403).");
     expect(tarballs).toBe(1);
 
-    tarballs = 0; serve = () => { throw new TypeError("Unable to follow redirect"); };
-    await expect(poll(() => inspectRelease([run], expected, read), { timeoutMs: 1000, intervalMs: 1 })).rejects.toThrow("Unable to follow redirect");
-    expect(tarballs).toBe(1);
+    // A transient error whose message mentions a package named "redirect" still retries instead of failing fatally.
+    let namedCalls = 0;
+    const namedResult = await poll(
+      () => inspectRelease([run], expected, async () => {
+        if (++namedCalls === 1) throw new TypeError("fetch failed for https://registry.npmjs.org/redirect-helper/1.2.3");
+        return Response.json(metadata);
+      }, async value => value.dist),
+      { timeoutMs: 1000, intervalMs: 1 },
+    );
+    expect(namedResult.ok).toBe(true);
+    expect(namedCalls).toBe(2);
   } finally { fetch.mockRestore(); }
+
+  // A real HTTP redirect from fetch(..., { redirect: "error" }) fails immediately without retrying.
+  const redirectServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => Response.redirect("https://example.invalid/redirected", 302),
+  });
+  try {
+    let redirectCalls = 0;
+    await expect(poll(
+      () => inspectRelease([run], expected, () => {
+        redirectCalls++;
+        return fetch(`http://127.0.0.1:${redirectServer.port}/pkg/1.2.3`, { redirect: "error" });
+      }),
+      { timeoutMs: 1000, intervalMs: 1 },
+    )).rejects.toThrow();
+    expect(redirectCalls).toBe(1);
+  } finally {
+    redirectServer.stop(true);
+  }
 });
 
 test("createReleasePoller stops polling GitHub Actions once the publish workflow succeeds", async () => {

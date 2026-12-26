@@ -676,7 +676,7 @@ function agentTool(context: Context, input: string[], invokedIn: string, chain: 
   const args = [...input];
   // `--repo` moves the command, and the run-group plans it resolves, to that checkout.
   let cwd = invokedIn, repo: string | null = null;
-  while (args[0] === "--repo" || args[0] === "--config") { if (args[0] === "--repo" && args[1]) { cwd = path.resolve(cwd, args[1]); repo = cwd; } args.splice(0, 2); }
+  while (args[0] === "--repo" || args[0] === "--config") { if (args[0] === "--repo" && args[1]) { cwd = path.resolve(invokedIn, args[1]); repo = cwd; } args.splice(0, 2); }
   const text = display(["agent-tool", ...args]);
   if (args[0] === "run-group" && args.length > 1) {
     // Like the CLI, resolve the plan and run its steps from the root of the checkout `--repo` names.

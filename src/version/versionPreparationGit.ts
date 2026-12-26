@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { pinnedBun, pinnedBunEnv } from "../bun/toolchain";
+import { misePin, pinnedBun, pinnedBunEnv } from "../bun/toolchain";
 import { gitEnvironment } from "../git/environment";
 import { outsideExecutable } from "../system/executable";
 
@@ -15,11 +15,15 @@ export function git(rootDir: string, args: readonly string[]): string {
   }).replace(/\n$/u, "");
 }
 
-/** The version commit runs the project's hooks like any other commit. */
+/** The version commit runs the project's hooks like any other commit, with any installed `.mise.toml` Bun pin first on PATH. */
 export function commitWithHooks(rootDir: string, message: string): void {
+  let env: NodeJS.ProcessEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
+  if (misePin(rootDir) !== null) {
+    try { env = pinnedBunEnv(pinnedBun(rootDir, rootDir), env); } catch {}
+  }
   const result = spawnSync("git", ["--literal-pathspecs", "commit", "-m", message], {
     cwd: rootDir,
-    env: { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" },
+    env,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 8 * 1024 * 1024,
@@ -101,10 +105,11 @@ export function assertAllowedPaths(
 }
 
 /**
- * Run a project command outside the repository, without a shell. `bun` resolves
- * through `.mise.toml` via `pinnedBun` and puts its bin directory first on PATH
- * so child scripts run under the pinned Bun too; other commands resolve on PATH
- * outside the repository. Logs are diagnostics; stdout is reserved for the receipt.
+ * Run a project command in `rootDir` without a shell, using an executable
+ * resolved outside the repository. `bun` resolves through `.mise.toml` via
+ * `pinnedBun` and puts its bin directory first on PATH so child scripts run
+ * under the pinned Bun too; other commands resolve on PATH outside the
+ * repository. Logs are diagnostics; stdout is reserved for the receipt.
  */
 export function runProjectCommand(rootDir: string, argv: readonly string[]): void {
   const [name, ...args] = argv;
