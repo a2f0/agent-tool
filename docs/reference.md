@@ -1201,8 +1201,10 @@ Each harness runs with its own read-only protections:
   background service, which would never see the review's configuration; an
   empty directory as its working directory, `PWD`, and config directory, so
   neither the checkout nor the user's global config, plugins, or MCP servers
-  load; project config and Claude Code compatibility turned off; and inline
-  permissions that deny every tool except specific read-only ones.
+  load; project config and Claude Code compatibility turned off; inline
+  permissions that deny every tool except specific read-only ones; and
+  `--format json` NDJSON event capture so `actualModel`, token usage, cost, and
+  structured errors are recorded alongside the verdict gate.
 
 Unknown or unsupported CLI flags fail the run instead of silently dropping a
 protection. These are harness-level protections, not uniform OS isolation:

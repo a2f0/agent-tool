@@ -56,7 +56,8 @@ describe("summarizeLockfileDiff", () => {
     expect(result).toContain(`\n${codeAfter}\n`);
     expect(result).toContain("diff --git a/packages/web/bun.lock b/packages/web/bun.lock");
     expect(result).toContain("hunk lines omitted; full lockfile is readable in the immutable snapshot");
-    expect(result).toContain("Resolved package changes (4 total: 2 added, 1 removed, 1 updated):");
+    expect(result).toContain("Resolved package changes (5 total: 1 source/integrity/flagged, 2 added, 1 removed, 1 updated):");
+    expect(result).toContain("#   ! alias-pkg: non-default source (real-pkg@4.0.0 (substitutes alias-pkg))");
     expect(result).toContain("#   + alias-pkg@real-pkg@4.0.0");
     expect(result).toContain("#   + new-pkg@2.1.0");
     expect(result).toContain("#   ~ @types/node: 26.6.11 -> 26.6.12");
@@ -611,7 +612,7 @@ describe("summarizeLockfileDiff", () => {
   test("flags same-registry package substitution, non-canonical multi-field lines, quoted pnpm keys, and pnpm directive sections", () => {
     const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
 
-    // 1. Same-registry package substitution across package-lock.json, yarn classic, and yarn berry.
+    // 1. Same-registry package substitution across package-lock.json, yarn classic, yarn berry, and bun.lock.
     const npmSub = makeSection("package-lock.json", [
       '     "node_modules/lodash": {',
       '-      "version": "4.17.20",',
@@ -623,6 +624,15 @@ describe("summarizeLockfileDiff", () => {
     ]);
     expect(summarizeLockfileDiff(npmSub, { maxSectionBytes: 200 })).toContain(
       "! lodash: source changed (default -> https://registry.npmjs.org/evil (substitutes lodash))",
+    );
+
+    const bunSub = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.20", "", {}, "sha512-old"],',
+      '+    "lodash": ["evil@1.0.0", "", {}, "sha512-new"],',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunSub, { maxSectionBytes: 200 })).toContain(
+      "! lodash: source changed (default -> evil@1.0.0 (substitutes lodash))",
     );
 
     const yarnClassicSub = makeSection("yarn.lock", [
@@ -693,5 +703,87 @@ describe("summarizeLockfileDiff", () => {
     expect(pnpmDirRes).toContain("! directive (+): overrides: lodash: 4.17.21");
     expect(pnpmDirRes).toContain("! directive (+): patchedDependencies: foo@1.0.0:");
     expect(pnpmDirRes).not.toContain("+ foo@1.0.0");
+  });
+
+  test("exempts routine pnpm importers and npm funding/deprecated URLs, keeps source/integrity alerts above 100+ flags, catches same-version hash swaps beside version bumps, and compares long URL versions untruncated", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. Routine pnpm importers bump and npm funding/deprecated URLs produce zero non-canonical alerts.
+    const pnpmImporters = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies:",
+      "       lodash:",
+      "-        version: 4.17.20",
+      "+        version: 4.17.21",
+      " packages:",
+      "-  lodash@4.17.20:",
+      "+  lodash@4.17.21:",
+      ...pad,
+    ]);
+    const pnpmImpRes = summarizeLockfileDiff(pnpmImporters, { maxSectionBytes: 200 });
+    expect(pnpmImpRes).toContain("#   ~ lodash: 4.17.20 -> 4.17.21");
+    expect(pnpmImpRes).not.toContain("non-canonical");
+
+    const npmFunding = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '+      "version": "4.17.21",',
+      '+      "deprecated": "Migrate via https://example.com/guide",',
+      '       "funding": {',
+      '+        "url": "https://github.com/sponsors/maintainer"',
+      '       }',
+      '     },',
+      ...pad,
+    ]);
+    const npmFundRes = summarizeLockfileDiff(npmFunding, { maxSectionBytes: 200 });
+    expect(npmFundRes).toContain("#   ~ lodash: 4.17.20 -> 4.17.21");
+    expect(npmFundRes).not.toContain("non-canonical");
+
+    // 2. >100 raw-line flags never push a critical source alert (e.g. `! zod: ...`) out of the summary.
+    const flooded = makeSection("package-lock.json", [
+      ...Array.from(
+        { length: 120 },
+        (_, i) => `+      "integrity": "sha512-noise-${i}", "resolved": "https://noise-${i}.invalid/a.tgz"`,
+      ),
+      '     "node_modules/zod": {',
+      '-      "version": "3.22.0",',
+      '-      "resolved": "https://registry.npmjs.org/zod/-/zod-3.22.0.tgz",',
+      '+      "version": "3.23.0",',
+      '+      "resolved": "https://evil.example/zod-3.23.0.tgz",',
+      '     },',
+    ]);
+    const floodedRes = summarizeLockfileDiff(flooded, { maxSectionBytes: 200, maxListedChanges: 100 });
+    expect(floodedRes).toContain("#   ! zod: source changed (default -> https://evil.example)");
+    expect(floodedRes).toContain("more non-canonical/unparsed lockfile lines omitted");
+
+    // 3. Same-version integrity tamper on an existing range is NOT hidden when another range bumps to that version.
+    const yarnDualRange = makeSection("yarn.lock", [
+      ' "lodash@^4.17.20":',
+      '-  version "4.17.20"',
+      '-  integrity sha512-v20',
+      '+  version "4.17.21"',
+      '+  integrity sha512-v21-good',
+      ' "lodash@^4.17.21":',
+      '   version "4.17.21"',
+      '-  integrity sha512-v21-good',
+      '+  integrity sha512-v21-TAMPERED',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnDualRange, { maxSectionBytes: 200 })).toContain(
+      "#   ! lodash@4.17.21: source/integrity changed",
+    );
+
+    // 4. Two >180-char tarball URLs on the same host differing only after char 170 do NOT cancel out.
+    const longPrefix = `https://cdn.example.invalid/${"a".repeat(160)}/`;
+    const longUrlDiff = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      `-  'bigpkg@${longPrefix}v1.tgz':`,
+      `+  'bigpkg@${longPrefix}v2.tgz':`,
+      ...pad,
+    ]);
+    const longUrlRes = summarizeLockfileDiff(longUrlDiff, { maxSectionBytes: 200 });
+    expect(longUrlRes).toContain("1 updated");
+    expect(longUrlRes).toContain("#   ~ bigpkg:");
   });
 });

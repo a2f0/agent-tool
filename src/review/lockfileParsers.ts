@@ -15,6 +15,7 @@ export type LockfileKind =
   | "Cargo.lock";
 
 export interface LockfileAccumulator {
+  /** Raw (untruncated) versions keyed by raw package name; display formatting truncates later. */
   readonly removed: Map<string, Set<string>>;
   readonly added: Map<string, Set<string>>;
   /** Raw (untruncated) source/integrity detail lines keyed by `name\0version`. */
@@ -23,14 +24,16 @@ export interface LockfileAccumulator {
   /** Normalized source origins (e.g. `"default"`, `"https://evil.example"`) keyed by package name. */
   readonly removedSources: Map<string, Set<string>>;
   readonly addedSources: Map<string, Set<string>>;
+  /** Unparsed package keys and non-canonical lines (secondary tier, ranked behind source/integrity alerts). */
   readonly flaggedRaw: Set<string>;
-  /** Deduplicated security-sensitive directive alerts (capped at display time with omitted count). */
+  /** Deduplicated security-sensitive directive alerts (secondary tier, capped at display time). */
   readonly notableDirectives: Set<string>;
   unparsedLineCount: number;
 }
 
 export const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 export const MAX_NOTABLE_DIRECTIVES = 10;
+export const MAX_SECONDARY_RAW_FLAGS = 20;
 const MAX_DISPLAY_TOKEN_LENGTH = 160;
 const UNKNOWN_PACKAGE = "(unknown package)";
 
@@ -54,9 +57,13 @@ const PNPM_DIRECTIVE_SECTIONS = new Set(["overrides", "patchedDependencies"]);
 const NOTABLE_DIRECTIVE_PATTERN =
   /(?:^\s*["']?(?:trustedDependencies|overrides|patchedDependencies|resolutions|requiresBuild|hasInstallScript|preinstall|postinstall|prepare)["']?\s*:|^\s*"link"\s*:\s*true\b)/;
 
-/** Detects smuggled/non-canonical multi-field lines mentioning resolution, integrity, or URLs. */
+/** Routine non-resolution metadata fields (funding URLs, deprecation notices, links) exempt from raw-line smuggling alerts. */
+const BENIGN_METADATA_FIELD =
+  /^\s*["']?(?:url|deprecated|homepage|bugs|repository|funding|email|type|license|description|author|readme)["']?\s*:/i;
+
+/** Detects smuggled/non-canonical resolution, integrity, or multi-field version lines inside package entries. */
 const NON_CANONICAL_SECURITY_HINT =
-  /(?:["']?(?:resolved|resolution|integrity|tarball|checksum|source|version)["']?\s*[:=]|https?:\/\/|git\+|file:)/i;
+  /(?:["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=]|["']?version["']?\s*[:=].*(?:["']?(?:resolved|resolution|integrity|tarball|checksum|source)["']?\s*[:=]|https?:\/\/|git\+|file:))/i;
 
 const BUN_DIRECTIVE_BLOCK_OPENER =
   /^(\s*)"(trustedDependencies|overrides|patchedDependencies)":\s*([\[{])(.*)$/;
@@ -79,9 +86,10 @@ function addToMapSet(map: Map<string, Set<string>>, key: string, value: string):
   bucket.add(value);
 }
 
+/** Store full untruncated package names and versions so long URLs differing past 160 chars never cancel out. */
 function recordEntry(map: Map<string, Set<string>>, rawName: string, rawVersion: string): void {
-  const name = sanitizeToken(rawName);
-  const version = sanitizeToken(rawVersion);
+  const name = rawName.trim();
+  const version = rawVersion.trim();
   if (name.length === 0 || version.length === 0) return;
   addToMapSet(map, name, version);
 }
@@ -93,8 +101,8 @@ function recordMeta(
   rawVersion: string | null,
   rawDetail: string,
 ): void {
-  const name = rawName ? sanitizeToken(rawName) : UNKNOWN_PACKAGE;
-  const version = rawVersion ? sanitizeToken(rawVersion) : "";
+  const name = rawName ? rawName.trim() : UNKNOWN_PACKAGE;
+  const version = rawVersion ? rawVersion.trim() : "";
   const detail = rawDetail.trim();
   if (detail.length === 0) return;
   addToMapSet(map, `${name}\0${version}`, detail);
@@ -194,7 +202,7 @@ function recordSource(
 ): void {
   const origin = classifySourceOrigin(rawSource, kind, rawName);
   if (origin === null) return;
-  const name = rawName ? sanitizeToken(rawName) : UNKNOWN_PACKAGE;
+  const name = rawName ? rawName.trim() : UNKNOWN_PACKAGE;
   addToMapSet(map, name, origin);
 }
 
@@ -215,13 +223,14 @@ function recordUnhandledLine(
   prefix: "-" | "+",
   body: string,
   contextLabel?: string | null,
+  checkNonCanonical = true,
 ): void {
   if (BENIGN_DELIMITER_LINE.test(body)) return;
   if (NOTABLE_DIRECTIVE_PATTERN.test(body)) {
     recordDirective(acc, prefix, body, contextLabel);
     return;
   }
-  if (NON_CANONICAL_SECURITY_HINT.test(body)) {
+  if (checkNonCanonical && !BENIGN_METADATA_FIELD.test(body) && NON_CANONICAL_SECURITY_HINT.test(body)) {
     const label = contextLabel ? `${sanitizeToken(contextLabel)}: ${sanitizeToken(body)}` : sanitizeToken(body);
     acc.flaggedRaw.add(`! non-canonical lockfile line (${prefix}): ${label}`);
     return;
@@ -383,19 +392,27 @@ function parseBunLockHunks(
     const sourceTarget = prefix === "-" ? acc.removedSources : acc.addedSources;
     let displayVersion = spec;
     let rawSpecVersion = spec;
+    let substituted = false;
     if (specAt > 0) {
       const resolvedName = spec.slice(0, specAt);
       const version = spec.slice(specAt + 1);
       rawSpecVersion = version;
-      displayVersion = key === resolvedName || key.endsWith(`/${resolvedName}`) ? version : spec;
+      const matchesKey = key === resolvedName || key.endsWith(`/${resolvedName}`);
+      substituted = !matchesKey;
+      displayVersion = matchesKey ? version : spec;
     }
     recordEntry(target, key, displayVersion);
     if (rest.length > 0) recordMeta(metaTarget, key, displayVersion, rest);
-    const sourceOrigin =
+    const baseOrigin =
       registryUrl.length > 0
         ? classifySourceOrigin(registryUrl, "bun.lock", key)
         : classifySourceOrigin(rawSpecVersion, "bun.lock", key) ?? "default";
-    if (sourceOrigin !== null) addToMapSet(sourceTarget, sanitizeToken(key), sourceOrigin);
+    const finalOrigin = substituted
+      ? baseOrigin && baseOrigin !== "default"
+        ? `${baseOrigin} / ${spec} (substitutes ${key})`
+        : `${spec} (substitutes ${key})`
+      : baseOrigin;
+    if (finalOrigin !== null) addToMapSet(sourceTarget, key.trim(), finalOrigin);
     if (NOTABLE_DIRECTIVE_PATTERN.test(body)) recordDirective(acc, prefix, body, key);
   }
 }
@@ -813,7 +830,8 @@ function parsePnpmLockHunks(
         }
         continue;
       }
-      recordUnhandledLine(acc, prefix, body, active?.name ?? null);
+      // Exempt importers/catalogs/settings/time from raw-line smuggling noise.
+      recordUnhandledLine(acc, prefix, body, active?.name ?? null, allowPackageParsing);
     }
   }
 }
