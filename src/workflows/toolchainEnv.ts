@@ -1,6 +1,6 @@
 import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
+import { miseInstallsRoot } from "../bun/toolchain";
 import { assert } from "./core";
 
 export interface ToolchainEnvTool {
@@ -62,11 +62,12 @@ function simpleToolDirName(name: string): string {
     .toLowerCase();
 }
 
+/** Valid rustup toolchain names for `.mise.toml` `rust` pin fallback (excludes mise aliases like `latest`). */
+const RUSTUP_TOOLCHAIN_NAME = /^(?:(?:stable|beta|nightly)(?:-\d{4}-\d{2}-\d{2})?|\d+\.\d+(?:\.\d+)?)(?:-[a-z0-9_]+(?:-[a-z0-9_]+)*)?$/;
+
 /** Resolve mise's installs root using the same precedence as mise and `src/bun/toolchain.ts`. */
 export function resolveMiseInstallsRoot(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.MISE_DATA_DIR) return path.join(env.MISE_DATA_DIR, "installs");
-  const xdg = env.XDG_DATA_HOME || path.join(env.HOME || homedir(), ".local", "share");
-  return path.join(xdg, "mise", "installs");
+  return miseInstallsRoot(env);
 }
 
 /** Quote a string safely for POSIX shells using single quotes. */
@@ -209,7 +210,7 @@ export function resolveToolchainEnv(cwd: string, env: NodeJS.ProcessEnv = proces
     for (const [name, rawPin] of entries) {
       for (const rawVersion of extractPinVersions(rawPin)) {
         const version = rawVersion?.trim() ?? null;
-        if (name === "rust" && rustToolchain === null && version && isSafeVersionSegment(version)) {
+        if (name === "rust" && rustToolchain === null && version && RUSTUP_TOOLCHAIN_NAME.test(version)) {
           rustToolchain = version;
         }
         if (version === null || !isSafeVersionSegment(version)) {

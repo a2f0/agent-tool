@@ -144,6 +144,15 @@ test("resolveToolchainEnv falls back to mise.toml and prioritizes rust-toolchain
   expect(rustReport.pathPrefix).toBe("");
   expect(rustReport.rustToolchain).toBe("nightly-2026-12-01");
   expect(formatToolchainEnvShell(rustReport)).toBe("export RUSTUP_TOOLCHAIN='nightly-2026-12-01'\n");
+  // Non-rustup mise aliases like `rust = "latest"` must not be exported as RUSTUP_TOOLCHAIN.
+  const latestRust = tempDir();
+  writeFileSync(path.join(latestRust, ".mise.toml"), '[tools]\nrust = "latest"\n');
+  expect(resolveToolchainEnv(latestRust, { XDG_DATA_HOME: xdg }).rustToolchain).toBeNull();
+  for (const valid of ["stable", "beta", "nightly", "nightly-2026-12-01", "1.99", "1.99.1"]) {
+    const dir = tempDir();
+    writeFileSync(path.join(dir, ".mise.toml"), `[tools]\nrust = "${valid}"\n`);
+    expect(resolveToolchainEnv(dir, { XDG_DATA_HOME: xdg }).rustToolchain).toBe(valid);
+  }
 });
 
 test("shell formatting safely escapes single quotes and special shell characters", () => {
@@ -189,6 +198,8 @@ test("CLI toolchain env outputs shell exports by default, JSON with --json, and 
   expect(shellResult.status).toBe(0);
   const expectedBin = path.join(miseData, "installs/bun/1.5.0/bin");
   expect(shellResult.stdout).toBe(`export PATH='${expectedBin}':"$PATH"\nexport RUSTUP_TOOLCHAIN='1.101.0'\n`);
+  // Missing tools warn on stderr while keeping stdout safe for shell eval.
+  expect(shellResult.stderr).toContain("toolchain env: missing ruby@4.0.10 (Not installed under mise installs root.)");
 
   const jsonResult = spawnSync(process.execPath, [cli, "toolchain", "env", "--json"], { cwd: project, env, encoding: "utf8", timeout: 15_000 });
   expect(jsonResult.status).toBe(0);

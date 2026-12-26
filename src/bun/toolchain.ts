@@ -33,6 +33,12 @@ function runnable(file: string): boolean {
   try { accessSync(file, constants.X_OK); return true; } catch { return false; }
 }
 
+export function miseInstallsRoot(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.MISE_DATA_DIR) return path.join(env.MISE_DATA_DIR, "installs");
+  const xdg = env.XDG_DATA_HOME || path.join(env.HOME || homedir(), ".local", "share");
+  return path.join(xdg, "mise", "installs");
+}
+
 /**
  * Resolve the Bun a checkout pins, without relying on the agent shell's PATH.
  * Agent shells do not activate mise, so the pinned install is used directly when present.
@@ -41,8 +47,7 @@ export function pinnedBun(directory: string, root: string): BunExecutable {
   const pin = misePin(directory)?.version ?? null;
   const inside = (file: string) => { const relative = path.relative(realpathSync(root), realpathSync(file)); return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative); };
   if (pin) {
-    const data = process.env.MISE_DATA_DIR || path.join(process.env.XDG_DATA_HOME || path.join(homedir(), ".local/share"), "mise");
-    const candidate = path.join(data, "installs", "bun", pin, "bin", "bun");
+    const candidate = path.join(miseInstallsRoot(), "bun", pin, "bin", "bun");
     if (runnable(candidate) && !inside(candidate)) {
       const version = versionOf(candidate);
       assert(version === pin || version.startsWith(`${pin}.`), `${candidate} reports Bun ${version}, not the pinned ${pin}; reinstall it with mise.`);

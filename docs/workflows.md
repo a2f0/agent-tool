@@ -723,19 +723,25 @@ passing run in the window both are null and a note says to raise `--limit`.
 so a second session finds a repair already under way; a repair PR names the
 failing run in its body for that reason.
 
-Pass `--wait` to poll until base health settles: `red`, `no-ci`, or `green`
-with `tip.hasRuns: true`. With `--expect-tip <oid>`, polling waits until the
-branch tip equals `<oid>` or advances to a descendant containing `<oid>` before
-accepting a settled status, so a stale branch read right after a merge cannot
-settle on the previous tip. `--timeout` (0–86400 seconds, default 600) and
-`--interval` (1–60 seconds, default 15) bound the wait; all three options
-require `--wait`. Like `pr checks --wait`, each GitHub read is bounded by the
-remaining wait deadline and transient GitHub failures are skipped while time
-remains. `--wait` adds `timedOut` (`false` when settled, `true` when the
-deadline expires with an explanatory note in `notes`), still prints the complete
-JSON report on stdout, and exits 0 on settled `green` or `no-ci` and 1 on `red`
-or `timedOut: true`. Without `--wait`, the command keeps exiting 0 whatever the
-status.
+Pass `--wait` to poll until base health settles: `no-ci`, `green` with
+`tip.hasRuns: true`, or `red` when a failing workflow is `onTip`, a required
+check on the tip failed, or the tip's own runs finished (`tip.hasRuns: true`
+and `inProgress: false`). A failure carried over from an earlier commit while
+the tip has not yet run or still has in-progress runs keeps waiting so a repair
+merge onto a red base does not settle prematurely on the previous commit's
+failure. With `--expect-tip <oid>`, polling waits until the branch tip equals
+`<oid>` or advances to a descendant containing `<oid>` before accepting a
+settled status, so a stale branch read right after a merge cannot settle on the
+previous tip. `--timeout` (0–86400 seconds, default 600) and `--interval`
+(1–60 seconds, default 15) bound the wait; all three options require `--wait`.
+Like `pr checks --wait`, each GitHub read is bounded by the remaining wait
+deadline and transient GitHub failures are skipped while time remains (if the
+final poll fails transiently after an earlier snapshot, the last observed
+snapshot is returned with `timedOut: true` and a note). `--wait` adds
+`timedOut` (`false` when settled, `true` when the deadline expires with an
+explanatory note in `notes`), still prints the complete JSON report on stdout,
+and exits 0 on settled `green` or `no-ci` and 1 on `red` or `timedOut: true`.
+Without `--wait`, the command keeps exiting 0 whatever the status.
 
 ## Checkout cleanup
 
@@ -1388,11 +1394,13 @@ resolves each declared tool's local install directory under
 `bin/`, direct executable directories, nested `<subdir>/bin`, and nested archive
 directories such as `shellcheck-v0.12.0/shellcheck`), and resolves
 `rustToolchain` from `rust-toolchain.toml` (`[toolchain].channel`) before
-falling back to `.mise.toml`'s `rust` pin. Empty or uninstalled directories stay
-off `PATH` and are reported in `missingTools`. Default output prints shell-safe
-single-quoted `export PATH='...':"$PATH"` and `export RUSTUP_TOOLCHAIN='...'`
-lines; `--json` prints `{ file, installsRoot, pathDirs, pathPrefix,
-rustToolchain, tools, missingTools }` and exits 0.
+falling back to `.mise.toml`'s `rust` pin when it names a rustup toolchain
+(`stable`, `beta`, `nightly[-YYYY-MM-DD]`, or `x.y[.z]`). Empty or uninstalled
+directories stay off `PATH` and are reported in `missingTools`. Default output
+prints shell-safe single-quoted `export PATH='...':"$PATH"` and
+`export RUSTUP_TOOLCHAIN='...'` lines on stdout (writing any missing tools to
+stderr so stdout stays safe to `eval`); `--json` prints `{ file, installsRoot,
+pathDirs, pathPrefix, rustToolchain, tools, missingTools }` and exits 0.
 
 `policy check` reads classic branch protection and the default branch's effective
 rules, then compares required check contexts with `merge.requiredChecks`. It

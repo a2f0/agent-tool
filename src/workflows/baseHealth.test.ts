@@ -266,14 +266,41 @@ function sampleReport(overrides: Partial<BaseHealthReport> = {}): BaseHealthRepo
 }
 
 test("evaluateBaseHealthWait classifies settled and waiting states cleanly", () => {
-  expect(evaluateBaseHealthWait(sampleReport({ status: "red" }), null, true).status).toBe("settled");
+  const failingOnTip = [{ name: "CI", runId: 2, url: "u2", headOid: tip, onTip: true, status: "completed", conclusion: "failure", outcome: "failing" as const }];
+  const failingOffTip = [{ name: "CI", runId: 1, url: "u1", headOid: older, onTip: false, status: "completed", conclusion: "failure", outcome: "failing" as const }];
+  expect(evaluateBaseHealthWait(sampleReport({ status: "red", workflows: failingOnTip }), null, true).status).toBe("settled");
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: false },
+    workflows: failingOffTip,
+    requiredChecks: [{ name: "verify", workflow: "CI", outcome: "failing", conclusion: "failure", url: "u" }],
+  }), null, true).status).toBe("settled");
+  // Red carried over from an older commit waits while the tip has no runs yet or still has in-progress runs.
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: false },
+    workflows: failingOffTip,
+  }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("earlier commit") });
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: true },
+    inProgress: true,
+    workflows: [...failingOffTip, { name: "Lint", runId: 3, url: "u3", headOid: tip, onTip: true, status: "in_progress", conclusion: null, outcome: "pending" }],
+  }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("in progress") });
+  // Once the tip's own runs have finished (e.g. a path-filtered workflow stayed red), red settles.
+  expect(evaluateBaseHealthWait(sampleReport({
+    status: "red",
+    tip: { oid: tip, hasRuns: true },
+    inProgress: false,
+    workflows: [...failingOffTip, { name: "Docs", runId: 4, url: "u4", headOid: tip, onTip: true, status: "completed", conclusion: "success", outcome: "passing" }],
+  }), null, true).status).toBe("settled");
   expect(evaluateBaseHealthWait(sampleReport({ status: "no-ci", tip: { oid: tip, hasRuns: false } }), null, true).status).toBe("settled");
   expect(evaluateBaseHealthWait(sampleReport({ status: "green", tip: { oid: tip, hasRuns: true } }), null, true).status).toBe("settled");
   expect(evaluateBaseHealthWait(sampleReport({ status: "green", tip: { oid: tip, hasRuns: false } }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("No push run has started") });
   expect(evaluateBaseHealthWait(sampleReport({ status: "pending" }), null, true)).toMatchObject({ status: "waiting", reason: expect.stringContaining("still pending") });
   // When --expect-tip has not appeared yet, even red/green/no-ci on the prior tip keeps waiting.
   for (const status of ["green", "red", "no-ci", "pending"] as const) {
-    expect(evaluateBaseHealthWait(sampleReport({ status, tip: { oid: older, hasRuns: true } }), tip, false)).toMatchObject({
+    expect(evaluateBaseHealthWait(sampleReport({ status, tip: { oid: older, hasRuns: true }, workflows: status === "red" ? failingOnTip : [] }), tip, false)).toMatchObject({
       status: "waiting",
       reason: expect.stringContaining(`Expected tip ${tip}`),
     });
@@ -330,6 +357,24 @@ test("waitForBaseHealth polls instantaneously with fake clock until settled, ret
     "path filter note",
     expect.stringContaining("Timed out after 25s waiting for base-health on main to settle"),
   ]);
+
+  // Transient error on the final poll after an earlier waiting snapshot preserves that snapshot with timedOut: true.
+  clock = 0;
+  let finalErrAttempts = 0;
+  const preserved = await waitForBaseHealth(() => {
+    finalErrAttempts++;
+    if (finalErrAttempts === 1) return sampleReport({ status: "pending", tip: { oid: tip, hasRuns: true }, inProgress: true });
+    throw new TransientGitHubError(4, new Error("HTTP 503"));
+  }, { timeoutMs: 10_000, intervalMs: 10_000, now: () => clock, sleep });
+  expect(preserved.timedOut).toBe(true);
+  expect(preserved.status).toBe("pending");
+  expect(preserved.notes.at(-1)).toContain("Last poll failed transiently");
+
+  // If no poll ever succeeded before the deadline, transient error still throws.
+  clock = 0;
+  await expect(waitForBaseHealth(() => {
+    throw new TransientGitHubError(4, new Error("HTTP 502"));
+  }, { timeoutMs: 0, intervalMs: 1_000, now: () => clock, sleep })).rejects.toThrow("HTTP 502");
 });
 
 test("CLI repo base-health --wait settles on green, red, no-ci, expect-tip, and timeout", () => {
@@ -341,6 +386,18 @@ test("CLI repo base-health --wait settles on green, red, no-ci, expect-tip, and 
     ],
   });
   let res = f.health(["--wait", "--interval", "1", "--timeout", "10"]);
+  expect(res.status).toBe(0);
+  expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
+
+  // Repair merge onto a red base: old failed run (no tip runs yet) -> tip pending -> tip green settles with exit 0.
+  f = githubFixture({
+    sequence: [
+      { tip, runs: [run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")], jobs: { 1: [{ id: 11, name: "verify", status: "completed", conclusion: "failure", url: "u1" }] }, open: [] },
+      { tip, runs: [run(2, 1, "CI", tip, null, "2026-11-02T00:00:00Z", "in_progress"), run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")] },
+      { tip, runs: [run(2, 1, "CI", tip, "success", "2026-11-02T00:00:00Z"), run(1, 1, "CI", older, "failure", "2026-11-01T00:00:00Z")] },
+    ],
+  });
+  res = f.health(["--wait", "--expect-tip", tip, "--interval", "1", "--timeout", "10"]);
   expect(res.status).toBe(0);
   expect(JSON.parse(res.stdout)).toMatchObject({ status: "green", timedOut: false, tip: { oid: tip, hasRuns: true } });
 

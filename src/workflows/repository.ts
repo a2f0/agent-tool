@@ -93,7 +93,13 @@ export function toolchainCommand(args: string[]): number {
     assert(!args.length, "Usage: toolchain env [--json]");
     const report = resolveToolchainEnv(process.cwd());
     if (asJson) output(report);
-    else writeSync(1, formatToolchainEnvShell(report));
+    else {
+      writeSync(1, formatToolchainEnvShell(report));
+      for (const tool of report.missingTools) {
+        const label = tool.version ? `${tool.name}@${tool.version}` : tool.name;
+        writeSync(2, `toolchain env: missing ${label} (${tool.reason})\n`);
+      }
+    }
     return 0;
   }
   assert(action === "check" && !args.length, "Usage: toolchain check | toolchain env [--json]");

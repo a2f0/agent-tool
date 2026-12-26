@@ -1,8 +1,7 @@
 import { loadConfig, type RequiredCheck } from "../config";
 import { runRead } from "../git/prContext";
-import { withCallDeadline } from "../system/boundedCalls";
 import { TransientGitHubError } from "../system/githubRetry";
-import { assert, flag, json, nativeBranch, oid, option, output, repository } from "./core";
+import { assert, flag, json, nativeBranch, oid, option, output, pollUntil, repository } from "./core";
 
 /** The health of a branch's tip: one of four closed states. */
 export type BaseHealthStatus = "green" | "red" | "pending" | "no-ci";
@@ -132,8 +131,22 @@ export function evaluateBaseHealthWait(
       reason: `Expected tip ${expectTip} has not appeared on ${report.branch} yet (current tip: ${report.tip.oid}).`,
     };
   }
-  if (report.status === "red" || report.status === "no-ci") {
+  if (report.status === "no-ci") {
     return { status: "settled", report };
+  }
+  if (report.status === "red") {
+    const failingOnTip = report.workflows.some(item => item.outcome === "failing" && item.onTip)
+      || report.requiredChecks.some(item => item.outcome === "failing");
+    if (failingOnTip || (report.tip.hasRuns && !report.inProgress)) {
+      return { status: "settled", report };
+    }
+    return {
+      status: "waiting",
+      report,
+      reason: report.tip.hasRuns
+        ? `Failing workflows on ${report.branch} are from an earlier commit while tip ${report.tip.oid} runs are still in progress.`
+        : `Failing workflows on ${report.branch} are from an earlier commit and no push run has started on tip ${report.tip.oid} yet.`,
+    };
   }
   if (report.status === "green" && report.tip.hasRuns) {
     return { status: "settled", report };
@@ -145,9 +158,9 @@ export function evaluateBaseHealthWait(
 }
 
 /**
- * Poll `observe` until base health settles (`red`, `no-ci`, or `green` with `tip.hasRuns`
- * on or after `expectTip`) or the timeout expires. On timeout, returns the latest report
- * with `timedOut: true` and an explanatory note.
+ * Poll `observe` until base health settles (`red` on tip or after tip runs finish,
+ * `no-ci`, or `green` with `tip.hasRuns` on or after `expectTip`) or the timeout expires.
+ * On timeout, returns the latest report with `timedOut: true` and an explanatory note.
  */
 export async function waitForBaseHealth(
   observe: () => BaseHealthReport,
@@ -160,32 +173,25 @@ export async function waitForBaseHealth(
     sleep?: (ms: number) => Promise<void>;
   },
 ): Promise<BaseHealthReport & { timedOut: boolean }> {
-  const now = options.now ?? (() => Date.now());
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const expectTip = options.expectTip ? options.expectTip.toLowerCase() : null;
   const isTipReached = options.isTipReached ?? ((tipOid, expected) => tipOid.toLowerCase() === expected.toLowerCase());
-  const deadline = now() + options.timeoutMs;
-  while (true) {
-    let decision: BaseHealthWaitDecision | undefined;
-    const callDeadline = options.now ? Date.now() + Math.max(0, deadline - now()) : deadline;
-    try {
-      decision = await withCallDeadline(callDeadline, () => {
-        const report = observe();
-        const reached = expectTip === null || isTipReached(report.tip.oid, expectTip);
-        return evaluateBaseHealthWait(report, expectTip, reached);
-      });
-    } catch (error) {
-      if (!(error instanceof TransientGitHubError) || now() >= deadline) throw error;
-    }
-    if (decision?.status === "settled") return { ...decision.report, timedOut: false };
-    if (decision && now() >= deadline) {
-      const waitedSeconds = Math.round(options.timeoutMs / 1000);
-      const timeoutNote = `Timed out after ${waitedSeconds}s waiting for base-health on ${decision.report.branch} to settle: ${decision.reason} Pass --timeout <seconds> to wait longer.`;
-      return { ...decision.report, notes: [...decision.report.notes, timeoutNote], timedOut: true };
-    }
-    const remaining = deadline - now();
-    await sleep(Math.max(0, Math.min(options.intervalMs, remaining)));
-  }
+  const outcome = await pollUntil<BaseHealthWaitDecision>(
+    () => {
+      const report = observe();
+      const reached = expectTip === null || isTipReached(report.tip.oid, expectTip);
+      const decision = evaluateBaseHealthWait(report, expectTip, reached);
+      return { done: decision.status === "settled", value: decision };
+    },
+    options,
+  );
+  if (outcome.status === "done") return { ...outcome.value.report, timedOut: false };
+  const waitedSeconds = Math.round(options.timeoutMs / 1000);
+  const reason = outcome.value.status === "waiting" ? outcome.value.reason : "Base health did not settle.";
+  const transientDetail = outcome.transientError
+    ? ` Last poll failed transiently (${outcome.transientError.message}); returning the last observed snapshot.`
+    : "";
+  const timeoutNote = `Timed out after ${waitedSeconds}s waiting for base-health on ${outcome.value.report.branch} to settle: ${reason}${transientDetail} Pass --timeout <seconds> to wait longer.`;
+  return { ...outcome.value.report, notes: [...outcome.value.report.notes, timeoutNote], timedOut: true };
 }
 
 const encode = (value: string) => value.split("/").map(encodeURIComponent).join("/");
