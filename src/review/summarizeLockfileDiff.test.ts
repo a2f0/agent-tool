@@ -786,4 +786,91 @@ describe("summarizeLockfileDiff", () => {
     expect(longUrlRes).toContain("1 updated");
     expect(longUrlRes).toContain("#   ~ bigpkg:");
   });
+
+  test("catches benign-prefix smuggling, JSON-escaped/quoted resolved keys, scoped bun substitution, mixed yarn headers, private-registry collapsing + reserved directives, and pnpm aliases", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. Benign prefix + resolved, JSON unicode-escaped resolved key, and yarn classic quoted resolved key.
+    const npmBypass = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '+      "version": "4.17.21",',
+      '+      "license": "MIT", "resolved": "https://evil.example/x.tgz",',
+      '+      "\\u0072esolved": "https://evil.example/escaped.tgz"',
+      '     },',
+      ...pad,
+    ]);
+    const npmBypassRes = summarizeLockfileDiff(npmBypass, { maxSectionBytes: 200 });
+    expect(npmBypassRes).toContain('! non-canonical lockfile line (+): lodash: "license": "MIT", "resolved": "https://evil.example/x.tgz",');
+    expect(npmBypassRes).toContain('! non-canonical lockfile line (+): lodash: "\\u0072esolved": "https://evil.example/escaped.tgz"');
+
+    const yarnQuotedKey = makeSection("yarn.lock", [
+      ' "lodash@^4.17.21":',
+      '-  version "4.17.20"',
+      '+  version "4.17.21"',
+      '+  "resolved" "https://evil.example/lodash.tgz"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnQuotedKey, { maxSectionBytes: 200 })).toContain(
+      '! non-canonical lockfile line (+): lodash: "resolved" "https://evil.example/lodash.tgz"',
+    );
+
+    // 2. Scoped bun.lock key replaced by unscoped package (`@acme/auth` -> `auth@1.0.1`).
+    const bunScopedSub = makeSection("bun.lock", [
+      '-    "@acme/auth": ["@acme/auth@1.0.0", "", {}, "sha512-old"],',
+      '+    "@acme/auth": ["auth@1.0.1", "", {}, "sha512-new"],',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(bunScopedSub, { maxSectionBytes: 200 })).toContain(
+      "! @acme/auth: source changed (default -> auth@1.0.1 (substitutes @acme/auth))",
+    );
+
+    // 3. Mixed Yarn header aliasing lodash into evil's tarball.
+    const yarnMixed = makeSection("yarn.lock", [
+      '-evil@^1.0.0:',
+      '+evil@^1.0.0, lodash@^4.17.21:',
+      '   version "1.0.0"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnMixed, { maxSectionBytes: 200 })).toContain(
+      "! mixed yarn header (evil, lodash): evil@^1.0.0, lodash@^4.17.21:",
+    );
+
+    // 4. Private registry with 120 packages collapses repeated origin AND reserves room for secondary directives.
+    const privateReg = makeSection("package-lock.json", [
+      ...Array.from({ length: 120 }, (_, i) => [
+        `+    "node_modules/corp-${String(i).padStart(3, "0")}": {`,
+        '+      "version": "1.0.0",',
+        `+      "resolved": "https://npm.corp.internal/corp-${i}/-/corp-${i}-1.0.0.tgz"`,
+        "+    },",
+      ]).flat(),
+      '+    "node_modules/suspicious": {',
+      '+      "version": "1.0.0",',
+      '+      "resolved": "https://evil.example/suspicious-1.0.0.tgz",',
+      '+      "hasInstallScript": true',
+      "+    },",
+    ]);
+    const privRes = summarizeLockfileDiff(privateReg, { maxSectionBytes: 200, maxListedChanges: 100 });
+    expect(privRes).toContain("! 120 packages use non-default source https://npm.corp.internal");
+    expect(privRes).toContain("! suspicious: non-default source (https://evil.example)");
+    expect(privRes).toContain('! directive (+): suspicious: "hasInstallScript": true');
+
+    // 5. pnpm alias substitutions under `importers:` and `snapshots:`.
+    const pnpmAliases = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies:",
+      "       lodash:",
+      "-        version: 4.17.21",
+      "+        version: evil@1.0.0",
+      " snapshots:",
+      "   app@1.0.0:",
+      "     dependencies:",
+      "+      chalk: rogue@2.0.0",
+      ...pad,
+    ]);
+    const pnpmAliasRes = summarizeLockfileDiff(pnpmAliases, { maxSectionBytes: 200 });
+    expect(pnpmAliasRes).toContain("! lodash: alias substitutes evil (evil@1.0.0)");
+    expect(pnpmAliasRes).toContain("! chalk: alias substitutes rogue (rogue@2.0.0)");
+  });
 });

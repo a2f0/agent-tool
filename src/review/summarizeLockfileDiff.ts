@@ -5,6 +5,7 @@ import {
   LOCKFILE_BASENAMES,
   type LockfileAccumulator,
   type LockfileKind,
+  MAX_INDIVIDUAL_PER_ORIGIN,
   MAX_NOTABLE_DIRECTIVES,
   MAX_SECONDARY_RAW_FLAGS,
   parseLockfileHunks,
@@ -85,17 +86,20 @@ function detectLockfileHeader(
 }
 
 /**
- * Partition alerts into two tiers:
- * - `critical`: source/host/substitution and same-version integrity changes, ranked first and never dropped by caps.
- * - `secondary`: unparsed package keys, non-canonical lines, and directives, each independently bounded.
+ * Partition alerts into two guaranteed tiers:
+ * - `critical`: source changes, substitutions, mixed headers, same-version integrity swaps,
+ *   and non-default registry origins (collapsed by origin when >5 packages share one host).
+ * - `secondary`: unparsed keys, non-canonical lines, and directives, each independently bounded
+ *   and always preserved alongside `critical` so 100+ critical items never starve directives.
  */
 function collectFlaggedChanges(
   acc: LockfileAccumulator,
   changedVersionsByName: ReadonlyMap<string, ReadonlySet<string>>,
 ): { readonly critical: string[]; readonly secondary: string[] } {
-  const critical = new Set<string>();
+  const critical = new Set<string>(acc.criticalFlags);
+  const nonDefaultByOrigin = new Map<string, string[]>();
 
-  // 1. Source changes, substitutions, and non-default sources (even when the version also changed).
+  // 1. Source changes, substitutions, and non-default sources (even when version changed).
   const sourceNames = [...new Set([...acc.removedSources.keys(), ...acc.addedSources.keys()])].sort();
   for (const name of sourceNames) {
     const rem = acc.removedSources.get(name);
@@ -103,17 +107,43 @@ function collectFlaggedChanges(
     if (!add || add.size === 0) continue;
     const newOrigins = [...add].filter((origin) => !rem?.has(origin)).sort();
     const newNonDefault = newOrigins.filter((origin) => origin !== "default");
-    if (newNonDefault.length > 0) {
-      const displayName = sanitizeToken(name);
-      const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
-      if (oldOrigins.length > 0) {
-        critical.add(
-          `! ${displayName}: source changed (${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))})`,
-        );
-      } else {
-        critical.add(
-          `! ${displayName}: non-default source (${sanitizeToken(newNonDefault.join(", "))})`,
-        );
+    if (newNonDefault.length === 0) continue;
+    const displayName = sanitizeToken(name);
+    const oldOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
+    if (oldOrigins.length > 0) {
+      critical.add(
+        `! ${displayName}: source changed (${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))})`,
+      );
+      continue;
+    }
+    // Never collapse explicit package substitutions; collapse only repeated identical non-default origins.
+    const substitutions = newNonDefault.filter((origin) => origin.includes("(substitutes "));
+    const plainOrigins = newNonDefault.filter((origin) => !origin.includes("(substitutes "));
+    if (substitutions.length > 0) {
+      critical.add(`! ${displayName}: non-default source (${sanitizeToken(substitutions.join(", "))})`);
+    }
+    if (plainOrigins.length === 1) {
+      const originKey = plainOrigins[0]!;
+      let bucket = nonDefaultByOrigin.get(originKey);
+      if (!bucket) {
+        bucket = [];
+        nonDefaultByOrigin.set(originKey, bucket);
+      }
+      bucket.push(displayName);
+    } else if (plainOrigins.length > 1) {
+      critical.add(`! ${displayName}: non-default source (${sanitizeToken(plainOrigins.join(", "))})`);
+    }
+  }
+
+  for (const [origin, pkgs] of [...nonDefaultByOrigin.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
+      const sample = pkgs.slice(0, 3).join(", ");
+      critical.add(
+        `! ${pkgs.length} packages use non-default source ${sanitizeToken(origin)} (e.g. ${sample}, ...)`,
+      );
+    } else {
+      for (const pkg of pkgs) {
+        critical.add(`! ${pkg}: non-default source (${sanitizeToken(origin)})`);
       }
     }
   }
@@ -128,8 +158,6 @@ function collectFlaggedChanges(
     const name = metaKey.slice(0, sep);
     const version = metaKey.slice(sep + 1);
     const changedVers = changedVersionsByName.get(name);
-    // Suppress only when one side has no metadata for this version (a pure add/remove during a bump).
-    // When both `-` and `+` carry differing metadata for the same `(name, version)`, always flag it.
     const bothSidesHaveMeta = (remMeta?.size ?? 0) > 0 && (addMeta?.size ?? 0) > 0;
     if (!bothSidesHaveMeta) {
       if (version.length > 0 && changedVers?.has(version)) continue;
@@ -173,6 +201,7 @@ function parseLockfileChanges(
     addedMeta: new Map(),
     removedSources: new Map(),
     addedSources: new Map(),
+    criticalFlags: new Set(),
     flaggedRaw: new Set(),
     notableDirectives: new Set(),
     unparsedLineCount: 0,
@@ -256,10 +285,11 @@ function summarizeSection(
     hunkLines,
     headLines,
   );
-  // Critical source/integrity alerts always appear first and are never dropped by `maxListedChanges`.
-  const flaggedCount = critical.length + secondary.length;
-  const restChanges = [...secondary, ...added, ...updated, ...removed];
-  const totalCount = critical.length + restChanges.length;
+  // Critical source/integrity alerts and bounded secondary alerts (<=32 lines) are always preserved;
+  // `maxListedChanges` bounds regular added/updated/removed entries cleanly.
+  const allAlerts = [...critical, ...secondary];
+  const regularChanges = [...added, ...updated, ...removed];
+  const totalCount = allAlerts.length + regularChanges.length;
   const summaryLines = [
     ...headerLines,
     `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; full lockfile is readable in the immutable snapshot).`,
@@ -270,16 +300,16 @@ function summarizeSection(
     );
   } else {
     const counts = [
-      ...(flaggedCount > 0 ? [`${flaggedCount} source/integrity/flagged`] : []),
+      ...(allAlerts.length > 0 ? [`${allAlerts.length} source/integrity/flagged`] : []),
       `${added.length} added`,
       `${removed.length} removed`,
       `${updated.length} updated`,
     ].join(", ");
     summaryLines.push(`# Resolved package changes (${totalCount} total: ${counts}):`);
-    const remainingBudget = Math.max(0, maxListedChanges - critical.length);
-    const listed = [...critical, ...restChanges.slice(0, remainingBudget)];
+    const remainingBudget = Math.max(0, maxListedChanges - allAlerts.length);
+    const listed = [...allAlerts, ...regularChanges.slice(0, remainingBudget)];
     for (const entry of listed) summaryLines.push(`#   ${entry}`);
-    const omitted = restChanges.length - Math.min(restChanges.length, remainingBudget);
+    const omitted = regularChanges.length - Math.min(regularChanges.length, remainingBudget);
     if (omitted > 0) {
       summaryLines.push(`#   ... (${omitted} more package change${omitted === 1 ? "" : "s"} omitted)`);
     }
