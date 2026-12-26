@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  pnpmSectionTransition,
+  transitionBlockEntry,
+  transitionBunSection,
+} from "./lockfileParsers";
+import {
   DEFAULT_LOCKFILE_DIFF_THRESHOLD_BYTES,
   summarizeLockfileDiff,
 } from "./summarizeLockfileDiff";
@@ -1268,5 +1273,121 @@ describe("summarizeLockfileDiff", () => {
     const yarnEncodedRes = summarizeLockfileDiff(yarnEncodedParam, { maxSectionBytes: 200 });
     expect(yarnEncodedRes).toContain("! pkg: source changed (default -> https://evil.example/pkg-1.0.1.tgz)");
     expect(yarnEncodedRes).toContain("! other: source changed (default -> other@npm:1.0.1::mysteryParam=1)");
+  });
+
+  test("catches YAML \\x-escaped keys, commented/anchored pnpm and yarn headers, package-lock v1 URL versions, Yarn alias headers, pnpm build directives, and pure state transitions", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. YAML \x-escaped keys in pnpm and Yarn Berry are flagged instead of silently counted.
+    const pnpmEscapedKey = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  lodash@4.17.21:",
+      '+    "\\x72esolution": {"\\x74arball": "\\x68ttps://evil.example/x.tgz"}',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(pnpmEscapedKey, { maxSectionBytes: 200 })).toContain(
+      '! non-canonical lockfile line (+): lodash: "\\x72esolution": {"\\x74arball": "\\x68ttps://evil.example/x.tgz"}',
+    );
+
+    const yarnEscapedKey = makeSection("yarn.lock", [
+      ' "lodash@npm:^4.17.21":',
+      '-  version: 4.17.20',
+      '+  version: 4.17.21',
+      '+  "\\x72esolution": "evil@npm:1.0.0"',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(yarnEscapedKey, { maxSectionBytes: 200 })).toContain(
+      '! non-canonical lockfile line (+): lodash: "\\x72esolution": "evil@npm:1.0.0"',
+    );
+
+    // 2. pnpm & Yarn headers with trailing comments, empty {}, and anchors.
+    const pnpmCommentedKey = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  legit@1.0.0: {}",
+      "+  evil@1.0.0: # comment",
+      "+    resolution: {tarball: https://evil.example/evil.tgz}",
+      "+  anchored@1.0.0: &anc",
+      "+    resolution: {integrity: sha512-x}",
+      ...pad,
+    ]);
+    const pnpmComRes = summarizeLockfileDiff(pnpmCommentedKey, { maxSectionBytes: 200 });
+    expect(pnpmComRes).toContain("#   + legit@1.0.0");
+    expect(pnpmComRes).toContain("#   + evil@1.0.0");
+    expect(pnpmComRes).toContain("#   ! evil: non-default source (https://evil.example/evil.tgz)");
+    expect(pnpmComRes).toContain("! unparsed pnpm package key (+): anchored@1.0.0: &anc");
+
+    const yarnCommented = makeSection("yarn.lock", [
+      '+"evil@^1.0.0": # trailing comment',
+      '+  version "1.0.0"',
+      '+  resolved "https://evil.example/evil.tgz"',
+      '+"broken@^1.0.0": &anchor',
+      ...pad,
+    ]);
+    const yarnComRes = summarizeLockfileDiff(yarnCommented, { maxSectionBytes: 200 });
+    expect(yarnComRes).toContain("#   + evil@1.0.0");
+    expect(yarnComRes).toContain("#   ! evil: non-default source (https://evil.example/evil.tgz)");
+    expect(yarnComRes).toContain('! malformed yarn header: "broken@^1.0.0": &anchor');
+
+    // 3. package-lock.json v1 URL-in-version is classified as a critical source alert.
+    const npmV1UrlVer = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '-      "version": "4.17.20",',
+      '+      "version": "https://evil.example/lodash.tgz"',
+      '     },',
+      ...pad,
+    ]);
+    expect(summarizeLockfileDiff(npmV1UrlVer, { maxSectionBytes: 200 })).toContain(
+      "! lodash: non-default source (https://evil.example/lodash.tgz)",
+    );
+
+    // 4. Legitimate Yarn Berry npm: alias header produces zero mixed-header or substitution false alerts.
+    const yarnAlias = makeSection("yarn.lock", [
+      ' "string-width-cjs@npm:string-width@^4.2.0, string-width@npm:^4.1.0":',
+      '-  version: 4.2.2',
+      '-  resolution: "string-width@npm:4.2.2"',
+      '+  version: 4.2.3',
+      '+  resolution: "string-width@npm:4.2.3"',
+      ...pad,
+    ]);
+    const yarnAliasRes = summarizeLockfileDiff(yarnAlias, { maxSectionBytes: 200 });
+    expect(yarnAliasRes).toContain("#   ~ string-width: 4.2.2 -> 4.2.3");
+    expect(yarnAliasRes).not.toContain("mixed yarn header");
+    expect(yarnAliasRes).not.toContain("substitutes");
+
+    // 5. pnpm `onlyBuiltDependencies` / `neverBuiltDependencies` emit directives and `packageExtensionsChecksum:` is benign.
+    const pnpmBuildDirs = makeSection("pnpm-lock.yaml", [
+      "+packageExtensionsChecksum: sha256-abc123",
+      " onlyBuiltDependencies:",
+      "+  - esbuild",
+      " neverBuiltDependencies:",
+      "+  - fsevents",
+      ...pad,
+    ]);
+    const pnpmDirRes = summarizeLockfileDiff(pnpmBuildDirs, { maxSectionBytes: 200 });
+    expect(pnpmDirRes).toContain("! directive (+): onlyBuiltDependencies: - esbuild");
+    expect(pnpmDirRes).toContain("! directive (+): neverBuiltDependencies: - fsevents");
+    expect(pnpmDirRes).not.toContain("packageExtensionsChecksum");
+
+    // 6. Direct pure state-machine transition checks.
+    const opened = transitionBunSection({ status: "other" }, '  "trustedDependencies": [');
+    expect(opened.openedDirective).toBe(true);
+    expect(opened.next.status).toBe("directive");
+    expect(transitionBunSection(opened.next, '  "packages": {').next).toEqual({ status: "packages" });
+
+    const pnpmPkgState = pnpmSectionTransition(
+      pnpmSectionTransition({ status: "unknown", pkg: null }, { type: "topHeader", sectionName: "packages" }),
+      { type: "package", pkg: { name: "zod", version: "3.23.0" } },
+    );
+    expect(pnpmPkgState).toEqual({ status: "packages", pkg: { name: "zod", version: "3.23.0" } });
+
+    expect(
+      transitionBlockEntry({ status: "none" }, { type: "version", version: "1.0.0" }),
+    ).toEqual({ status: "none" });
+    expect(
+      transitionBlockEntry(
+        transitionBlockEntry({ status: "none" }, { type: "header", pkg: "lodash" }),
+        { type: "version", version: "4.17.21" },
+      ),
+    ).toEqual({ status: "package", name: "lodash", version: "4.17.21" });
   });
 });
