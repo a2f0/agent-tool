@@ -149,6 +149,7 @@ function classifyUrlOrigin(
   rawUrl: string,
   kind: LockfileKind,
   expectedEntryName?: string | null,
+  expectedVersion?: string | null,
 ): string {
   try {
     const parsed = new URL(rawUrl);
@@ -156,6 +157,8 @@ function classifyUrlOrigin(
     const isDefaultHost =
       parsed.protocol === "https:" &&
       (host === "registry.npmjs.org" || (kind === "yarn.lock" && host === "registry.yarnpkg.com"));
+    const checkVersion =
+      expectedVersion && CLEAN_SEMVER_VERSION.test(expectedVersion) ? expectedVersion : null;
     if (GIT_TARBALL_HOSTS.has(host) && !parsed.pathname.includes("/packages/npm/")) {
       const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
       if (segments.length >= 2) {
@@ -167,15 +170,18 @@ function classifyUrlOrigin(
       if (parts.length >= 2) {
         try {
           const first = decodeURIComponent(parts[0]!);
-          const urlPkg =
-            first.startsWith("@") && !first.includes("/") && parts.length >= 3
-              ? `${first}/${decodeURIComponent(parts[1]!)}`
-              : first;
+          const isSplitScope = first.startsWith("@") && !first.includes("/") && parts.length >= 3;
+          const urlPkg = isSplitScope ? `${first}/${decodeURIComponent(parts[1]!)}` : first;
+          const verIdx = isSplitScope ? 2 : 1;
           if (expectedEntryName) {
             const expectedLeaf = expectedPackageLeaf(expectedEntryName);
             if (urlPkg !== expectedLeaf) {
               return `${parsed.protocol}//${host}/download/${urlPkg} (substitutes ${expectedLeaf})`;
             }
+          }
+          const urlVer = parts[verIdx] ? decodeURIComponent(parts[verIdx]!) : null;
+          if (checkVersion && urlVer && urlVer !== checkVersion) {
+            return `${parsed.protocol}//${host}/download/${urlPkg}@${urlVer} (version mismatch: declared ${checkVersion})`;
           }
           return `${parsed.protocol}//${host}`;
         } catch {
@@ -188,15 +194,18 @@ function classifyUrlOrigin(
       if (parts.length >= 3) {
         try {
           const pkgPart = decodeURIComponent(parts[1]!);
-          const urlPkg =
-            pkgPart.startsWith("@") && !pkgPart.includes("/") && parts.length >= 4
-              ? `${pkgPart}/${decodeURIComponent(parts[2]!)}`
-              : pkgPart;
+          const isSplitScope = pkgPart.startsWith("@") && !pkgPart.includes("/") && parts.length >= 4;
+          const urlPkg = isSplitScope ? `${pkgPart}/${decodeURIComponent(parts[2]!)}` : pkgPart;
+          const fileIdx = isSplitScope ? 3 : 2;
           if (expectedEntryName) {
             const expectedLeaf = expectedPackageLeaf(expectedEntryName);
             if (urlPkg !== expectedLeaf) {
               return `${parsed.protocol}//${host}/${urlPkg} (substitutes ${expectedLeaf})`;
             }
+          }
+          const filePart = parts[fileIdx] ? decodeURIComponent(parts[fileIdx]!) : null;
+          if (checkVersion && filePart && filePart !== `${checkVersion}.tgz`) {
+            return `${parsed.protocol}//${host}/${urlPkg}/${filePart} (version mismatch: declared ${checkVersion})`;
           }
           return `${parsed.protocol}//${host}`;
         } catch {
@@ -207,8 +216,10 @@ function classifyUrlOrigin(
     const dashSep = parsed.pathname.indexOf("/-/");
     if (dashSep > 1) {
       let rawPkgPath: string;
+      let tarballName: string;
       try {
         rawPkgPath = decodeURIComponent(parsed.pathname.slice(1, dashSep));
+        tarballName = decodeURIComponent(parsed.pathname.slice(dashSep + 3));
       } catch {
         return `${parsed.protocol}//${host}${parsed.pathname}`;
       }
@@ -217,6 +228,23 @@ function classifyUrlOrigin(
         const expectedLeaf = expectedPackageLeaf(expectedEntryName);
         if (urlLeaf !== expectedLeaf) {
           return `${parsed.protocol}//${host}/${rawPkgPath} (substitutes ${expectedLeaf})`;
+        }
+      }
+      if (checkVersion) {
+        const unscopedLeaf = urlLeaf.includes("/") ? urlLeaf.slice(urlLeaf.indexOf("/") + 1) : urlLeaf;
+        const matchesVersion =
+          tarballName === `${unscopedLeaf}-${checkVersion}.tgz` ||
+          tarballName === `${urlLeaf}-${checkVersion}.tgz` ||
+          tarballName === `${unscopedLeaf}-${checkVersion}.tar.gz`;
+        if (!matchesVersion) {
+          const prefix = `${unscopedLeaf}-`;
+          const actualVer =
+            tarballName.startsWith(prefix) && tarballName.endsWith(".tgz")
+              ? tarballName.slice(prefix.length, -".tgz".length)
+              : null;
+          return actualVer
+            ? `${parsed.protocol}//${host}/${rawPkgPath}@${actualVer} (version mismatch: declared ${checkVersion})`
+            : `${parsed.protocol}//${host}${parsed.pathname} (version mismatch: declared ${checkVersion})`;
         }
       }
       if (isDefaultHost) return "default";
@@ -236,6 +264,7 @@ function classifySourceOrigin(
   kind: LockfileKind,
   expectedEntryName?: string | null,
   explicitSource = true,
+  expectedVersion?: string | null,
 ): string | null {
   const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").trim();
   if (cleaned.length === 0) return "default";
@@ -249,7 +278,8 @@ function classifySourceOrigin(
   }
   if (kind === "yarn.lock") {
     const at = cleaned.indexOf("@", 1);
-    if (at > 0 && !cleaned.startsWith("http://") && !cleaned.startsWith("https://")) {
+    // Skip Yarn Berry locator parsing for any URL with a scheme (`http://`, `git+ssh://`, etc.) so `git@` is not misread as a package name.
+    if (at > 0 && !/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
       const locatorPkg = cleaned.slice(0, at);
       const locator = cleaned.slice(at + 1);
       if (expectedEntryName && locatorPkg !== expectedEntryName) {
@@ -258,6 +288,14 @@ function classifySourceOrigin(
       if (locator.startsWith("workspace:")) return "workspace";
       if (locator.startsWith("npm:")) {
         const paramIdx = locator.indexOf("::");
+        const locatorVer = paramIdx === -1 ? locator.slice(4) : locator.slice(4, paramIdx);
+        if (
+          expectedVersion &&
+          CLEAN_SEMVER_VERSION.test(expectedVersion) &&
+          locatorVer !== expectedVersion
+        ) {
+          return `${cleaned} (version mismatch: declared ${expectedVersion})`;
+        }
         if (paramIdx === -1) return "default";
         const params = new URLSearchParams(locator.slice(paramIdx + 2));
         const archiveUrls = params.getAll("__archiveUrl");
@@ -266,11 +304,15 @@ function classifySourceOrigin(
           if (k !== "__archiveUrl") otherParams.push(`${k}=${v}`);
         }
         if (archiveUrls.length === 1 && otherParams.length === 0) {
-          return classifySourceOrigin(archiveUrls[0]!, kind, expectedEntryName, true) ?? archiveUrls[0]!;
+          return (
+            classifySourceOrigin(archiveUrls[0]!, kind, expectedEntryName, true, expectedVersion) ??
+            archiveUrls[0]!
+          );
         }
         if (archiveUrls.length > 0) {
           const classified = archiveUrls.map(
-            (url) => classifySourceOrigin(url, kind, expectedEntryName, true) ?? url,
+            (url) =>
+              classifySourceOrigin(url, kind, expectedEntryName, true, expectedVersion) ?? url,
           );
           return otherParams.length > 0
             ? `${classified.join(", ")} (${otherParams.join(", ")})`
@@ -284,7 +326,7 @@ function classifySourceOrigin(
   }
   if (cleaned.startsWith("workspace:")) return "workspace";
   if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-    return classifyUrlOrigin(cleaned, kind, expectedEntryName);
+    return classifyUrlOrigin(cleaned, kind, expectedEntryName, expectedVersion);
   }
   if (cleaned.includes(":") || cleaned.includes("/")) return cleaned;
   // Explicit source fields (resolved/resolution/source/tarball/bun registry URL) fail closed on unrecognized values.
@@ -297,8 +339,9 @@ function recordSource(
   rawSource: string,
   kind: LockfileKind,
   explicitSource = true,
+  expectedVersion?: string | null,
 ): void {
-  const origin = classifySourceOrigin(rawSource, kind, rawName, explicitSource);
+  const origin = classifySourceOrigin(rawSource, kind, rawName, explicitSource, expectedVersion);
   if (origin === null) return;
   const name = rawName ? rawName.trim() : UNKNOWN_PACKAGE;
   addToMapSet(map, name, origin);
@@ -326,12 +369,14 @@ function recordSourceLine(
   newPkg: string | null,
   source: string,
   kind: LockfileKind,
+  oldVer: string | null = null,
+  newVer: string | null = null,
 ): void {
-  if (prefix === "-") recordSource(acc.removedSources, oldPkg, source, kind);
-  else if (prefix === "+") recordSource(acc.addedSources, newPkg, source, kind);
+  if (prefix === "-") recordSource(acc.removedSources, oldPkg, source, kind, true, oldVer);
+  else if (prefix === "+") recordSource(acc.addedSources, newPkg, source, kind, true, newVer);
   else if (oldPkg !== newPkg) {
-    if (oldPkg !== null) recordSource(acc.removedSources, oldPkg, source, kind);
-    if (newPkg !== null) recordSource(acc.addedSources, newPkg, source, kind);
+    if (oldPkg !== null) recordSource(acc.removedSources, oldPkg, source, kind, true, oldVer);
+    if (newPkg !== null) recordSource(acc.addedSources, newPkg, source, kind, true, newVer);
   }
 }
 
@@ -602,7 +647,7 @@ function parseBunLockHunks(
     if (rest.length > 0) recordMeta(metaTarget, key, displayVersion, rest);
     const baseOrigin =
       registryUrl.length > 0
-        ? classifySourceOrigin(registryUrl, "bun.lock", leafKey, true)
+        ? classifySourceOrigin(registryUrl, "bun.lock", leafKey, true, rawSpecVersion)
         : classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey, false) ?? "default";
     const finalOrigin = substituted
       ? baseOrigin && baseOrigin !== "default"
@@ -640,13 +685,15 @@ export type BlockEntryState =
       readonly name: string;
       readonly version: string | null;
       readonly inFundingArray: boolean;
+      readonly pendingSource?: string;
     };
 
 export type BlockEntryEvent =
   | { readonly type: "reset"; readonly pkg: string | null; readonly ver: string | null }
   | { readonly type: "header"; readonly pkg: string | null }
   | { readonly type: "version"; readonly version: string }
-  | { readonly type: "fundingArray"; readonly open: boolean };
+  | { readonly type: "fundingArray"; readonly open: boolean }
+  | { readonly type: "pendingSource"; readonly source: string };
 
 const BLOCK_ENTRY_NONE: BlockEntryState = { status: "none" };
 
@@ -669,7 +716,23 @@ export function transitionBlockEntry(
         : state;
     case "fundingArray":
       return state.status === "package"
-        ? { status: "package", name: state.name, version: state.version, inFundingArray: event.open }
+        ? {
+            status: "package",
+            name: state.name,
+            version: state.version,
+            inFundingArray: event.open,
+            ...(state.pendingSource !== undefined ? { pendingSource: state.pendingSource } : {}),
+          }
+        : state;
+    case "pendingSource":
+      return state.status === "package" && state.version === null
+        ? {
+            status: "package",
+            name: state.name,
+            version: null,
+            inFundingArray: state.inFundingArray,
+            pendingSource: event.source,
+          }
         : state;
   }
 }
@@ -742,12 +805,36 @@ function parseBlockLockfileHunks(
     }
     const oldPkg = oldEntry.status === "package" ? oldEntry.name : null;
     const newPkg = newEntry.status === "package" ? newEntry.name : null;
+    const oldVer = oldEntry.status === "package" ? oldEntry.version : null;
+    const newVer = newEntry.status === "package" ? newEntry.version : null;
+    if (spec.kind === "package-lock.json" && newPkg !== null && (prefix === "+" || (prefix === " " && oldPkg !== newPkg))) {
+      const nameMatch = /^\s*"name":\s*"((?:[^"\\]|\\.)*)",?$/.exec(body.trimEnd());
+      if (nameMatch) {
+        const declaredName = nameMatch[1]!;
+        const expectedLeaf = expectedPackageLeaf(newPkg);
+        if (declaredName.includes("\\") || declaredName !== expectedLeaf) {
+          acc.criticalFlags.add(
+            `! ${sanitizeToken(newPkg)}: name field substitutes ${sanitizeToken(declaredName)} (for ${sanitizeToken(expectedLeaf)})`,
+          );
+        }
+        continue;
+      }
+    }
     const version = spec.matchVersion(body);
     if (version !== null) {
+      const prevOldPending = oldEntry.status === "package" ? oldEntry.pendingSource : undefined;
+      const prevNewPending = newEntry.status === "package" ? newEntry.pendingSource : undefined;
       const versionEvent: BlockEntryEvent = { type: "version", version };
       if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, versionEvent);
       if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, versionEvent);
       recordVersionLine(acc, prefix, oldPkg, newPkg, version);
+      // If a crafted lockfile put `resolved`/`resolution` before `version`, re-classify it now with the declared version.
+      if (prefix !== "+" && prevOldPending !== undefined && oldPkg !== null) {
+        recordSource(acc.removedSources, oldPkg, prevOldPending, spec.kind, true, version);
+      }
+      if (prefix !== "-" && prevNewPending !== undefined && newPkg !== null) {
+        recordSource(acc.addedSources, newPkg, prevNewPending, spec.kind, true, version);
+      }
       // Lockfile v1 package-lock.json stores non-semver tarball/git/shorthand sources directly in `"version"`.
       if (
         spec.kind === "package-lock.json" &&
@@ -770,7 +857,10 @@ function parseBlockLockfileHunks(
         );
       }
       if (meta.source !== undefined) {
-        recordSourceLine(acc, prefix, oldPkg, newPkg, meta.source, spec.kind);
+        recordSourceLine(acc, prefix, oldPkg, newPkg, meta.source, spec.kind, oldVer, newVer);
+        const pendingEvent: BlockEntryEvent = { type: "pendingSource", source: meta.source };
+        if (prefix !== "+") oldEntry = transitionBlockEntry(oldEntry, pendingEvent);
+        if (prefix !== "-") newEntry = transitionBlockEntry(newEntry, pendingEvent);
       }
       continue;
     }
@@ -1444,7 +1534,16 @@ function parsePnpmLockHunks(
         }
       }
       if (extracted.source !== undefined) {
-        recordSourceLine(acc, prefix, oldPkg?.name ?? null, newPkg?.name ?? null, extracted.source, "pnpm-lock.yaml");
+        recordSourceLine(
+          acc,
+          prefix,
+          oldPkg?.name ?? null,
+          newPkg?.name ?? null,
+          extracted.source,
+          "pnpm-lock.yaml",
+          oldPkg?.version ?? null,
+          newPkg?.version ?? null,
+        );
       } else if (extracted.isDefaultIntegrity) {
         recordDefaultSourceLine(acc, prefix, oldPkg?.name ?? null, newPkg?.name ?? null);
       }

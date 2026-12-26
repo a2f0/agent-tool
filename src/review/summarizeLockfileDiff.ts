@@ -104,14 +104,27 @@ function collectFlaggedChanges(
   const priorityCritical = new Set<string>(acc.criticalFlags);
   const standardCritical = new Set<string>();
   const nonDefaultByOrigin = new Map<string, string[]>();
-  const changedByTransition = new Map<string, string[]>();
+  const changedByTransition = new Map<string, { fromDefault: boolean; readonly pkgs: string[] }>();
+  const addedMetaNames = new Set<string>();
+  for (const metaKey of acc.addedMeta.keys()) {
+    addedMetaNames.add(metaKey.slice(0, metaKey.indexOf("\0")));
+  }
+  const hasHighRiskTag = (origin: string) =>
+    origin.includes("(substitutes ") || origin.includes("(version mismatch:");
 
-  // 1. Source changes, substitutions, and non-default sources (even when version changed).
+  // 1. Source changes, substitutions, version mismatches, dropped sources, and non-default sources.
   const sourceNames = [...new Set([...acc.removedSources.keys(), ...acc.addedSources.keys()])].sort();
   for (const name of sourceNames) {
     const rem = acc.removedSources.get(name);
     const add = acc.addedSources.get(name);
-    if (!add || add.size === 0) continue;
+    const displayName = sanitizeToken(name);
+    if (!add || add.size === 0) {
+      // Flag dropped `resolved` / source lines when the package still has added version or metadata changes.
+      if (rem && rem.size > 0 && (acc.added.has(name) || addedMetaNames.has(name))) {
+        priorityCritical.add(`! ${displayName}: resolved source removed`);
+      }
+      continue;
+    }
     const newOrigins = [...add].filter((origin) => !rem?.has(origin)).sort();
     const removedOrigins = rem ? [...rem].filter((origin) => !add.has(origin)).sort() : [];
     // If another range of the same package stayed on the default registry (`rem.has("default")`),
@@ -127,26 +140,28 @@ function collectFlaggedChanges(
       (origin) => origin !== "default" && (!isRoutineLocalOrigin(origin) || oldOrigins.length > 0),
     );
     if (newNonDefault.length === 0) continue;
-    const displayName = sanitizeToken(name);
-    const hasSubstitution = newNonDefault.some((origin) => origin.includes("(substitutes "));
+    const isHighRisk = newNonDefault.some(hasHighRiskTag);
     if (oldOrigins.length > 0) {
       const transition = `${sanitizeToken(oldOrigins.join(", "))} -> ${sanitizeToken(newNonDefault.join(", "))}`;
-      if (hasSubstitution) {
+      if (isHighRisk) {
         priorityCritical.add(`! ${displayName}: source changed (${transition})`);
       } else {
+        const fromDefault = oldOrigins.includes("default");
         let bucket = changedByTransition.get(transition);
         if (!bucket) {
-          bucket = [];
+          bucket = { fromDefault, pkgs: [] };
           changedByTransition.set(transition, bucket);
+        } else if (fromDefault) {
+          bucket.fromDefault = true;
         }
-        bucket.push(displayName);
+        bucket.pkgs.push(displayName);
       }
       continue;
     }
-    const substitutions = newNonDefault.filter((origin) => origin.includes("(substitutes "));
-    const plainOrigins = newNonDefault.filter((origin) => !origin.includes("(substitutes "));
-    if (substitutions.length > 0) {
-      priorityCritical.add(`! ${displayName}: non-default source (${sanitizeToken(substitutions.join(", "))})`);
+    const highRiskOrigins = newNonDefault.filter(hasHighRiskTag);
+    const plainOrigins = newNonDefault.filter((origin) => !hasHighRiskTag(origin));
+    if (highRiskOrigins.length > 0) {
+      priorityCritical.add(`! ${displayName}: non-default source (${sanitizeToken(highRiskOrigins.join(", "))})`);
     }
     if (plainOrigins.length === 1) {
       const originKey = plainOrigins[0]!;
@@ -161,14 +176,13 @@ function collectFlaggedChanges(
     }
   }
 
-  for (const [transition, pkgs] of [...changedByTransition.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const isFromDefault = transition.startsWith("default -> ") || transition.includes(", default -> ");
-    const targetSet = isFromDefault ? priorityCritical : standardCritical;
-    if (pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
-      const sample = pkgs.slice(0, 3).join(", ");
-      targetSet.add(`! ${pkgs.length} packages changed source (${transition}; e.g. ${sample}, ...)`);
+  for (const [transition, bucket] of [...changedByTransition.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const targetSet = bucket.fromDefault ? priorityCritical : standardCritical;
+    if (bucket.pkgs.length > MAX_INDIVIDUAL_PER_ORIGIN) {
+      const sample = bucket.pkgs.slice(0, 3).join(", ");
+      targetSet.add(`! ${bucket.pkgs.length} packages changed source (${transition}; e.g. ${sample}, ...)`);
     } else {
-      for (const pkg of pkgs) targetSet.add(`! ${pkg}: source changed (${transition})`);
+      for (const pkg of bucket.pkgs) targetSet.add(`! ${pkg}: source changed (${transition})`);
     }
   }
 

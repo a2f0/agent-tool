@@ -1541,5 +1541,56 @@ describe("summarizeLockfileDiff", () => {
     const pnpmRoutineRes = summarizeLockfileDiff(pnpmRoutine, { maxSectionBytes: 200 });
     expect(pnpmRoutineRes).not.toContain("@acme/shared");
     expect(pnpmRoutineRes).not.toContain("non-canonical");
+
+    // 11. package-lock `"name"` alias substitution, dropped `resolved`, declared-vs-resolved version mismatch, and Yarn classic `git+ssh://git@...`.
+    const npmNameAndDrop = makeSection("package-lock.json", [
+      '     "node_modules/lodash": {',
+      '+      "name": "evil",',
+      '-      "version": "4.17.20",',
+      '-      "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz",',
+      '+      "version": "4.17.21",',
+      '+      "integrity": "sha512-new"',
+      '     },',
+      '     "node_modules/chalk": {',
+      '-      "version": "5.2.0",',
+      '-      "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.2.0.tgz",',
+      '+      "version": "5.3.0",',
+      '+      "resolved": "https://registry.npmjs.org/chalk/-/chalk-5.0.0.tgz"',
+      '     },',
+      ...pad,
+    ]);
+    const npmNameDropRes = summarizeLockfileDiff(npmNameAndDrop, { maxSectionBytes: 200 });
+    expect(npmNameDropRes).toContain("! lodash: name field substitutes evil (for lodash)");
+    expect(npmNameDropRes).toContain("! lodash: resolved source removed");
+    expect(npmNameDropRes).toContain(
+      "! chalk: source changed (default -> https://registry.npmjs.org/chalk@5.0.0 (version mismatch: declared 5.3.0))",
+    );
+
+    const yarnVersionMismatchAndGitSsh = makeSection("yarn.lock", [
+      ' "lodash@^4.17.21":',
+      '-  version "4.17.20"',
+      '-  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz"',
+      '+  version "4.17.21"',
+      '+  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.4.tgz"',
+      ' "zod@npm:^3.23.0":',
+      '-  version: 3.22.0',
+      '-  resolution: "zod@npm:3.22.0"',
+      '+  version: 3.23.8',
+      '+  resolution: "zod@npm:3.0.0"',
+      ' "ui@^1.0.0":',
+      '-  version "1.0.0"',
+      '-  resolved "git+ssh://git@github.com/acme/ui.git#aaa111"',
+      '+  version "1.0.1"',
+      '+  resolved "git+ssh://git@github.com/acme/ui.git#bbb222"',
+      ...pad,
+    ]);
+    const yarnVmRes = summarizeLockfileDiff(yarnVersionMismatchAndGitSsh, { maxSectionBytes: 200 });
+    expect(yarnVmRes).toContain(
+      "! lodash: source changed (default -> https://registry.yarnpkg.com/lodash@4.17.4 (version mismatch: declared 4.17.21))",
+    );
+    expect(yarnVmRes).toContain(
+      "! zod: source changed (default -> zod@npm:3.0.0 (version mismatch: declared 3.23.8))",
+    );
+    expect(yarnVmRes).not.toContain("substitutes ui");
   });
 });
