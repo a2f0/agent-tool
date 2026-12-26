@@ -13,12 +13,14 @@ layout, or particular CI job names.
 ## Select reviewer
 
 Choose only among enabled reviewers. The user turns reviewers off for every
-repository on the machine with `review.disabled` in agent-tool's user config,
-for example while a subscription lapses. `agent-tool doctor` reports the file as
+repository on the machine with `review.disabled` (and optionally orders them
+with `review.order`) in agent-tool's user config, for example while a
+subscription lapses. `agent-tool doctor` reports the file as
 `reviewers.userConfig` (by default `~/.config/agent-tool/config.json`) and lists
-`reviewers.enabled`; `agent-tool review` refuses a disabled reviewer. Never try
-or fall back to a disabled reviewer, and change that file only when the user
-asks. When the user requests a disabled reviewer, say so and name the file.
+`reviewers.enabled`, `reviewers.order`, and active `reviewers.cooldowns`;
+`agent-tool review` refuses a disabled reviewer. Never try or fall back to a
+disabled reviewer, and change that file only when the user asks. When the user
+requests a disabled reviewer, say so and name the file.
 
 Select an independent reviewer on a different model/provider from the author
 when possible, not merely a different CLI: Hermes, OpenCode, and `agy` can share
@@ -34,7 +36,10 @@ a requested reviewer, model, or effort (`low`, `medium`, `high`, `xhigh`, or
 compatibility is uncertain.
 
 If a CLI is unavailable, out of credits, or returns an unusable review, fall
-back to another enabled independent provider and disclose the fallback. Never
+back to another enabled independent provider and disclose the fallback. Use
+`agent-tool review auto` (or `agent-tool review <primary> --fallback [r1,r2]`)
+so quota, auth, availability, and service failures automatically fall back on
+the same pinned snapshot while skipping cooling-down and self reviewers. Never
 silently convert a failed review into `CLEAN` or call an in-session review
 independent.
 
@@ -52,7 +57,7 @@ Pin the fetched base from that JSON output and invoke the reviewer directly:
 ```sh
 AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> \
 AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
-  agent-tool review <agy|claude|codex|opencode> [effort] [--model <id>]
+  agent-tool review <auto|agy|claude|codex|opencode> [effort] [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] [--ignore-cooldown]
 ```
 
 `AGENT_TOOL_REVIEW_BASE_REF` is the branch name such as `main`, never a

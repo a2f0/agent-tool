@@ -14,7 +14,7 @@ import {
   type ReviewerCooldown,
 } from "./cooldowns";
 import type { ReviewFailureReason } from "./failureReason";
-import { detectRequestedBy, type ReviewCaller } from "./ledger";
+import { detectCallers, detectRequestedBy, type ReviewCaller } from "./ledger";
 import { isReviewEffort, resolveReviewEffort } from "./reviewEffort";
 
 /** Failure reasons eligible to fall back to another reviewer on the same pinned snapshot. */
@@ -49,7 +49,7 @@ export interface SkippedCooldownCandidate {
 export interface ResolvedReviewSelection {
   readonly mode: "auto" | "explicit" | "explicit-fallback";
   readonly candidates: readonly ReviewerName[];
-  readonly skippedCoolingDown: readonly SkippedCooldownCandidate[];
+  readonly ignoreCooldown: boolean;
   readonly requestedBy: ReviewCaller | null;
 }
 
@@ -182,54 +182,54 @@ export function parseReviewArgs(argv: readonly string[]): ParsedReviewArgs {
   };
 }
 
-function splitByCooldown(
-  reviewers: readonly ReviewerName[],
-  cooldowns: Partial<Record<ReviewerName, ReviewerCooldown>>,
-): { readonly ready: ReviewerName[]; readonly skipped: SkippedCooldownCandidate[] } {
-  const ready: ReviewerName[] = [];
-  const skipped: SkippedCooldownCandidate[] = [];
-  for (const reviewer of reviewers) {
-    const cooldown = cooldowns[reviewer];
-    if (cooldown !== undefined) skipped.push({ reviewer, cooldown });
-    else ready.push(reviewer);
-  }
-  return { ready, skipped };
+/** Format the error thrown when every eligible `review auto` candidate is cooling down. */
+export function formatAllCoolingDownError(skipped: readonly SkippedCooldownCandidate[]): string {
+  const details = skipped
+    .map(({ reviewer, cooldown }) => `  - ${reviewer}: ${cooldown.reason} (until ${cooldown.until})`)
+    .join("\n");
+  return `All eligible reviewers for 'review auto' are in active cooldown:\n${details}\nPass --ignore-cooldown to try them anyway, or name a reviewer explicitly.`;
 }
 
 function resolveAutoSelection(params: {
   readonly userConfig: UserConfig;
   readonly excluded: ReadonlySet<ReviewerName>;
-  readonly callerReviewer: ReviewerName | null;
-  readonly cooldowns: Partial<Record<ReviewerName, ReviewerCooldown>>;
+  readonly callerReviewers: ReadonlySet<ReviewerName>;
+  readonly ignoreCooldown: boolean;
+  readonly env: NodeJS.ProcessEnv;
   readonly requestedBy: ReviewCaller | null;
 }): ResolvedReviewSelection {
-  const { userConfig, excluded, callerReviewer, cooldowns, requestedBy } = params;
+  const { userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy } = params;
   const enabled = orderedEnabledReviewers(userConfig);
   if (enabled.length === 0) {
     throw new Error(`No reviewers are enabled in ${userConfig.path} (review.disabled).`);
   }
-  const eligible = enabled.filter(r => !excluded.has(r) && r !== callerReviewer);
+  const eligible = enabled.filter(r => !excluded.has(r) && !callerReviewers.has(r));
   if (eligible.length === 0) {
-    if (callerReviewer !== null && enabled.includes(callerReviewer) && !excluded.has(callerReviewer)) {
+    const blockedByCaller = enabled.filter(r => callerReviewers.has(r) && !excluded.has(r));
+    if (blockedByCaller.length > 0) {
       const excludedNote = excluded.size > 0 ? `; --exclude: ${[...excluded].join(", ")}` : "";
+      const callerLabel = blockedByCaller.length === 1 ? `caller '${blockedByCaller[0]}'` : `callers '${blockedByCaller.join(", ")}'`;
       throw new Error(
-        `No enabled non-self reviewers remain for 'review auto' (caller '${callerReviewer}' is excluded for cross-provider independence${excludedNote}; enabled in ${userConfig.path}: ${enabled.join(", ")}).`,
+        `No enabled non-self reviewers remain for 'review auto' (${callerLabel} excluded for cross-provider independence${excludedNote}; enabled in ${userConfig.path}: ${enabled.join(", ")}).`,
       );
     }
     throw new Error(
       `No enabled reviewers remain for 'review auto' after --exclude (${[...excluded].join(", ")}; enabled in ${userConfig.path}: ${enabled.join(", ")}).`,
     );
   }
-  const { ready, skipped } = splitByCooldown(eligible, cooldowns);
-  if (ready.length === 0) {
-    const details = skipped
-      .map(({ reviewer, cooldown }) => `  - ${reviewer}: ${cooldown.reason} (until ${cooldown.until})`)
-      .join("\n");
-    throw new Error(
-      `All eligible reviewers for 'review auto' are in active cooldown:\n${details}\nPass --ignore-cooldown to try them anyway, or name a reviewer explicitly.`,
-    );
+  // Fail fast before taking a snapshot when every eligible candidate is already cooling down.
+  if (!ignoreCooldown) {
+    const cooldowns = activeCooldowns(loadCooldowns({ env }));
+    const skipped: SkippedCooldownCandidate[] = [];
+    for (const reviewer of eligible) {
+      const cooldown = cooldowns[reviewer];
+      if (cooldown !== undefined) skipped.push({ reviewer, cooldown });
+    }
+    if (skipped.length === eligible.length) {
+      throw new Error(formatAllCoolingDownError(skipped));
+    }
   }
-  return { mode: "auto", candidates: ready, skippedCoolingDown: skipped, requestedBy };
+  return { mode: "auto", candidates: eligible, ignoreCooldown, requestedBy };
 }
 
 /** Validate options upfront and resolve ordered review candidates before taking a snapshot. */
@@ -253,12 +253,13 @@ export function resolveReviewSelection(params: {
 
   const userConfig = loadUserConfig(env);
   const requestedBy = detectRequestedBy(env);
-  const callerReviewer = isReviewerName(requestedBy) ? requestedBy : null;
+  // Exclude every detected reviewer harness marker so nested sessions never self-review.
+  const callerReviewers = new Set<ReviewerName>(detectCallers(env).filter(isReviewerName));
   const excluded = new Set<ReviewerName>(exclude ?? []);
-  const cooldowns = params.ignoreCooldown ? {} : activeCooldowns(loadCooldowns({ env }));
+  const ignoreCooldown = params.ignoreCooldown === true;
 
   if (name === "auto") {
-    return resolveAutoSelection({ userConfig, excluded, callerReviewer, cooldowns, requestedBy });
+    return resolveAutoSelection({ userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy });
   }
   if (!isReviewerName(name)) {
     throw new Error(`Unknown harness '${name}'; choose agy, claude, codex, or opencode.`);
@@ -272,20 +273,19 @@ export function resolveReviewSelection(params: {
     throw new Error(`Invalid --model '${modelOverride}' for ${name} (${detail}).`);
   }
   if (fallback === undefined) {
-    return { mode: "explicit", candidates: [name], skippedCoolingDown: [], requestedBy };
+    return { mode: "explicit", candidates: [name], ignoreCooldown, requestedBy };
   }
   const pool =
     fallback === "auto"
-      ? orderedEnabledReviewers(userConfig).filter(r => r !== name && !excluded.has(r) && r !== callerReviewer)
+      ? orderedEnabledReviewers(userConfig).filter(r => r !== name && !excluded.has(r) && !callerReviewers.has(r))
       : fallback.map(reviewer => {
           assertReviewerEnabled(reviewer, userConfig);
           return reviewer;
         });
-  const { ready, skipped } = splitByCooldown(pool, cooldowns);
   return {
     mode: "explicit-fallback",
-    candidates: [name, ...ready],
-    skippedCoolingDown: skipped,
+    candidates: [name, ...pool],
+    ignoreCooldown,
     requestedBy,
   };
 }

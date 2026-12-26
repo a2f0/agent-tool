@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -258,4 +259,41 @@ describe("recordCooldown, activeCooldowns, and clearCooldown", () => {
     expect(clearWarnings.some((m) => m.includes("Refusing to write cooldowns inside Git repository"))).toBe(true);
     expect(JSON.parse(readFileSync(directPath, "utf8")).reviewers.claude).toBeDefined();
   });
+
+  test("recovers stale lockfiles and serializes concurrent multi-process updates without losing entries", async () => {
+    const root = tempDir();
+    const filePath = path.join(root, "cooldowns.json");
+    const lockPath = `${filePath}.lock`;
+    writeFileSync(lockPath, '{"pid":999999,"at":0}\n', { mode: 0o600 });
+    const oldTime = new Date(Date.now() - 30_000);
+    utimesSync(lockPath, oldTime, oldTime);
+
+    const warnings: string[] = [];
+    const recovered = recordCooldown("codex", "quota", { filePath, warn: (m) => warnings.push(m) });
+    expect(recovered?.reason).toBe("quota");
+    expect(warnings).toEqual([]);
+    expect(existsSync(lockPath)).toBe(false);
+
+    // Spawn concurrent writers updating distinct reviewers in the same cooldowns file.
+    const modulePath = path.join(import.meta.dir, "cooldowns.ts");
+    const spawnWriter = (reviewer: "agy" | "claude" | "opencode", reason: "quota" | "auth" | "reviewer-unavailable") =>
+      new Promise<number>((resolve, reject) => {
+        const script = `import { recordCooldown } from ${JSON.stringify(modulePath)}; const res = recordCooldown(${JSON.stringify(reviewer)}, ${JSON.stringify(reason)}, { filePath: ${JSON.stringify(filePath)} }); if (!res) process.exit(2);`;
+        const child = spawn(process.execPath, ["-e", script], { stdio: "ignore" });
+        child.once("error", reject);
+        child.once("exit", (code) => resolve(code ?? 1));
+      });
+    const codes = await Promise.all([
+      spawnWriter("agy", "auth"),
+      spawnWriter("claude", "quota"),
+      spawnWriter("opencode", "reviewer-unavailable"),
+    ]);
+    expect(codes).toEqual([0, 0, 0]);
+    const loaded = loadCooldowns({ filePath });
+    expect(Object.keys(loaded.reviewers)).toEqual(["agy", "claude", "codex", "opencode"]);
+    expect(loaded.reviewers.agy?.reason).toBe("auth");
+    expect(loaded.reviewers.claude?.reason).toBe("quota");
+    expect(loaded.reviewers.opencode?.reason).toBe("reviewer-unavailable");
+    expect(readdirSync(root)).toEqual(["cooldowns.json"]);
+  }, 30_000);
 });

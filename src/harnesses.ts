@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { writeSync } from "node:fs";
 import { type AgentToolConfig, loadConfig } from "./config";
 import { type PrContext, resolveReviewContext, run } from "./git/prContext";
-import { clearCooldown, isCooldownReason, recordCooldown } from "./review/cooldowns";
+import { activeCooldowns, clearCooldown, type CooldownMap, isCooldownReason, loadCooldowns, recordCooldown } from "./review/cooldowns";
+import type { ReviewFailureReason } from "./review/failureReason";
 import {
   FALLBACK_ELIGIBLE_REASONS,
+  formatAllCoolingDownError,
   isFallbackEligible,
   type ParsedReviewArgs,
   parseReviewArgs,
@@ -225,7 +227,7 @@ type CandidateRunResult =
   | { readonly kind: "completed"; readonly code: number; readonly outcome: ReviewOutcome; readonly output: string }
   | { readonly kind: "head-moved"; readonly output: string }
   | { readonly kind: "interrupted"; readonly code: number; readonly output: string }
-  | { readonly kind: "error"; readonly error: unknown };
+  | { readonly kind: "error"; readonly error: unknown; readonly output: string };
 
 async function executeCandidate(params: {
   readonly rootDir: string;
@@ -270,7 +272,7 @@ async function executeCandidate(params: {
     await handlePendingSignals();
     return currentReviewInterruptSignal() !== null
       ? { kind: "interrupted", code: 1, output: capturedOutput }
-      : { kind: "error", error };
+      : { kind: "error", error, output: capturedOutput };
   }
 }
 
@@ -347,13 +349,11 @@ function flushOutput(text: string): void {
   if (text.length > 0) writeSync(1, text);
 }
 
-function logSkippedCooldowns(
-  skipped: readonly SkippedCooldownCandidate[],
+function logSkippedCooldown(
+  skipped: SkippedCooldownCandidate,
   label: "reviewer" | "fallback reviewer",
 ): void {
-  for (const { reviewer, cooldown } of skipped) {
-    writeSync(2, `Skipping ${label} '${reviewer}' (cooling down due to ${cooldown.reason} until ${cooldown.until}).\n`);
-  }
+  writeSync(2, `Skipping ${label} '${skipped.reviewer}' (cooling down due to ${skipped.cooldown.reason} until ${skipped.cooldown.until}).\n`);
 }
 
 async function assertHeadStableBeforeFallback(rootDir: string, headCommit: string): Promise<"ok" | "interrupted"> {
@@ -366,6 +366,13 @@ async function assertHeadStableBeforeFallback(rootDir: string, headCommit: strin
     throw new Error("HEAD changed during review; review the new commit again.");
   }
   return "ok";
+}
+
+interface PreviousFailure {
+  readonly reviewer: ReviewerName;
+  readonly reason: ReviewFailureReason;
+  readonly code: number;
+  readonly output: string;
 }
 
 /** An explicit local base enables review without GitHub or network access. */
@@ -406,14 +413,40 @@ export async function review(
   const ledger = createReviewLedgerWriter(env);
 
   return await withPinnedReviewInput(rootDir, context, async input => {
-    if (selection.mode === "auto") logSkippedCooldowns(selection.skippedCoolingDown, "reviewer");
+    let previousFailure: PreviousFailure | null = null;
+    let liveCooldowns: CooldownMap | null = null;
+    const skippedCoolingDown: SkippedCooldownCandidate[] = [];
+
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]!;
+      const bypassCooldown = selection.ignoreCooldown || (selection.mode !== "auto" && index === 0);
+      if (!bypassCooldown) {
+        liveCooldowns ??= activeCooldowns(loadCooldowns({ env }));
+        const active = liveCooldowns[candidate.name];
+        if (active !== undefined) {
+          const entry = { reviewer: candidate.name, cooldown: active };
+          skippedCoolingDown.push(entry);
+          logSkippedCooldown(entry, selection.mode === "auto" ? "reviewer" : "fallback reviewer");
+          continue;
+        }
+      }
+      if (previousFailure !== null) {
+        if (await assertHeadStableBeforeFallback(rootDir, input.headCommit) === "interrupted") {
+          flushOutput(previousFailure.output);
+          return previousFailure.code;
+        }
+        writeSync(2, `Reviewer '${previousFailure.reviewer}' failed (${previousFailure.reason}); falling back to '${candidate.name}' on the same pinned snapshot.\n`);
+      }
+
+      liveCooldowns = null;
       const result = await runCandidateReview({
         rootDir, harness: candidate, effortArg, effortSource, modelOverride, reviewConfig,
         context, input, ledger, repoSlug, branch, prNumber, requestedBy: selection.requestedBy, env,
       });
-      if (result.kind === "error") throw result.error;
+      if (result.kind === "error") {
+        flushOutput(result.output);
+        throw result.error;
+      }
       if (result.kind === "head-moved") {
         flushOutput(result.output);
         throw new Error("HEAD changed during review; review the new commit again.");
@@ -422,24 +455,25 @@ export async function review(
         flushOutput(result.output);
         return result.code;
       }
-      if (index + 1 < candidates.length) {
-        if (await assertHeadStableBeforeFallback(rootDir, input.headCommit) === "interrupted") return result.code;
-        if (index === 0 && selection.mode === "explicit-fallback") {
-          logSkippedCooldowns(selection.skippedCoolingDown, "fallback reviewer");
-        }
-        const next = candidates[index + 1]!;
-        writeSync(2, `Reviewer '${candidate.name}' failed (${result.outcome.reason}); falling back to '${next.name}' on the same pinned snapshot.\n`);
-        continue;
-      }
-      if (index === 0 && selection.mode === "explicit-fallback" && selection.skippedCoolingDown.length > 0) {
-        const details = selection.skippedCoolingDown
+      previousFailure = {
+        reviewer: candidate.name,
+        reason: result.outcome.reason,
+        code: result.code,
+        output: result.output,
+      };
+    }
+
+    if (previousFailure !== null) {
+      if (skippedCoolingDown.length > 0) {
+        const details = skippedCoolingDown
           .map(({ reviewer, cooldown }) => `${reviewer} (${cooldown.reason} until ${cooldown.until})`)
           .join(", ");
         writeSync(2, `No fallback reviewer available; skipped due to active cooldown: ${details}. Pass --ignore-cooldown to override.\n`);
       }
-      flushOutput(result.output);
-      return result.code;
+      flushOutput(previousFailure.output);
+      return previousFailure.code;
     }
+    if (skippedCoolingDown.length > 0) throw new Error(formatAllCoolingDownError(skippedCoolingDown));
     return 1;
   });
 }

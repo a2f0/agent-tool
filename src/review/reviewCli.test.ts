@@ -767,4 +767,184 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     expect(recovered.stdout).toBe("Claude recovered\nVERDICT: CLEAN\n");
     expect(activeCooldowns(loadCooldowns({ filePath: setup.cooldownsFile })).claude).toBeUndefined();
   }, 60_000);
+
+  test("handles nested multi-marker callers, review auto fallback, dynamic cooldown re-checks, and all-failing chains", async () => {
+    const setup = createReviewFixture();
+    const userConfig = path.join(setup.root, "user-config.json");
+    writeFileSync(
+      userConfig,
+      JSON.stringify({
+        schemaVersion: 1,
+        review: { order: ["claude", "codex", "agy", "opencode"] },
+      }),
+    );
+    const baseEnv = { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig };
+
+    // 1. Nested session (CLAUDECODE + CODEX_THREAD_ID): both claude and codex are excluded for `review auto` and bare `--fallback`.
+    const nestedEnv = { ...baseEnv, CLAUDECODE: "1", CODEX_THREAD_ID: "thread-1" };
+    const { harnesses: nestedHarnesses, calls: nestedCalls } = mockHarnesses({
+      agy: () => ({
+        code: 2,
+        outcome: { status: "failed", reason: "quota" },
+        output: "agy quota\n",
+      }),
+      opencode: () => ({
+        code: 0,
+        outcome: { status: "reviewed", verdict: "CLEAN" },
+        output: "OpenCode auto fallback\nVERDICT: CLEAN\n",
+      }),
+    });
+    // `review auto` skips both claude and codex, starts at agy, and falls back to opencode on the same snapshot!
+    const autoFallbackCode = await review(setup.repo, "auto", "high", "main", undefined, {
+      env: nestedEnv,
+      harnesses: nestedHarnesses,
+    });
+    expect(autoFallbackCode).toBe(0);
+    expect(nestedCalls.map((c) => c.reviewer)).toEqual(["agy", "opencode"]);
+    expect(nestedCalls[0]!.snapshotRoot).toBe(nestedCalls[1]!.snapshotRoot);
+
+    // If only nested callers (claude, codex) remain enabled, `review auto` fails fast naming both callers.
+    rmSync(setup.cooldownsFile, { force: true });
+    await expect(
+      review(setup.repo, "auto", "high", "main", undefined, {
+        exclude: ["agy", "opencode"],
+        env: nestedEnv,
+        harnesses: nestedHarnesses,
+      }),
+    ).rejects.toThrow("callers 'claude, codex' excluded for cross-provider independence");
+
+    // 2. Bare `--fallback` excludes caller(s) too (primary agy fails -> skips nested callers claude & codex -> falls back to opencode).
+    rmSync(setup.cooldownsFile, { force: true });
+    const { harnesses: bareFallbackHarnesses, calls: bareCalls } = mockHarnesses({
+      agy: () => ({
+        code: 2,
+        outcome: { status: "failed", reason: "service-error" },
+        output: "agy 503\n",
+      }),
+      opencode: () => ({
+        code: 0,
+        outcome: { status: "reviewed", verdict: "CLEAN" },
+        output: "VERDICT: CLEAN\n",
+      }),
+    });
+    expect(
+      await review(setup.repo, "agy", "high", "main", undefined, {
+        fallback: "auto",
+        env: nestedEnv,
+        harnesses: bareFallbackHarnesses,
+      }),
+    ).toBe(0);
+    expect(bareCalls.map((c) => c.reviewer)).toEqual(["agy", "opencode"]);
+
+    // 3. Dynamic cooldown re-check: agy cools down WHILE primary claude runs, so fallback skips agy and picks opencode;
+    // conversely, a cooldown that expires before primary finishes does NOT block fallback.
+    rmSync(setup.cooldownsFile, { force: true });
+    const { harnesses: dynamicHarnesses, calls: dynamicCalls } = mockHarnesses({
+      claude: () => ({
+        code: 2,
+        outcome: { status: "failed", reason: "quota" },
+        output: "claude quota\n",
+        after: () => {
+          // Concurrent process puts agy on cooldown while claude was running.
+          recordCooldown("agy", "auth", { filePath: setup.cooldownsFile });
+        },
+      }),
+      opencode: () => ({
+        code: 0,
+        outcome: { status: "reviewed", verdict: "CLEAN" },
+        output: "VERDICT: CLEAN\n",
+      }),
+    });
+    expect(
+      await review(setup.repo, "claude", "high", "main", undefined, {
+        fallback: ["agy", "opencode"],
+        env: baseEnv,
+        harnesses: dynamicHarnesses,
+      }),
+    ).toBe(0);
+    expect(dynamicCalls.map((c) => c.reviewer)).toEqual(["claude", "opencode"]);
+
+    // Conversely, a fallback cooldown that expires while the primary runs is NOT skipped on fallback.
+    rmSync(setup.cooldownsFile, { force: true });
+    recordCooldown("agy", "reviewer-unavailable", { filePath: setup.cooldownsFile, ttlMs: 40 });
+    const { harnesses: expiringHarnesses, calls: expiringCalls } = mockHarnesses({
+      claude: () => {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+        return {
+          code: 2,
+          outcome: { status: "failed", reason: "quota" },
+          output: "claude quota\n",
+        };
+      },
+      agy: () => ({
+        code: 0,
+        outcome: { status: "reviewed", verdict: "CLEAN" },
+        output: "VERDICT: CLEAN\n",
+      }),
+    });
+    expect(
+      await review(setup.repo, "claude", "high", "main", undefined, {
+        fallback: ["agy", "opencode"],
+        env: baseEnv,
+        harnesses: expiringHarnesses,
+      }),
+    ).toBe(0);
+    expect(expiringCalls.map((c) => c.reviewer)).toEqual(["claude", "agy"]);
+
+    // 4. CLI end-to-end: explicit --fallback when all fallbacks are cooling down prints clear notice;
+    // when every candidate fails, exits with last candidate's exit code and flushes only its stdout.
+    rmSync(setup.cooldownsFile, { force: true });
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      "#!/bin/sh\ncat > /dev/null\nprintf 'Credit balance too low\\n'\nexit 2\n",
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(setup.bin, "opencode"),
+      "#!/bin/sh\ncat > /dev/null\nprintf 'HTTP 401 unauthorized\\n'\nexit 7\n",
+      { mode: 0o755 },
+    );
+    recordCooldown("opencode", "auth", { filePath: setup.cooldownsFile });
+    const noFallbackAvail = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "opencode", "--base", "main"],
+      { cwd: setup.repo, env: baseEnv, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(noFallbackAvail.status).toBe(2);
+    expect(noFallbackAvail.stdout).toBe("Credit balance too low\n");
+    expect(noFallbackAvail.stderr).toContain("Skipping fallback reviewer 'opencode' (cooling down due to auth");
+    expect(noFallbackAvail.stderr).toContain("No fallback reviewer available; skipped due to active cooldown: opencode");
+    expect(noFallbackAvail.stderr).toContain("--ignore-cooldown");
+
+    const allFailed = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "opencode", "--ignore-cooldown", "--base", "main"],
+      { cwd: setup.repo, env: baseEnv, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(allFailed.status).toBe(7);
+    // Stdout holds only the final failing candidate's text (opencode), not claude's.
+    expect(allFailed.stdout).toBe("HTTP 401 unauthorized\n");
+    expect(parseReceipts(allFailed.stderr).map((r) => `${r.reviewer}:${r.reason}`)).toEqual([
+      "claude:quota",
+      "opencode:auth",
+    ]);
+
+    // 5. Plain `review <name>` does not pre-load cooldowns: a malformed file warns at most once (on clearCooldown), not twice.
+    writeFileSync(setup.cooldownsFile, "{broken json");
+    writeFileSync(
+      path.join(setup.bin, "opencode"),
+      `#!/bin/sh\ncat > /dev/null\nprintf 'OK review\\nVERDICT: CLEAN\\n'\n`,
+      { mode: 0o755 },
+    );
+    const plainExplicit = spawnSync(
+      process.execPath,
+      [cli, "review", "opencode", "--base", "main"],
+      { cwd: setup.repo, env: baseEnv, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(plainExplicit.status).toBe(0);
+    expect(plainExplicit.stdout).toBe("OK review\nVERDICT: CLEAN\n");
+    const warningCount = (plainExplicit.stderr.match(/agent-tool review cooldowns warning:/g) ?? []).length;
+    expect(warningCount).toBe(1);
+    expect(readFileSync(setup.cooldownsFile, "utf8")).toBe("{broken json");
+  }, 60_000);
 });

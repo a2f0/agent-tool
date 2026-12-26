@@ -9,11 +9,11 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
 
 import { readRegularFile } from "../system/files";
 import { isReviewerName, REVIEWERS, type ReviewerName } from "../userConfig";
+import { agentToolStateDir } from "./ledger";
 import { isRecord } from "./modelMetadata";
 import { findGitCheckoutDirs } from "./telemetryConfig";
 
@@ -35,6 +35,9 @@ export const DEFAULT_COOLDOWN_MS: Readonly<Record<CooldownReason, number>> = {
 };
 
 const MAX_COOLDOWNS_BYTES = 64 * 1024;
+const LOCK_RETRY_COUNT = 25;
+const LOCK_RETRY_WAIT_MS = 10;
+const STALE_LOCK_MS = 10_000;
 const ALLOWED_TOP_KEYS = new Set(["schemaVersion", "reviewers"]);
 const ALLOWED_ENTRY_KEYS = new Set(["reason", "recordedAt", "until"]);
 
@@ -77,13 +80,7 @@ export function isCooldownReason(value: unknown): value is CooldownReason {
  */
 export function cooldownsPath(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AGENT_TOOL_COOLDOWNS_FILE?.trim();
-  if (override) return path.resolve(override);
-  const xdg = env.XDG_STATE_HOME;
-  const base =
-    xdg && path.isAbsolute(xdg)
-      ? xdg
-      : path.join(env.HOME || homedir(), ".local", "state");
-  return path.join(base, "agent-tool", "cooldowns.json");
+  return override ? path.resolve(override) : path.join(agentToolStateDir(env), "cooldowns.json");
 }
 
 function emptyStore(): CooldownStore {
@@ -218,21 +215,27 @@ function readCooldownStore(filePath: string): ReadCooldownResult {
   }
 }
 
-function writeCooldownStore(filePath: string, store: CooldownStore): void {
-  const repo = enclosingGitRepo(filePath);
-  if (repo !== null) {
-    throw new Error(`Refusing to write cooldowns inside Git repository '${repo}'.`);
-  }
-  // Refuse a symbolic link or non-regular file at the target before touching anything.
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function assertWritableRegularTarget(targetPath: string): void {
   try {
-    const existing = lstatSync(filePath);
+    const existing = lstatSync(targetPath);
     if (!existing.isFile()) {
-      throw new Error(`Refusing to overwrite non-regular cooldown file '${filePath}'.`);
+      throw new Error(`Refusing to overwrite non-regular cooldown file '${targetPath}'.`);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+}
 
+function prepareCooldownTarget(filePath: string): string {
+  const repo = enclosingGitRepo(filePath);
+  if (repo !== null) {
+    throw new Error(`Refusing to write cooldowns inside Git repository '${repo}'.`);
+  }
+  assertWritableRegularTarget(filePath);
   const parentDir = path.dirname(filePath);
   mkdirSync(parentDir, { recursive: true, mode: 0o700 });
   const realParent = realpathSync(parentDir);
@@ -241,15 +244,49 @@ function writeCooldownStore(filePath: string, store: CooldownStore): void {
     throw new Error(`Refusing to write cooldowns inside Git repository '${realRepo}'.`);
   }
   const realTarget = path.join(realParent, path.basename(filePath));
-  try {
-    const existing = lstatSync(realTarget);
-    if (!existing.isFile()) {
-      throw new Error(`Refusing to overwrite non-regular cooldown file '${realTarget}'.`);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  assertWritableRegularTarget(realTarget);
+  return realTarget;
+}
 
+function withCooldownLock<T>(realTarget: string, work: () => T): T {
+  const lockPath = `${realTarget}.lock`;
+  let acquired = false;
+  for (let attempt = 0; attempt <= LOCK_RETRY_COUNT; attempt += 1) {
+    try {
+      writeFileSync(lockPath, `${JSON.stringify({ pid: process.pid, at: Date.now() })}\n`, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      acquired = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        const stats = lstatSync(lockPath);
+        if (stats.isFile() && Date.now() - stats.mtimeMs > STALE_LOCK_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (attempt < LOCK_RETRY_COUNT) sleepSync(LOCK_RETRY_WAIT_MS);
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Timed out waiting for cooldown file lock '${lockPath}'.`);
+  }
+  try {
+    return work();
+  } finally {
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {}
+  }
+}
+
+function writeCooldownAtomic(realTarget: string, store: CooldownStore): void {
+  assertWritableRegularTarget(realTarget);
   const temp = `${realTarget}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, `${JSON.stringify(store, null, 2)}\n`, {
@@ -294,9 +331,9 @@ export function activeCooldowns(
 }
 
 /**
- * Record a reviewer cooldown atomically with mode `0o600`, pruning expired
- * entries. Refuses to write inside any Git repository and degrades safely with
- * a stderr warning on filesystem errors.
+ * Record a reviewer cooldown atomically with mode `0o600` under a lockfile,
+ * pruning expired entries. Refuses to write inside any Git repository and
+ * degrades safely with a stderr warning on filesystem errors.
  */
 export function recordCooldown(
   reviewer: ReviewerName,
@@ -312,35 +349,32 @@ export function recordCooldown(
     return null;
   }
 
-  const repo = enclosingGitRepo(filePath);
-  if (repo !== null) {
-    warn(`Refusing to write cooldowns inside Git repository '${repo}'.`);
-    return null;
-  }
-
-  const existing = readCooldownStore(filePath);
-  const baseStore = existing.status === "loaded" ? existing.store : emptyStore();
-  if (existing.status === "invalid") warn(existing.error);
-
-  const entry: ReviewerCooldown = {
-    reason,
-    recordedAt: new Date(nowMs).toISOString(),
-    until: new Date(nowMs + ttlMs).toISOString(),
-  };
-  const nextReviewers: Record<string, ReviewerCooldown> = {
-    ...activeCooldowns(baseStore, nowMs),
-    [reviewer]: entry,
-  };
-  const ordered: Record<string, ReviewerCooldown> = {};
-  for (const name of REVIEWERS) {
-    if (nextReviewers[name] !== undefined) ordered[name] = nextReviewers[name]!;
-  }
   try {
-    writeCooldownStore(filePath, {
-      schemaVersion: COOLDOWNS_SCHEMA_VERSION,
-      reviewers: ordered as CooldownMap,
+    const realTarget = prepareCooldownTarget(filePath);
+    return withCooldownLock(realTarget, () => {
+      const existing = readCooldownStore(realTarget);
+      const baseStore = existing.status === "loaded" ? existing.store : emptyStore();
+      if (existing.status === "invalid") warn(existing.error);
+
+      const entry: ReviewerCooldown = {
+        reason,
+        recordedAt: new Date(nowMs).toISOString(),
+        until: new Date(nowMs + ttlMs).toISOString(),
+      };
+      const merged: Record<string, ReviewerCooldown> = {
+        ...activeCooldowns(baseStore, nowMs),
+        [reviewer]: entry,
+      };
+      const ordered: Record<string, ReviewerCooldown> = {};
+      for (const name of REVIEWERS) {
+        if (merged[name] !== undefined) ordered[name] = merged[name]!;
+      }
+      writeCooldownAtomic(realTarget, {
+        schemaVersion: COOLDOWNS_SCHEMA_VERSION,
+        reviewers: ordered as CooldownMap,
+      });
+      return entry;
     });
-    return entry;
   } catch (error) {
     warn(error instanceof Error ? error.message : String(error));
     return null;
@@ -348,9 +382,10 @@ export function recordCooldown(
 }
 
 /**
- * Clear a reviewer's cooldown entry after a successful review. No-ops cleanly
- * when the file is absent or the reviewer has no recorded cooldown, refuses to
- * write inside a Git repository, and degrades safely on corrupt/unwritable files.
+ * Clear a reviewer's cooldown entry after a successful review under a lockfile.
+ * No-ops cleanly when the file is absent or the reviewer has no recorded
+ * cooldown, refuses to write inside a Git repository, and degrades safely on
+ * corrupt/unwritable files.
  */
 export function clearCooldown(
   reviewer: ReviewerName,
@@ -360,34 +395,38 @@ export function clearCooldown(
   const warn = options.warn ?? defaultWarn;
   const nowMs = options.now ?? Date.now();
 
-  const existing = readCooldownStore(filePath);
-  if (existing.status === "missing") return false;
-  if (existing.status === "invalid") {
-    warn(existing.error);
+  const initial = readCooldownStore(filePath);
+  if (initial.status === "missing") return false;
+  if (initial.status === "invalid") {
+    warn(initial.error);
     return false;
   }
-  if (existing.store.reviewers[reviewer] === undefined) return false;
+  if (initial.store.reviewers[reviewer] === undefined) return false;
 
-  const repo = enclosingGitRepo(filePath);
-  if (repo !== null) {
-    warn(`Refusing to write cooldowns inside Git repository '${repo}'.`);
-    return false;
-  }
-
-  const nextReviewers: Record<string, ReviewerCooldown> = {};
-  for (const name of REVIEWERS) {
-    if (name === reviewer) continue;
-    const entry = existing.store.reviewers[name];
-    if (entry !== undefined && Date.parse(entry.until) > nowMs) {
-      nextReviewers[name] = entry;
-    }
-  }
   try {
-    writeCooldownStore(filePath, {
-      schemaVersion: COOLDOWNS_SCHEMA_VERSION,
-      reviewers: nextReviewers as CooldownMap,
+    const realTarget = prepareCooldownTarget(filePath);
+    return withCooldownLock(realTarget, () => {
+      const fresh = readCooldownStore(realTarget);
+      if (fresh.status === "missing") return false;
+      if (fresh.status === "invalid") {
+        warn(fresh.error);
+        return false;
+      }
+      if (fresh.store.reviewers[reviewer] === undefined) return false;
+      const nextReviewers: Record<string, ReviewerCooldown> = {};
+      for (const name of REVIEWERS) {
+        if (name === reviewer) continue;
+        const entry = fresh.store.reviewers[name];
+        if (entry !== undefined && Date.parse(entry.until) > nowMs) {
+          nextReviewers[name] = entry;
+        }
+      }
+      writeCooldownAtomic(realTarget, {
+        schemaVersion: COOLDOWNS_SCHEMA_VERSION,
+        reviewers: nextReviewers as CooldownMap,
+      });
+      return true;
     });
-    return true;
   } catch (error) {
     warn(error instanceof Error ? error.message : String(error));
     return false;

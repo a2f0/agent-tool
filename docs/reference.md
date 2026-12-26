@@ -216,8 +216,9 @@ coordinate that work.
 
 `review auto` selects candidates from `review.order` followed by remaining
 enabled reviewers in canonical order (`agy`, `claude`, `codex`, `opencode`),
-never including `review.disabled`, `--exclude` entries, or the caller's own
-harness (`detectRequestedBy()`) so reviews stay cross-provider independent.
+never including `review.disabled`, `--exclude` entries, or any detected caller
+harness (`detectCallers()`, including nested sessions where multiple harness
+markers are set) so reviews stay cross-provider independent.
 `review <primary> --fallback [r1,r2]` always attempts `<primary>` first and
 falls back to explicit `r1,r2` (validated and checked against `review.disabled`
 upfront) or, with bare `--fallback`, the remaining ordered enabled non-self
@@ -226,18 +227,20 @@ model IDs are harness-specific.
 
 All fallback attempts run inside a single pinned review snapshot (`baseCommit`,
 `headCommit`, diff, instructions, generated-file list, and read-only tree),
-checking that `HEAD` has not moved before each fallback as well as after.
+re-checking active cooldowns and that `HEAD` has not moved before each fallback
+as well as after.
 Fallback triggers only on `quota`, `auth`, `reviewer-unavailable`, and
-`service-error`, never on `interrupted`, `head-moved`, `invalid-request`,
-`context-limit`, `output-limit`, `degenerate-output`, or `reviewer-exit`. Each
-attempted reviewer records its own `started`/`finished` ledger events and
-stderr `review-receipt`, while stdout carries only the final reviewer's text.
+`service-error`, never on `timeout`, `interrupted`, `head-moved`,
+`invalid-request`, `context-limit`, `output-limit`, `degenerate-output`,
+`reviewer-exit`, or `internal`. Each attempted reviewer records its own
+`started`/`finished` ledger events and stderr `review-receipt`, while stdout
+carries only the final reviewer's text.
 
 Machine-local cooldowns live in
 `${AGENT_TOOL_COOLDOWNS_FILE:-${XDG_STATE_HOME:-~/.local/state}/agent-tool/cooldowns.json}`
 (relative `AGENT_TOOL_COOLDOWNS_FILE` paths resolve against the invoking
-directory; written atomically with mode `0600` and never inside a Git
-repository). Finishing with `quota` (30m), `auth` (15m), or
+directory; updated under a lockfile and written atomically with mode `0600`,
+never inside a Git repository). Finishing with `quota` (30m), `auth` (15m), or
 `reviewer-unavailable` (5m) records a cooldown; finishing with `status:
 "reviewed"` clears it. `review auto` and `--fallback` skip cooling-down
 candidates unless `--ignore-cooldown` is passed (explicitly named primary
