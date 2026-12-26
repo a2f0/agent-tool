@@ -145,6 +145,48 @@ function classifyUrlOrigin(
         return `${parsed.protocol}//${host}/${segments[0]}/${segments[1]}`;
       }
     }
+    if (host === "npm.pkg.github.com" && parsed.pathname.startsWith("/download/")) {
+      const parts = parsed.pathname.slice("/download/".length).split("/").filter((s) => s.length > 0);
+      if (parts.length >= 2) {
+        try {
+          const first = decodeURIComponent(parts[0]!);
+          const urlPkg =
+            first.startsWith("@") && !first.includes("/") && parts.length >= 3
+              ? `${first}/${decodeURIComponent(parts[1]!)}`
+              : first;
+          if (expectedEntryName) {
+            const expectedLeaf = expectedPackageLeaf(expectedEntryName);
+            if (urlPkg !== expectedLeaf) {
+              return `${parsed.protocol}//${host}/download/${urlPkg} (substitutes ${expectedLeaf})`;
+            }
+          }
+          return `${parsed.protocol}//${host}`;
+        } catch {
+          return `${parsed.protocol}//${host}${parsed.pathname}`;
+        }
+      }
+    }
+    if (host === "npm.jsr.io" && parsed.pathname.startsWith("/~/")) {
+      const parts = parsed.pathname.slice("/~/".length).split("/").filter((s) => s.length > 0);
+      if (parts.length >= 3) {
+        try {
+          const pkgPart = decodeURIComponent(parts[1]!);
+          const urlPkg =
+            pkgPart.startsWith("@") && !pkgPart.includes("/") && parts.length >= 4
+              ? `${pkgPart}/${decodeURIComponent(parts[2]!)}`
+              : pkgPart;
+          if (expectedEntryName) {
+            const expectedLeaf = expectedPackageLeaf(expectedEntryName);
+            if (urlPkg !== expectedLeaf) {
+              return `${parsed.protocol}//${host}/${urlPkg} (substitutes ${expectedLeaf})`;
+            }
+          }
+          return `${parsed.protocol}//${host}`;
+        } catch {
+          return `${parsed.protocol}//${host}${parsed.pathname}`;
+        }
+      }
+    }
     const dashSep = parsed.pathname.indexOf("/-/");
     if (dashSep > 1) {
       let rawPkgPath: string;
@@ -326,16 +368,29 @@ function isSingleCompleteBunTuple(afterOpenBracket: string): boolean {
   return /^\s*,?\s*$/.test(afterOpenBracket.slice(closeIndex + 1));
 }
 
-interface BunDirectiveBlock {
-  readonly name: string;
-  readonly indent: number;
-  readonly closer: "]" | "}";
+type BunSection =
+  | { readonly status: "other" }
+  | { readonly status: "packages" }
+  | {
+      readonly status: "directive";
+      readonly name: string;
+      readonly indent: number;
+      readonly closer: "]" | "}";
+    };
+
+interface BunSectionTransition {
+  readonly next: BunSection;
+  readonly openedDirective: boolean;
+  readonly enteredSection: boolean;
 }
 
-function resolveBunContextFromBlob(
+const BUN_OTHER_SECTION: BunSection = { status: "other" };
+const BUN_PACKAGES_SECTION: BunSection = { status: "packages" };
+
+function resolveBunSectionFromBlob(
   headLines: readonly string[],
   newStartLine: number,
-): { readonly block: BunDirectiveBlock | null; readonly inPackages: boolean } {
+): BunSection {
   let sawBlockClose = false;
   let sawTopClose = false;
   for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
@@ -345,44 +400,62 @@ function resolveBunContextFromBlob(
       if (open) {
         const closer: "]" | "}" = open[3] === "[" ? "]" : "}";
         if (!open[4]!.includes(closer)) {
-          return { block: { name: open[2]!, indent: open[1]!.length, closer }, inPackages: false };
+          return { status: "directive", name: open[2]!, indent: open[1]!.length, closer };
         }
       }
     }
     if (/^\s{0,4}"packages":\s*\{\s*$/.test(line)) {
-      return { block: null, inPackages: !sawTopClose };
+      return sawTopClose ? BUN_OTHER_SECTION : BUN_PACKAGES_SECTION;
     }
-    if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(line)) return { block: null, inPackages: false };
+    if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(line)) return BUN_OTHER_SECTION;
     if (/^  \},?\s*$/.test(line)) {
       sawTopClose = true;
       sawBlockClose = true;
-    } else if (/^\s{0,4}[\]}],?\s*$/.test(line)) {
+    } else if (/^\s{0,4}[\]}],?\s*$/.test(line) || /^\s*],?$/.test(line)) {
       sawBlockClose = true;
     }
   }
-  return { block: null, inPackages: false };
+  return BUN_OTHER_SECTION;
 }
 
-function updateBunBlock(
-  current: BunDirectiveBlock | null,
-  body: string,
-): { readonly next: BunDirectiveBlock | null; readonly opened: boolean } {
+function transitionBunSection(current: BunSection, body: string): BunSectionTransition {
+  if (/^\s{0,4}"packages":\s*\{\s*$/.test(body)) {
+    return { next: BUN_PACKAGES_SECTION, openedDirective: false, enteredSection: true };
+  }
+  if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(body)) {
+    return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: true };
+  }
+  if (current.status === "packages") {
+    if (/^  \},?\s*$/.test(body)) {
+      return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: false };
+    }
+    return { next: current, openedDirective: false, enteredSection: false };
+  }
+  if (current.status === "directive") {
+    const trimmed = body.trim();
+    const leadSpaces = body.length - body.trimStart().length;
+    const closesBlock =
+      (leadSpaces <= current.indent && trimmed.startsWith(current.closer)) ||
+      (current.closer === "]" && /^],?$/.test(trimmed));
+    return {
+      next: closesBlock ? BUN_OTHER_SECTION : current,
+      openedDirective: false,
+      enteredSection: false,
+    };
+  }
   const open = BUN_DIRECTIVE_BLOCK_OPENER.exec(body);
   if (open) {
     const closer: "]" | "}" = open[3] === "[" ? "]" : "}";
     const closedInline = open[4]!.includes(closer);
     return {
-      next: closedInline ? null : { name: open[2]!, indent: open[1]!.length, closer },
-      opened: true,
+      next: closedInline
+        ? BUN_OTHER_SECTION
+        : { status: "directive", name: open[2]!, indent: open[1]!.length, closer },
+      openedDirective: true,
+      enteredSection: false,
     };
   }
-  if (current !== null) {
-    const leadSpaces = body.length - body.trimStart().length;
-    if (leadSpaces <= current.indent && body.trimStart().startsWith(current.closer)) {
-      return { next: null, opened: false };
-    }
-  }
-  return { next: current, opened: false };
+  return { next: BUN_OTHER_SECTION, openedDirective: false, enteredSection: false };
 }
 
 function parseBunLockHunks(
@@ -391,48 +464,50 @@ function parseBunLockHunks(
   headLines: readonly string[] | null,
 ): void {
   const entryPattern = /^\s*"([^"]+)":\s*(\[\s*"([^"]+)"(.*))$/;
-  let oldBlock: BunDirectiveBlock | null = null;
-  let newBlock: BunDirectiveBlock | null = null;
-  let inPackages = false;
+  let oldSection: BunSection = BUN_OTHER_SECTION;
+  let newSection: BunSection = BUN_OTHER_SECTION;
   for (const line of hunkLines) {
     const hunkMatch = HUNK_HEADER.exec(line);
     if (hunkMatch) {
       const resolved = headLines
-        ? resolveBunContextFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
-        : { block: null, inPackages: false };
-      oldBlock = resolved.block;
-      newBlock = resolved.block;
-      inPackages = resolved.inPackages;
+        ? resolveBunSectionFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
+        : BUN_OTHER_SECTION;
+      oldSection = resolved;
+      newSection = resolved;
       continue;
     }
     const prefix = line[0];
     if (prefix !== " " && prefix !== "-" && prefix !== "+") continue;
     const body = line.slice(1).replace(/\r$/, "");
-    if (/^\s{0,4}"packages":\s*\{\s*$/.test(body)) {
-      inPackages = true;
-      continue;
-    }
-    if (/^\s{0,4}"workspaces":\s*\{\s*$/.test(body) || /^  \},?\s*$/.test(body)) {
-      inPackages = false;
-    }
-    const oldUpd = prefix !== "+" ? updateBunBlock(oldBlock, body) : { next: oldBlock, opened: false };
-    const newUpd = prefix !== "-" ? updateBunBlock(newBlock, body) : { next: newBlock, opened: false };
-    const prevBlock = prefix === "-" ? oldBlock : newBlock;
-    oldBlock = oldUpd.next;
-    newBlock = newUpd.next;
+    const oldUpd =
+      prefix !== "+"
+        ? transitionBunSection(oldSection, body)
+        : { next: oldSection, openedDirective: false, enteredSection: false };
+    const newUpd =
+      prefix !== "-"
+        ? transitionBunSection(newSection, body)
+        : { next: newSection, openedDirective: false, enteredSection: false };
+    const prevSection = prefix === "-" ? oldSection : newSection;
+    const nextSection = prefix === "-" ? oldUpd.next : newUpd.next;
+    oldSection = oldUpd.next;
+    newSection = newUpd.next;
     if (prefix === " ") continue;
-    if (oldUpd.opened || newUpd.opened) {
+    if (oldUpd.enteredSection || newUpd.enteredSection) continue;
+    if (oldUpd.openedDirective || newUpd.openedDirective) {
       recordDirective(acc, prefix, body);
       continue;
     }
-    if (prevBlock !== null) {
-      if (!BENIGN_DELIMITER_LINE.test(body)) recordDirective(acc, prefix, body, prevBlock.name);
+    if (prevSection.status === "directive") {
+      if (!BENIGN_DELIMITER_LINE.test(body)) recordDirective(acc, prefix, body, prevSection.name);
       continue;
     }
     const match = entryPattern.exec(body);
     if (!match) {
       // Flag multi-line package openers (`"lodash": [`) or any non-canonical line inside `"packages"`.
-      if (/^\s*"[^"]+":\s*\[/.test(body) || (inPackages && !BENIGN_DELIMITER_LINE.test(body) && !/^\s*\/\//.test(body))) {
+      if (
+        /^\s*"[^"]+":\s*\[/.test(body) ||
+        (nextSection.status === "packages" && !BENIGN_DELIMITER_LINE.test(body) && !/^\s*\/\//.test(body))
+      ) {
         acc.flaggedRaw.add(`! non-canonical bun.lock entry (${prefix}): ${sanitizeToken(body)}`);
       } else {
         recordUnhandledLine(acc, prefix, body);
@@ -445,6 +520,7 @@ function parseBunLockHunks(
       continue;
     }
     const key = match[1]!;
+    const leafKey = scopedLeafName(key);
     const spec = match[3]!;
     const rest = match[4]!.trim();
     const regMatch = /^,\s*"([^"]*)"/.exec(rest);
@@ -460,7 +536,7 @@ function parseBunLockHunks(
       const resolvedName = spec.slice(0, specAt);
       const version = spec.slice(specAt + 1);
       rawSpecVersion = version;
-      const matchesKey = scopedLeafName(key) === resolvedName;
+      const matchesKey = leafKey === resolvedName;
       substituted = !matchesKey;
       displayVersion = matchesKey ? version : spec;
     }
@@ -468,8 +544,8 @@ function parseBunLockHunks(
     if (rest.length > 0) recordMeta(metaTarget, key, displayVersion, rest);
     const baseOrigin =
       registryUrl.length > 0
-        ? classifySourceOrigin(registryUrl, "bun.lock", key)
-        : classifySourceOrigin(rawSpecVersion, "bun.lock", key) ?? "default";
+        ? classifySourceOrigin(registryUrl, "bun.lock", leafKey)
+        : classifySourceOrigin(rawSpecVersion, "bun.lock", leafKey) ?? "default";
     const finalOrigin = substituted
       ? baseOrigin && baseOrigin !== "default"
         ? `${baseOrigin} / ${spec} (substitutes ${key})`
@@ -852,6 +928,17 @@ function extractPnpmResolutionSource(body: string): { readonly source?: string; 
   return {};
 }
 
+const PNPM_BENIGN_TOP_SCALAR = /^(?:lockfileVersion|pnpmfileChecksum):\s*\S/;
+
+function matchPnpmTopLevelSection(line: string): string | null {
+  const match = /^(?:([A-Za-z][A-Za-z0-9_-]*)|'([^']+)'|"([^"]+)"):\s*(?:#.*)?$/.exec(line);
+  return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+}
+
+function isPnpmColumnZeroStatement(line: string): boolean {
+  return /^\S/.test(line) && !line.startsWith("#") && !/^(?:---|\.\.\.)\s*$/.test(line);
+}
+
 function resolvePnpmContextFromBlob(
   headLines: readonly string[],
   newStartLine: number,
@@ -876,9 +963,8 @@ function resolvePnpmContextFromBlob(
     if (pkgLine === null && /^  \S/.test(line) && line.trimEnd().endsWith(":")) {
       pkgLine = line;
     }
-    const topMatch = /^([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (topMatch) {
-      const section = topMatch[1]!;
+    const section = matchPnpmTopLevelSection(line);
+    if (section !== null) {
       if ((section === "packages" || section === "snapshots") && pkgLine !== null) {
         const parsed = parsePnpmHeaderKey(pkgLine, true);
         return {
@@ -894,6 +980,9 @@ function resolvePnpmContextFromBlob(
             ? topDepKey
             : null;
       return { section, pkg: null, depKey };
+    }
+    if (isPnpmColumnZeroStatement(line)) {
+      return { section: null, pkg: null, depKey: null };
     }
   }
   return { section: null, pkg: null, depKey: null };
@@ -961,20 +1050,34 @@ function parsePnpmLockHunks(
     const prefix = line[0];
     if (prefix !== " " && prefix !== "-" && prefix !== "+") continue;
     const body = line.slice(1).replace(/\r$/, "");
-    const topMatch = /^([A-Za-z0-9_-]+):\s*$/.exec(body);
-    if (topMatch) {
-      const sec = topMatch[1]!;
+    const topSection = matchPnpmTopLevelSection(body);
+    if (topSection !== null) {
       if (prefix !== "+") {
-        oldSection = sec;
+        oldSection = topSection;
         oldPkg = null;
       }
       if (prefix !== "-") {
-        newSection = sec;
+        newSection = topSection;
         newPkg = null;
         newDepKey = null;
       }
       if ((prefix === "-" || prefix === "+") && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
         recordDirective(acc, prefix, body);
+      }
+      continue;
+    }
+    if (isPnpmColumnZeroStatement(body)) {
+      if (prefix !== "+") {
+        oldSection = null;
+        oldPkg = null;
+      }
+      if (prefix !== "-") {
+        newSection = null;
+        newPkg = null;
+        newDepKey = null;
+      }
+      if ((prefix === "-" || prefix === "+") && !PNPM_BENIGN_TOP_SCALAR.test(body)) {
+        acc.flaggedRaw.add(`! non-canonical pnpm top-level line (${prefix}): ${sanitizeToken(body)}`);
       }
       continue;
     }

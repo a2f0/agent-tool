@@ -314,29 +314,44 @@ function summarizeSection(
     hunkLines,
     headLines,
   );
-  // Critical source/integrity alerts and bounded secondary alerts (<=32 lines) are always preserved;
-  // `maxListedChanges` bounds regular added/updated/removed entries cleanly.
-  const allAlerts = [...critical, ...secondary];
+  const criticalCap =
+    maxListedChanges <= 20
+      ? maxListedChanges
+      : Math.max(20, Math.floor(maxListedChanges * 0.5));
+  const shownCritical = critical.slice(0, criticalCap);
+  const omittedCritical = critical.length - shownCritical.length;
+  const shownAlerts = [
+    ...shownCritical,
+    ...(omittedCritical > 0
+      ? [
+          `! ... (${omittedCritical} more critical source/integrity alert${omittedCritical === 1 ? "" : "s"} omitted)`,
+        ]
+      : []),
+    ...secondary,
+  ];
+  const allAlertsCount = critical.length + secondary.length;
   const regularChanges = [...added, ...updated, ...removed];
-  const totalCount = allAlerts.length + regularChanges.length;
+  const totalCount = allAlertsCount + regularChanges.length;
   const summaryLines = [
     ...headerLines,
     `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; full lockfile is readable in the immutable snapshot).`,
   ];
   if (totalCount === 0) {
     summaryLines.push(
-      "# Resolved package changes: none parsed from hunk lines (formatting or non-resolution metadata changes only; inspect the lockfile in the snapshot if needed).",
+      unparsedLineCount > 0
+        ? "# Resolved package changes: none parsed from hunk lines (see unparsed changed lines below; inspect the lockfile in the snapshot)."
+        : "# Resolved package changes: none parsed from hunk lines (formatting or non-resolution metadata changes only; inspect the lockfile in the snapshot if needed).",
     );
   } else {
     const counts = [
-      ...(allAlerts.length > 0 ? [`${allAlerts.length} source/integrity/flagged`] : []),
+      ...(allAlertsCount > 0 ? [`${allAlertsCount} source/integrity/flagged`] : []),
       `${added.length} added`,
       `${removed.length} removed`,
       `${updated.length} updated`,
     ].join(", ");
     summaryLines.push(`# Resolved package changes (${totalCount} total: ${counts}):`);
-    const remainingBudget = Math.max(0, maxListedChanges - allAlerts.length);
-    const listed = [...allAlerts, ...regularChanges.slice(0, remainingBudget)];
+    const remainingBudget = Math.max(0, maxListedChanges - shownAlerts.length);
+    const listed = [...shownAlerts, ...regularChanges.slice(0, remainingBudget)];
     for (const entry of listed) summaryLines.push(`#   ${entry}`);
     const omitted = regularChanges.length - Math.min(regularChanges.length, remainingBudget);
     if (omitted > 0) {

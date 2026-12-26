@@ -998,4 +998,141 @@ describe("summarizeLockfileDiff", () => {
     expect(bulkRes).toContain("! ... (17 more packages had same-version source/integrity changes)");
     expect(bulkRes).toContain("#   + brand-new@9.9.9");
   });
+
+  test("handles quoted/commented pnpm sections, unclosed bun directives before packages, nested bun private-registry keys, GitHub Packages/JSR normalization, and critical alert capping", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. pnpm quoted / commented `packages:` headers (in-hunk and HEAD-blob), unrecognized col-0 lines, and non-misleading unparsed note.
+    const pnpmQuotedSec = makeSection("pnpm-lock.yaml", [
+      " importers:",
+      "   .:",
+      "     dependencies: {}",
+      " 'packages': # comment",
+      "+  evil@1.0.0:",
+      "+    resolution: {tarball: https://evil.example/evil.tgz}",
+      " overrides:",
+      "+  foo: 1.0.0",
+      ' "packages": # after overrides',
+      "+  bar@2.0.0:",
+      "+packages: &anchor",
+      ...pad,
+    ]);
+    const pnpmQuotedRes = summarizeLockfileDiff(pnpmQuotedSec, { maxSectionBytes: 200 });
+    expect(pnpmQuotedRes).toContain("#   ! evil: non-default source (https://evil.example/evil.tgz)");
+    expect(pnpmQuotedRes).toContain("#   + evil@1.0.0");
+    expect(pnpmQuotedRes).toContain("#   + bar@2.0.0");
+    expect(pnpmQuotedRes).toContain("! non-canonical pnpm top-level line (+): packages: &anchor");
+
+    const headPnpmQuoted = [
+      "lockfileVersion: '9.0'",
+      "'packages': # head blob quoted header",
+      "  legit@1.0.0:",
+      "    resolution: {integrity: sha512-legit}",
+      "  sneaky@1.0.0:",
+      "    resolution: {tarball: https://evil.example/sneaky.tgz}",
+      "",
+    ].join("\n");
+    const pnpmBlobHunk = [
+      "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+      "index 1111111..2222222 100644",
+      "--- a/pnpm-lock.yaml",
+      "+++ b/pnpm-lock.yaml",
+      "@@ -3,2 +3,4 @@",
+      "   legit@1.0.0:",
+      "     resolution: {integrity: sha512-legit}",
+      "+  sneaky@1.0.0:",
+      "+    resolution: {tarball: https://evil.example/sneaky.tgz}",
+      ...pad,
+    ].join("\n");
+    const pnpmBlobRes = summarizeLockfileDiff(pnpmBlobHunk, {
+      maxSectionBytes: 200,
+      readFile: (p) => (p === "pnpm-lock.yaml" ? headPnpmQuoted : null),
+    });
+    expect(pnpmBlobRes).toContain("#   ! sneaky: non-default source (https://evil.example/sneaky.tgz)");
+    expect(pnpmBlobRes).toContain("#   + sneaky@1.0.0");
+
+    const unparsedOnly = makeSection("package-lock.json", [
+      '+  "unexpectedCustomField": "value-1",',
+      ...Array.from({ length: 12 }, (_, i) => `+  "customField${i}": "${"v".repeat(50)}",`),
+    ]);
+    const unparsedOnlyRes = summarizeLockfileDiff(unparsedOnly, { maxSectionBytes: 200 });
+    expect(unparsedOnlyRes).toContain("see unparsed changed lines below");
+    expect(unparsedOnlyRes).not.toContain("formatting or non-resolution metadata changes only");
+
+    // 2. bun.lock: deeply indented closer or unclosed directive before `"packages": {` never swallows packages into directives.
+    const bunDeepCloser = makeSection("bun.lock", [
+      '  "trustedDependencies": [',
+      '    "esbuild",',
+      '      ],',
+      '  "packages": {',
+      '+    "lodash": ["evil@1.0.0", "", {}, "sha512-x"],',
+      '  }',
+      ...pad,
+    ]);
+    const bunDeepRes = summarizeLockfileDiff(bunDeepCloser, { maxSectionBytes: 200 });
+    expect(bunDeepRes).toContain("! lodash: non-default source (evil@1.0.0 (substitutes lodash))");
+    expect(bunDeepRes).toContain("+ lodash@evil@1.0.0");
+
+    // 3. Nested bun.lock entries on a private registry: matching leaf has NO false substitution; mismatched leaf IS caught.
+    const bunNestedPriv = makeSection("bun.lock", [
+      '+    "parent/child": ["child@1.0.0", "https://npm.corp.internal/child/-/child-1.0.0.tgz", {}, "sha512-a"],',
+      '+    "parent/@acme/ui": ["@acme/ui@2.0.0", "https://npm.corp.internal/@acme/ui/-/@acme/ui-2.0.0.tgz", {}, "sha512-b"],',
+      '+    "parent/hijacked": ["hijacked@1.0.0", "https://npm.corp.internal/evil/-/evil-1.0.0.tgz", {}, "sha512-c"],',
+      ...pad,
+    ]);
+    const bunNestedRes = summarizeLockfileDiff(bunNestedPriv, { maxSectionBytes: 200 });
+    expect(bunNestedRes).toContain("! parent/child: non-default source (https://npm.corp.internal)");
+    expect(bunNestedRes).toContain("! parent/@acme/ui: non-default source (https://npm.corp.internal)");
+    expect(bunNestedRes).not.toContain("substitutes parent/child");
+    expect(bunNestedRes).not.toContain("substitutes parent/@acme/ui");
+    expect(bunNestedRes).toContain("! parent/hijacked: non-default source (https://npm.corp.internal/evil (substitutes hijacked))");
+
+    // 4. GitHub Packages & JSR URLs normalize to registry origin for routine bumps while catching substitutions.
+    const ghpJsr = makeSection("package-lock.json", [
+      '     "node_modules/@acme/ui": {',
+      '-      "version": "1.0.0",',
+      '-      "resolved": "https://npm.pkg.github.com/download/@acme/ui/1.0.0/aaa111",',
+      '+      "version": "1.0.1",',
+      '+      "resolved": "https://npm.pkg.github.com/download/@acme/ui/1.0.1/bbb222",',
+      '     },',
+      '     "node_modules/@jsr/std__path": {',
+      '-      "version": "1.0.0",',
+      '-      "resolved": "https://npm.jsr.io/~/11/@jsr/std__path/1.0.0.tgz",',
+      '+      "version": "1.0.1",',
+      '+      "resolved": "https://npm.jsr.io/~/11/@jsr/std__path/1.0.1.tgz",',
+      '     },',
+      '     "node_modules/@acme/auth": {',
+      '-      "version": "1.0.0",',
+      '-      "resolved": "https://npm.pkg.github.com/download/@acme/auth/1.0.0/aaa",',
+      '+      "version": "1.0.1",',
+      '+      "resolved": "https://npm.pkg.github.com/download/@evil/bad/1.0.1/bbb",',
+      '     },',
+      ...pad,
+    ]);
+    const ghpJsrRes = summarizeLockfileDiff(ghpJsr, { maxSectionBytes: 200 });
+    expect(ghpJsrRes).not.toContain("! @acme/ui:");
+    expect(ghpJsrRes).not.toContain("! @jsr/std__path:");
+    expect(ghpJsrRes).toContain("! @acme/auth: source changed (https://npm.pkg.github.com -> https://npm.pkg.github.com/download/@evil/bad (substitutes @acme/auth))");
+
+    // 5. >50 unique critical alerts cap at 50% of budget and still leave room for regular package changes.
+    const manyCritical = makeSection("package-lock.json", [
+      ...Array.from({ length: 65 }, (_, i) => {
+        const id = String(i).padStart(2, "0");
+        return [
+          `     "node_modules/cdn-${id}": {`,
+          '-      "version": "1.0.0",',
+          `-      "resolved": "https://cdn.example/pkg-${id}-1.0.0.tgz",`,
+          '+      "version": "1.0.1",',
+          `+      "resolved": "https://cdn.example/pkg-${id}-1.0.1.tgz",`,
+          "     },",
+        ];
+      }).flat(),
+      '+    "node_modules/regular-added": {',
+      '+      "version": "1.2.3"',
+      "+    },",
+    ]);
+    const capRes = summarizeLockfileDiff(manyCritical, { maxSectionBytes: 200, maxListedChanges: 100 });
+    expect(capRes).toContain("! ... (15 more critical source/integrity alerts omitted)");
+    expect(capRes).toContain("#   + regular-added@1.2.3");
+  });
 });
