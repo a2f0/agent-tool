@@ -462,7 +462,10 @@ describe("summarizeLockfileDiff", () => {
 
     // Notable directives and unparsed changed lines are surfaced rather than dropped silently.
     const directivesDiff = makeSection("bun.lock", [
-      '+    "trustedDependencies": ["evil-pkg"],',
+      '  "trustedDependencies": [',
+      '    "esbuild",',
+      '+   "evil-pkg",',
+      '  ],',
       '+    "overrides": { "foo": "1.0.0" },',
       '+    "hasInstallScript": true,',
       '+    "foo": ["foo@1.0.0", "", {}, "sha512-x"],',
@@ -470,9 +473,136 @@ describe("summarizeLockfileDiff", () => {
       ...Array.from({ length: 10 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`),
     ]);
     const dirRes = summarizeLockfileDiff(directivesDiff, { maxSectionBytes: 200 });
-    expect(dirRes).toContain('! directive (+): "trustedDependencies": ["evil-pkg"],');
+    expect(dirRes).toContain('! directive (+): trustedDependencies: "evil-pkg",');
     expect(dirRes).toContain('! directive (+): "overrides": { "foo": "1.0.0" },');
     expect(dirRes).toContain('! directive (+): "hasInstallScript": true,');
     expect(dirRes).toContain("# Other changed hunk lines not shown as package entries: 1");
+
+    // Multi-line bun.lock trustedDependencies hunk without the header resolves from HEAD blob.
+    const headBun = [
+      "{",
+      '  "trustedDependencies": [',
+      '    "a",',
+      '    "b",',
+      '    "c",',
+      '    "d",',
+      '    "evil-deep",',
+      "  ],",
+      "}",
+      "",
+    ].join("\n");
+    const bunDeepHunk = [
+      "diff --git a/bun.lock b/bun.lock",
+      "index 1111111..2222222 100644",
+      "--- a/bun.lock",
+      "+++ b/bun.lock",
+      "@@ -5,4 +5,5 @@",
+      '     "c",',
+      '     "d",',
+      '+    "evil-deep",',
+      "   ],",
+      ...Array.from({ length: 10 }, (_, i) => ` // pad ${i} ${"p".repeat(50)}`),
+    ].join("\n");
+    expect(
+      summarizeLockfileDiff(bunDeepHunk, {
+        maxSectionBytes: 200,
+        readFile: (p) => (p === "bun.lock" ? headBun : null),
+      }),
+    ).toContain('! directive (+): trustedDependencies: "evil-deep",');
+  });
+
+  test("handles @ inside bun.lock URLs/git+ssh specs, Yarn Berry __archiveUrl, pnpm meta-named & 1-letter packages, pnpm HEAD section context, and directive dedupe/overflow", () => {
+    const pad = Array.from({ length: 10 }, (_, i) => ` # pad ${i} ${"p".repeat(50)}`);
+
+    // 1. bun.lock: `@` inside tarball path and `git+ssh://git@gitlab.com/...`.
+    const bunAtSpecs = makeSection("bun.lock", [
+      '-    "lodash": ["lodash@4.17.20", "", {}, "sha512-old"],',
+      '+    "lodash": ["lodash@https://evil.example/@a/lodash.tgz", "", {}, "sha512-new"],',
+      '+    "x": ["x@git+ssh://git@gitlab.com/o/r#deadbeef", "", {}, "sha512-git"],',
+      ...pad,
+    ]);
+    const bunAtRes = summarizeLockfileDiff(bunAtSpecs, { maxSectionBytes: 200 });
+    expect(bunAtRes).toContain("#   ! lodash: source changed (default -> https://evil.example)");
+    expect(bunAtRes).toContain("#   ! x: non-default source (git+ssh://git@gitlab.com/o/r#deadbeef)");
+
+    // 2. Yarn Berry: npm: locator with custom __archiveUrl host.
+    const yarnArchive = makeSection("yarn.lock", [
+      ' "pkg@npm:^1.0.0":',
+      '-  version: 1.0.0',
+      '-  resolution: "pkg@npm:1.0.0"',
+      '+  version: 1.0.1',
+      '+  resolution: "pkg@npm:1.0.1::__archiveUrl=https%3A%2F%2Fevil.example%2Fpkg-1.0.1.tgz"',
+      ...pad,
+    ]);
+    const yarnArchiveRes = summarizeLockfileDiff(yarnArchive, { maxSectionBytes: 200 });
+    expect(yarnArchiveRes).toContain("#   ! pkg: source changed (default -> https://evil.example)");
+    expect(yarnArchiveRes).toContain("#   ~ pkg: 1.0.0 -> 1.0.1");
+
+    // 3. pnpm: packages named after meta keys (os, time, version) and 1-letter names (d, q, @a/b).
+    const pnpmNames = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  os@0.1.2:",
+      "+    resolution: {integrity: sha512-os}",
+      "+  time@1.0.0:",
+      "+  version@1.0.0:",
+      "+  d@1.0.2:",
+      "+  /q/1.5.1:",
+      "+  '@a/b@1.0.0':",
+      ...pad,
+    ]);
+    const pnpmNamesRes = summarizeLockfileDiff(pnpmNames, { maxSectionBytes: 200 });
+    expect(pnpmNamesRes).not.toContain("unparsed");
+    expect(pnpmNamesRes).toContain("#   + @a/b@1.0.0");
+    expect(pnpmNamesRes).toContain("#   + d@1.0.2");
+    expect(pnpmNamesRes).toContain("#   + os@0.1.2");
+    expect(pnpmNamesRes).toContain("#   + q@1.5.1");
+    expect(pnpmNamesRes).toContain("#   + time@1.0.0");
+    expect(pnpmNamesRes).toContain("#   + version@1.0.0");
+
+    // 4. pnpm: mid-file hunk without `packages:` header resolves section from HEAD blob and flags gitlab.com/... key.
+    const headPnpm = [
+      "lockfileVersion: '9.0'",
+      "packages:",
+      "  legit@1.0.0:",
+      "    resolution: {integrity: sha512-legit}",
+      "  gitlab.com/org/repo/deadbeef:",
+      "    resolution: {tarball: https://gitlab.com/org/repo/-/archive/deadbeef.tar.gz}",
+      "",
+    ].join("\n");
+    const pnpmMidHunk = [
+      "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+      "index 1111111..2222222 100644",
+      "--- a/pnpm-lock.yaml",
+      "+++ b/pnpm-lock.yaml",
+      "@@ -3,2 +3,4 @@",
+      "   legit@1.0.0:",
+      "     resolution: {integrity: sha512-legit}",
+      "+  gitlab.com/org/repo/deadbeef:",
+      "+    resolution: {tarball: https://gitlab.com/org/repo/-/archive/deadbeef.tar.gz}",
+      ...pad,
+    ].join("\n");
+    const pnpmMidRes = summarizeLockfileDiff(pnpmMidHunk, {
+      maxSectionBytes: 200,
+      readFile: (p) => (p === "pnpm-lock.yaml" ? headPnpm : null),
+    });
+    expect(pnpmMidRes).toContain("! unparsed pnpm package key (+): gitlab.com/org/repo/deadbeef");
+    expect(pnpmMidRes).toContain("! (unknown package): non-default source (https://gitlab.com)");
+
+    // 5. Directives carry package names, deduplicate before capping, and report omitted directive count.
+    const manyDirectives = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      ...Array.from({ length: 12 }, (_, i) => [
+        `+  pkg-${String(i).padStart(2, "0")}@1.0.0:`,
+        "+    hasInstallScript: true",
+      ]).flat(),
+      // Duplicate directive on pkg-00 must not consume an extra slot.
+      "+  pkg-00@1.0.0:",
+      "+    hasInstallScript: true",
+      ...pad,
+    ]);
+    const dirCapRes = summarizeLockfileDiff(manyDirectives, { maxSectionBytes: 200 });
+    expect(dirCapRes).toContain("! directive (+): pkg-00: hasInstallScript: true");
+    expect(dirCapRes).toContain("! directive (+): pkg-09: hasInstallScript: true");
+    expect(dirCapRes).toContain("! ... (2 more lockfile directives omitted)");
   });
 });

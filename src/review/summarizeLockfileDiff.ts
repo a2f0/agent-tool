@@ -5,6 +5,7 @@ import {
   LOCKFILE_BASENAMES,
   type LockfileAccumulator,
   type LockfileKind,
+  MAX_NOTABLE_DIRECTIVES,
   parseLockfileHunks,
   sanitizeToken,
 } from "./lockfileParsers";
@@ -124,8 +125,18 @@ function collectFlaggedChanges(
   }
 
   for (const rawFlag of [...acc.flaggedRaw].sort()) flagged.add(rawFlag);
-  for (const directive of acc.notableDirectives) flagged.add(directive);
-  return [...flagged].sort();
+  const sortedDirectives = [...acc.notableDirectives].sort();
+  for (const directive of sortedDirectives.slice(0, MAX_NOTABLE_DIRECTIVES)) {
+    flagged.add(directive);
+  }
+  const result = [...flagged].sort();
+  const omittedDirectives = sortedDirectives.length - MAX_NOTABLE_DIRECTIVES;
+  if (omittedDirectives > 0) {
+    result.push(
+      `! ... (${omittedDirectives} more lockfile directive${omittedDirectives === 1 ? "" : "s"} omitted)`,
+    );
+  }
+  return result;
 }
 
 function parseLockfileChanges(
@@ -141,7 +152,7 @@ function parseLockfileChanges(
     removedSources: new Map(),
     addedSources: new Map(),
     flaggedRaw: new Set(),
-    notableDirectives: [],
+    notableDirectives: new Set(),
     unparsedLineCount: 0,
   };
   parseLockfileHunks(kind, hunkLines, acc, headLines);
@@ -210,11 +221,7 @@ function summarizeSection(
   const lockfileBytes = Buffer.byteLength([...headerLines, ...hunkLines].join("\n"), "utf8");
   if (lockfileBytes <= maxSectionBytes) return null;
 
-  const needsBlobContext =
-    detected.kind === "yarn.lock" ||
-    detected.kind === "package-lock.json" ||
-    detected.kind === "Cargo.lock";
-  const headText = needsBlobContext && readFile ? readFile(detected.filePath) : null;
+  const headText = readFile ? readFile(detected.filePath) : null;
   const headLines = headText !== null ? headText.split("\n") : null;
 
   const { flagged, added, updated, removed, unparsedLineCount } = parseLockfileChanges(

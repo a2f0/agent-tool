@@ -24,13 +24,14 @@ export interface LockfileAccumulator {
   readonly removedSources: Map<string, Set<string>>;
   readonly addedSources: Map<string, Set<string>>;
   readonly flaggedRaw: Set<string>;
-  readonly notableDirectives: string[];
+  /** Deduplicated security-sensitive directive alerts (capped at display time with omitted count). */
+  readonly notableDirectives: Set<string>;
   unparsedLineCount: number;
 }
 
 export const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+export const MAX_NOTABLE_DIRECTIVES = 10;
 const MAX_DISPLAY_TOKEN_LENGTH = 160;
-const MAX_NOTABLE_DIRECTIVES = 10;
 const UNKNOWN_PACKAGE = "(unknown package)";
 
 const PACKAGE_LOCK_META_KEYS = new Set([
@@ -50,6 +51,9 @@ const PNPM_META_KEYS = new Set([
 
 const NOTABLE_DIRECTIVE_PATTERN =
   /(?:^\s*["']?(?:trustedDependencies|overrides|patchedDependencies|resolutions|hasInstallScript|hasBin|preinstall|postinstall|prepare)["']?\s*:|^\s*"link"\s*:\s*true\b)/;
+
+const BUN_DIRECTIVE_BLOCK_OPENER =
+  /^(\s*)"(trustedDependencies|overrides|patchedDependencies)":\s*([\[{])(.*)$/;
 
 const BENIGN_DELIMITER_LINE = /^\s*(?:[\]{},]+)?$/;
 
@@ -90,46 +94,57 @@ function recordMeta(
   addToMapSet(map, `${name}\0${version}`, detail);
 }
 
+function classifyUrlOrigin(rawUrl: string, kind: LockfileKind): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.host.toLowerCase();
+    if (
+      parsed.protocol === "https:" &&
+      (host === "registry.npmjs.org" || (kind === "yarn.lock" && host === "registry.yarnpkg.com"))
+    ) {
+      return "default";
+    }
+    return `${parsed.protocol}//${host}`;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function classifySourceOrigin(raw: string, kind: LockfileKind): string | null {
   const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").trim();
   if (cleaned.length === 0) return "default";
   if (kind === "Cargo.lock") {
-    if (
-      cleaned === "registry+https://github.com/rust-lang/crates.io-index" ||
+    return cleaned === "registry+https://github.com/rust-lang/crates.io-index" ||
       cleaned === "sparse+https://index.crates.io/"
-    ) {
-      return "default";
-    }
-    return cleaned;
+      ? "default"
+      : cleaned;
   }
   if (kind === "yarn.lock") {
-    // Yarn Berry resolution like `lodash@npm:4.17.21` or `@scope/pkg@workspace:.`.
+    // Yarn Berry locator like `lodash@npm:4.17.21` or `pkg@npm:1.0.1::__archiveUrl=https%3A%2F%2F...`.
     const at = cleaned.indexOf("@", 1);
     if (at > 0 && !cleaned.startsWith("http://") && !cleaned.startsWith("https://")) {
       const locator = cleaned.slice(at + 1);
-      if (locator.startsWith("npm:") || locator.startsWith("workspace:")) return "default";
+      if (locator.startsWith("workspace:")) return "default";
+      if (locator.startsWith("npm:")) {
+        const paramIdx = locator.indexOf("::");
+        if (paramIdx === -1) return "default";
+        const archiveMatch = /(?:^|&)__archiveUrl=([^&]+)/.exec(locator.slice(paramIdx + 2));
+        if (!archiveMatch) return "default";
+        try {
+          return classifySourceOrigin(decodeURIComponent(archiveMatch[1]!), kind) ?? archiveMatch[1]!;
+        } catch {
+          return archiveMatch[1]!;
+        }
+      }
       return locator;
     }
   }
   if (cleaned.startsWith("workspace:")) return "default";
   if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-    try {
-      const parsed = new URL(cleaned);
-      const host = parsed.host.toLowerCase();
-      if (
-        parsed.protocol === "https:" &&
-        (host === "registry.npmjs.org" || (kind === "yarn.lock" && host === "registry.yarnpkg.com"))
-      ) {
-        return "default";
-      }
-      return `${parsed.protocol}//${host}`;
-    } catch {
-      return cleaned;
-    }
+    return classifyUrlOrigin(cleaned, kind);
   }
-  if (/^(?:git\+|github:|gitlab:|bitbucket:|file:|link:|patch:|portal:|github\.com\/|codeload\.github\.com\/)/i.test(cleaned)) {
-    return cleaned;
-  }
+  // Any spec carrying a scheme or path separator (`:` or `/`) is a non-default URL/git/file/protocol source.
+  if (cleaned.includes(":") || cleaned.includes("/")) return cleaned;
   return null;
 }
 
@@ -145,12 +160,27 @@ function recordSource(
   addToMapSet(map, name, origin);
 }
 
-function recordUnhandledLine(acc: LockfileAccumulator, prefix: "-" | "+", body: string): void {
+function recordDirective(
+  acc: LockfileAccumulator,
+  prefix: "-" | "+",
+  body: string,
+  contextLabel?: string | null,
+): void {
+  const detail = sanitizeToken(body);
+  if (detail.length === 0) return;
+  const label = contextLabel ? `${sanitizeToken(contextLabel)}: ${detail}` : detail;
+  acc.notableDirectives.add(`! directive (${prefix}): ${label}`);
+}
+
+function recordUnhandledLine(
+  acc: LockfileAccumulator,
+  prefix: "-" | "+",
+  body: string,
+  contextLabel?: string | null,
+): void {
   if (BENIGN_DELIMITER_LINE.test(body)) return;
   if (NOTABLE_DIRECTIVE_PATTERN.test(body)) {
-    if (acc.notableDirectives.length < MAX_NOTABLE_DIRECTIVES) {
-      acc.notableDirectives.push(`! directive (${prefix}): ${sanitizeToken(body)}`);
-    }
+    recordDirective(acc, prefix, body, contextLabel);
     return;
   }
   acc.unparsedLineCount += 1;
@@ -174,12 +204,88 @@ function recordVersionLine(
   }
 }
 
-function parseBunLockHunks(hunkLines: readonly string[], acc: LockfileAccumulator): void {
+interface BunDirectiveBlock {
+  readonly name: string;
+  readonly indent: number;
+  readonly closer: "]" | "}";
+}
+
+function resolveBunDirectiveBlockFromBlob(
+  headLines: readonly string[],
+  newStartLine: number,
+): BunDirectiveBlock | null {
+  for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
+    const line = headLines[i]!.replace(/\r$/, "");
+    const open = BUN_DIRECTIVE_BLOCK_OPENER.exec(line);
+    if (open) {
+      const closer: "]" | "}" = open[3] === "[" ? "]" : "}";
+      if (open[4]!.includes(closer)) return null;
+      return { name: open[2]!, indent: open[1]!.length, closer };
+    }
+    if (/^\s{0,4}[\]}],?\s*$/.test(line) || /^\s{0,4}"(?:packages|workspaces)":\s*\{/.test(line)) {
+      return null;
+    }
+  }
+  return null;
+}
+
+function updateBunBlock(
+  current: BunDirectiveBlock | null,
+  body: string,
+): { readonly next: BunDirectiveBlock | null; readonly opened: boolean } {
+  const open = BUN_DIRECTIVE_BLOCK_OPENER.exec(body);
+  if (open) {
+    const closer: "]" | "}" = open[3] === "[" ? "]" : "}";
+    const closedInline = open[4]!.includes(closer);
+    return {
+      next: closedInline ? null : { name: open[2]!, indent: open[1]!.length, closer },
+      opened: true,
+    };
+  }
+  if (current !== null) {
+    const leadSpaces = body.length - body.trimStart().length;
+    if (leadSpaces <= current.indent && body.trimStart().startsWith(current.closer)) {
+      return { next: null, opened: false };
+    }
+  }
+  return { next: current, opened: false };
+}
+
+function parseBunLockHunks(
+  hunkLines: readonly string[],
+  acc: LockfileAccumulator,
+  headLines: readonly string[] | null,
+): void {
   const entryPattern = /^\s*"([^"]+)":\s*\[\s*"([^"]+)"(.*)$/;
+  let oldBlock: BunDirectiveBlock | null = null;
+  let newBlock: BunDirectiveBlock | null = null;
   for (const line of hunkLines) {
+    const hunkMatch = HUNK_HEADER.exec(line);
+    if (hunkMatch) {
+      const resolved = headLines
+        ? resolveBunDirectiveBlockFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
+        : null;
+      oldBlock = resolved;
+      newBlock = resolved;
+      continue;
+    }
     const prefix = line[0];
-    if (prefix !== "-" && prefix !== "+") continue;
+    if (prefix !== " " && prefix !== "-" && prefix !== "+") continue;
     const body = line.slice(1).replace(/\r$/, "");
+    const oldUpd = prefix !== "+" ? updateBunBlock(oldBlock, body) : { next: oldBlock, opened: false };
+    const newUpd = prefix !== "-" ? updateBunBlock(newBlock, body) : { next: newBlock, opened: false };
+    const prevBlock = prefix === "-" ? oldBlock : newBlock;
+    oldBlock = oldUpd.next;
+    newBlock = newUpd.next;
+    if (prefix === " ") continue;
+    if (oldUpd.opened || newUpd.opened) {
+      recordDirective(acc, prefix, body);
+      continue;
+    }
+    if (prevBlock !== null) {
+      if (!BENIGN_DELIMITER_LINE.test(body)) recordDirective(acc, prefix, body, prevBlock.name);
+      continue;
+    }
     const match = entryPattern.exec(body);
     if (!match) {
       recordUnhandledLine(acc, prefix, body);
@@ -187,19 +293,19 @@ function parseBunLockHunks(hunkLines: readonly string[], acc: LockfileAccumulato
     }
     const key = match[1]!;
     const spec = match[2]!;
-    // Retain the full remainder after `"spec"` (including inline deps + trailing hash) without truncating.
     const rest = match[3]!.trim();
     const regMatch = /^,\s*"([^"]*)"/.exec(rest);
     const registryUrl = regMatch ? regMatch[1]! : "";
-    const lastAt = spec.lastIndexOf("@");
+    // Split on the first `@` after index 0 so scoped names (`@scope/pkg@spec`) and URLs with `@` (`https://host/@a/pkg.tgz`, `git+ssh://git@host/...`) keep their full spec intact.
+    const specAt = spec.indexOf("@", 1);
     const target = prefix === "-" ? acc.removed : acc.added;
     const metaTarget = prefix === "-" ? acc.removedMeta : acc.addedMeta;
     const sourceTarget = prefix === "-" ? acc.removedSources : acc.addedSources;
     let displayVersion = spec;
     let rawSpecVersion = spec;
-    if (lastAt > 0) {
-      const resolvedName = spec.slice(0, lastAt);
-      const version = spec.slice(lastAt + 1);
+    if (specAt > 0) {
+      const resolvedName = spec.slice(0, specAt);
+      const version = spec.slice(specAt + 1);
       rawSpecVersion = version;
       displayVersion = key === resolvedName || key.endsWith(`/${resolvedName}`) ? version : spec;
     }
@@ -210,11 +316,7 @@ function parseBunLockHunks(hunkLines: readonly string[], acc: LockfileAccumulato
         ? classifySourceOrigin(registryUrl, "bun.lock")
         : classifySourceOrigin(rawSpecVersion, "bun.lock") ?? "default";
     if (sourceOrigin !== null) addToMapSet(sourceTarget, sanitizeToken(key), sourceOrigin);
-    if (NOTABLE_DIRECTIVE_PATTERN.test(body)) {
-      if (acc.notableDirectives.length < MAX_NOTABLE_DIRECTIVES) {
-        acc.notableDirectives.push(`! directive (${prefix}): ${sanitizeToken(body)}`);
-      }
-    }
+    if (NOTABLE_DIRECTIVE_PATTERN.test(body)) recordDirective(acc, prefix, body, key);
   }
 }
 
@@ -267,7 +369,7 @@ function parseBlockLockfileHunks(
         newVer = null;
       }
       if ((prefix === "-" || prefix === "+") && header === null && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
-        recordUnhandledLine(acc, prefix, body);
+        recordDirective(acc, prefix, body);
       }
       continue;
     }
@@ -279,17 +381,17 @@ function parseBlockLockfileHunks(
       continue;
     }
     if (prefix === "-" || prefix === "+") {
+      const activePkg = prefix === "-" ? oldPkg : newPkg;
+      const activeVer = prefix === "-" ? oldVer : newVer;
       const meta = spec.matchMeta(body);
       if (meta !== null) {
-        const activePkg = prefix === "-" ? oldPkg : newPkg;
-        const activeVer = prefix === "-" ? oldVer : newVer;
         recordMeta(prefix === "-" ? acc.removedMeta : acc.addedMeta, activePkg, activeVer, meta.detail);
         if (meta.source !== undefined) {
           recordSource(prefix === "-" ? acc.removedSources : acc.addedSources, activePkg, meta.source, spec.kind);
         }
         continue;
       }
-      recordUnhandledLine(acc, prefix, body);
+      recordUnhandledLine(acc, prefix, body, activePkg);
     }
   }
 }
@@ -326,7 +428,6 @@ const PACKAGE_LOCK_SPEC: BlockLockfileSpec = {
         const key = pm[1]!;
         if (key === "" || key === "packages") return { pkg: null, ver: null };
         if (PACKAGE_LOCK_META_KEYS.has(key)) {
-          // Skipped nested block (e.g. "dependencies"); discard any version seen inside it.
           ver = null;
           continue;
         }
@@ -474,19 +575,19 @@ function parsePnpmHeaderKey(body: string, inPackageSection: boolean): PnpmKeyPar
   const isScoped = key.startsWith("@");
   const scopeSlash = isScoped ? key.indexOf("/") : -1;
   if (isScoped && scopeSlash <= 1) return { kind: "unparsed", rawKey: unquoted };
-  const searchFrom = isScoped ? scopeSlash + 1 : 1;
-  const atIndex = key.indexOf("@", searchFrom);
+  const minSep = isScoped ? scopeSlash + 2 : 1;
+  const atIndex = key.indexOf("@", minSep);
   let name = "";
   let rawSpec = "";
-  if (atIndex > searchFrom) {
+  if (atIndex >= minSep) {
     name = key.slice(0, atIndex);
     rawSpec = key.slice(atIndex + 1);
     if (!isScoped && !hadLeadingSlash && name.includes("/")) {
       return inPackageSection ? { kind: "unparsed", rawKey: unquoted } : { kind: "ignore" };
     }
   } else if (hadLeadingSlash) {
-    const slashIndex = key.indexOf("/", searchFrom);
-    if (slashIndex > searchFrom) {
+    const slashIndex = key.indexOf("/", minSep);
+    if (slashIndex >= minSep) {
       name = key.slice(0, slashIndex);
       rawSpec = key.slice(slashIndex + 1);
     } else {
@@ -498,7 +599,6 @@ function parsePnpmHeaderKey(body: string, inPackageSection: boolean): PnpmKeyPar
     return { kind: "ignore" };
   }
 
-  if (PNPM_META_KEYS.has(name)) return { kind: "ignore" };
   const version = stripTrailingPeerSuffix(rawSpec).trim();
   if (name.length === 0 || version.length === 0 || version.startsWith("{")) {
     return { kind: "unparsed", rawKey: unquoted };
@@ -517,18 +617,52 @@ function extractPnpmResolutionSource(body: string): string | undefined {
   return undefined;
 }
 
-function parsePnpmLockHunks(hunkLines: readonly string[], acc: LockfileAccumulator): void {
+function resolvePnpmContextFromBlob(
+  headLines: readonly string[],
+  newStartLine: number,
+): { readonly section: string | null; readonly pkg: { readonly name: string; readonly version: string } | null } {
+  let pkgLine: string | null = null;
+  for (let i = Math.min(newStartLine - 2, headLines.length - 1); i >= 0; i -= 1) {
+    const line = headLines[i]!.replace(/\r$/, "");
+    if (pkgLine === null && /^  \S/.test(line) && line.trimEnd().endsWith(":")) {
+      pkgLine = line;
+    }
+    const topMatch = /^([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (topMatch) {
+      const section = topMatch[1]!;
+      if ((section === "packages" || section === "snapshots") && pkgLine !== null) {
+        const parsed = parsePnpmHeaderKey(pkgLine, true);
+        return {
+          section,
+          pkg: parsed.kind === "package" ? { name: parsed.name, version: parsed.version } : null,
+        };
+      }
+      return { section, pkg: null };
+    }
+  }
+  return { section: null, pkg: null };
+}
+
+function parsePnpmLockHunks(
+  hunkLines: readonly string[],
+  acc: LockfileAccumulator,
+  headLines: readonly string[] | null,
+): void {
   const metaPattern = /^\s{4,}(?:resolution|integrity|tarball|commit|repo|directory)\s*:/;
   let oldSection: string | null = null;
   let newSection: string | null = null;
   let oldPkg: { readonly name: string; readonly version: string } | null = null;
   let newPkg: { readonly name: string; readonly version: string } | null = null;
   for (const line of hunkLines) {
-    if (HUNK_HEADER.test(line)) {
-      oldSection = null;
-      newSection = null;
-      oldPkg = null;
-      newPkg = null;
+    const hunkMatch = HUNK_HEADER.exec(line);
+    if (hunkMatch) {
+      const resolved = headLines
+        ? resolvePnpmContextFromBlob(headLines, Number.parseInt(hunkMatch[1]!, 10))
+        : { section: null, pkg: null };
+      oldSection = resolved.section;
+      newSection = resolved.section;
+      oldPkg = resolved.pkg;
+      newPkg = resolved.pkg;
       continue;
     }
     const prefix = line[0];
@@ -546,7 +680,7 @@ function parsePnpmLockHunks(hunkLines: readonly string[], acc: LockfileAccumulat
         newPkg = null;
       }
       if ((prefix === "-" || prefix === "+") && NOTABLE_DIRECTIVE_PATTERN.test(body)) {
-        recordUnhandledLine(acc, prefix, body);
+        recordDirective(acc, prefix, body);
       }
       continue;
     }
@@ -567,7 +701,6 @@ function parsePnpmLockHunks(hunkLines: readonly string[], acc: LockfileAccumulat
       continue;
     }
     if (header.kind === "unparsed") {
-      // Reset active package on context lines too so trailing resolution lines are never misattributed.
       if (prefix !== "+") oldPkg = null;
       if (prefix !== "-") newPkg = null;
       if (prefix === "-" || prefix === "+") {
@@ -576,8 +709,8 @@ function parsePnpmLockHunks(hunkLines: readonly string[], acc: LockfileAccumulat
       continue;
     }
     if (prefix === "-" || prefix === "+") {
+      const active = prefix === "-" ? oldPkg : newPkg;
       if (metaPattern.test(body)) {
-        const active = prefix === "-" ? oldPkg : newPkg;
         recordMeta(prefix === "-" ? acc.removedMeta : acc.addedMeta, active?.name ?? null, active?.version ?? null, body.trim());
         const src = extractPnpmResolutionSource(body);
         if (src !== undefined) {
@@ -585,7 +718,7 @@ function parsePnpmLockHunks(hunkLines: readonly string[], acc: LockfileAccumulat
         }
         continue;
       }
-      recordUnhandledLine(acc, prefix, body);
+      recordUnhandledLine(acc, prefix, body, active?.name ?? null);
     }
   }
 }
@@ -596,9 +729,9 @@ export function parseLockfileHunks(
   acc: LockfileAccumulator,
   headLines: readonly string[] | null,
 ): void {
-  if (kind === "bun.lock") parseBunLockHunks(hunkLines, acc);
+  if (kind === "bun.lock") parseBunLockHunks(hunkLines, acc, headLines);
   else if (kind === "package-lock.json") parseBlockLockfileHunks(hunkLines, acc, PACKAGE_LOCK_SPEC, headLines);
-  else if (kind === "pnpm-lock.yaml") parsePnpmLockHunks(hunkLines, acc);
+  else if (kind === "pnpm-lock.yaml") parsePnpmLockHunks(hunkLines, acc, headLines);
   else if (kind === "yarn.lock") parseBlockLockfileHunks(hunkLines, acc, YARN_LOCK_SPEC, headLines);
   else parseBlockLockfileHunks(hunkLines, acc, CARGO_LOCK_SPEC, headLines);
 }
