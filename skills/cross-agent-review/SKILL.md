@@ -73,8 +73,11 @@ remote-tracking ref like `origin/main`. For a local or non-GitHub repository,
 omit those env vars and pass `--base <commit-or-ref>` instead. For follow-up
 repair rounds, pass `--since-review <prev-head>` (a strict ancestor of `HEAD`)
 to highlight changes since the last review alongside the full PR diff, and
-optionally `--context-file <file>` (regular UTF-8 file, up to 64 KiB) to attach
-bounded untrusted review context.
+optionally `--context-file <file>` (a regular, non-gitignored, non-secret UTF-8
+file inside the repository, with no symlinks along its path, up to 64 KiB; use
+an existing tracked file, or create a temporary non-ignored file just before the
+review and remove it before `pr preflight`/`pr merge`) to attach bounded
+untrusted review context.
 
 Keep `agent-tool review` direct (never wrap it in `agent-tool run`): it saves
 reviewer stderr in a private log, emits one compact JSON `review-receipt` line

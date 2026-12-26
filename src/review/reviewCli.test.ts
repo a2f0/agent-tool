@@ -1171,21 +1171,40 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
       { mode: 0o755 },
     );
 
-    // Relative --context-file resolves against invoked cwd BEFORE --repo chdir.
+    // Relative --context-file resolves against invoked cwd BEFORE --repo chdir,
+    // and must resolve to a regular, non-gitignored, non-secret, symlink-free file inside the repository.
     const callerDir = path.join(setup.root, "caller");
     mkdirSync(callerDir);
-    writeFileSync(path.join(callerDir, "notes.txt"), "Extra review context from caller\n");
-    const linkPath = path.join(callerDir, "link.txt");
-    symlinkSync(path.join(callerDir, "notes.txt"), linkPath);
+    writeFileSync(path.join(callerDir, "outside.txt"), "Out of repo secret\n");
+    writeFileSync(path.join(setup.repo, "notes.txt"), "Extra review context from caller\n");
+    symlinkSync(path.join(setup.repo, "notes.txt"), path.join(setup.repo, "link.txt"));
+    symlinkSync(callerDir, path.join(setup.repo, "escape-dir"));
+    writeFileSync(path.join(setup.repo, ".gitignore"), "ignored-notes.txt\n");
+    writeFileSync(path.join(setup.repo, "ignored-notes.txt"), "Ignored notes\n");
+    mkdirSync(path.join(setup.repo, ".secrets", "prod"), { recursive: true });
+    writeFileSync(path.join(setup.repo, ".secrets", "prod", "token"), "top-secret\n");
+    writeFileSync(path.join(setup.repo, ".env.local"), "API_KEY=secret\n");
 
-    // Symlink --context-file and invalid --since-review both fail BEFORE snapshotting or spawning.
-    const badLink = spawnSync(
-      process.execPath,
-      [cli, "--repo", setup.repo, "review", "claude", "--base", "main", "--context-file", "link.txt"],
-      { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
-    );
-    expect(badLink.status).toBe(1);
-    expect(badLink.stderr).toContain("symbolic link");
+    // Out-of-repo, symlinked, .git, gitignored, and secret --context-file paths, plus invalid --since-review,
+    // all fail BEFORE snapshotting or spawning.
+    const rejectedContextCases: readonly [string, string][] = [
+      ["outside.txt", "outside the repository root"],
+      ["../repo/link.txt", "symbolic link"],
+      ["../repo/escape-dir/outside.txt", "symbolic link"],
+      ["../repo/.git/config", "repository metadata"],
+      ["../repo/ignored-notes.txt", "gitignored file"],
+      ["../repo/.secrets/prod/token", "potential secret path"],
+      ["../repo/.env.local", "potential secret path"],
+    ];
+    for (const [contextArg, expectedError] of rejectedContextCases) {
+      const rejected = spawnSync(
+        process.execPath,
+        [cli, "--repo", setup.repo, "review", "claude", "--base", "main", "--context-file", contextArg],
+        { cwd: callerDir, env: setup.env, encoding: "utf8", timeout: 15_000 },
+      );
+      expect(rejected.status).toBe(1);
+      expect(rejected.stderr).toContain(expectedError);
+    }
 
     const badSince = spawnSync(
       process.execPath,
@@ -1197,7 +1216,7 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     expect(existsSync(spawnedMarker)).toBe(false);
     expect(readdirSync(setup.temp)).toEqual([]);
 
-    // Valid --context-file (relative to callerDir) + --since-review + commit subjects.
+    // Valid --context-file (relative to callerDir, resolving inside setup.repo) + --since-review + commit subjects.
     const ok = spawnSync(
       process.execPath,
       [
@@ -1209,7 +1228,7 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
         "--base",
         "main",
         "--context-file",
-        "notes.txt",
+        "../repo/notes.txt",
         "--since-review",
         firstHead,
       ],
