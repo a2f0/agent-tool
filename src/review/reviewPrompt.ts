@@ -78,6 +78,8 @@ const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
  */
 const SECRET_EXACT_SEGMENTS = new Set([
   ".secrets",
+  ".npmrc",
+  ".netrc",
   "id_rsa",
   "id_ed25519",
   "id_ed25519_sk",
@@ -87,7 +89,7 @@ const SECRET_EXACT_SEGMENTS = new Set([
 ]);
 
 /** Case-insensitive filename suffixes for keys/certificates refused in `--context-file`. */
-const SECRET_SUFFIXES = [".pem", ".key", ".p12", ".pfx"] as const;
+const SECRET_SUFFIXES = [".pem", ".key", ".p8", ".p12", ".pfx"] as const;
 
 const realpathNative = realpathSync.native ?? realpathSync;
 

@@ -221,10 +221,10 @@ non-gitignored, non-secret UTF-8 file of at most 64 KiB inside the repository
 canonical on-disk paths to reject paths outside the repository, symlinks
 anywhere along the path, `.git/`, secret segments such as `.secrets`, `.env*`
 — including `.env.*` templates, `.envrc`, `.env-production`, and `.env_local` —
-`*.pem`, `*.key`, `*.p12`, `*.pfx`, and standard SSH private keys, and
-`.gitignore` matches) and wraps it in its own untrusted context envelope.
-Optional
-`--since-review <commit>` validates that `<commit>` is a strict ancestor of
+`.npmrc`, `.netrc`, `*.pem`, `*.key`, `*.p8`, `*.p12`, `*.pfx`, and standard
+SSH private keys, and `.gitignore` matches) and wraps it in its own untrusted
+context envelope. Optional `--since-review <commit>` validates that `<commit>`
+is a strict ancestor of
 `HEAD` and includes the incremental diff since that commit in an untrusted
 envelope alongside the full PR diff (scoped to PR-touched paths with a note
 when base commits were merged after `<commit>`, and offloaded together when
