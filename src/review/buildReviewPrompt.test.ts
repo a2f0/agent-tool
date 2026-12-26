@@ -411,9 +411,11 @@ describe("readReviewContextFile", () => {
     expect(() => readReviewContextFile("docs-link/secrets.md", repo, env)).toThrow("symbolic link");
 
     // .git metadata rejections (case-insensitive at any depth).
-    expect(() => readReviewContextFile(".git/config", repo, env)).toThrow(".git");
-    expect(() => readReviewContextFile(".GIT/HEAD", repo, env)).toThrow(".git");
-    expect(() => readReviewContextFile("sub/.git/config", repo, env)).toThrow(".git");
+    mkdirSync(path.join(repo, "sub", ".git"), { recursive: true });
+    writeFileSync(path.join(repo, "sub", ".git", "config"), "[core]\n");
+    expect(() => readReviewContextFile(".git/config", repo, env)).toThrow("repository metadata");
+    expect(() => readReviewContextFile(".GIT/HEAD", repo, env)).toThrow("repository metadata");
+    expect(() => readReviewContextFile("sub/.git/config", repo, env)).toThrow("repository metadata");
 
     // Secret filenames/segments (case-insensitive at any depth, even when unignored).
     const secretPaths = [
@@ -432,7 +434,9 @@ describe("readReviewContextFile", () => {
       "signing/cert.pfx",
       "keys/id_rsa",
       "keys/id_ed25519",
+      "keys/id_ed25519_sk",
       "keys/id_ecdsa",
+      "keys/id_ecdsa_sk",
       "keys/id_dsa",
       "ID_ED25519",
     ];
@@ -440,7 +444,7 @@ describe("readReviewContextFile", () => {
       const full = path.join(repo, secretRel);
       mkdirSync(path.dirname(full), { recursive: true });
       writeFileSync(full, "secret-value\n");
-      expect(() => readReviewContextFile(secretRel, repo, env)).toThrow("secret");
+      expect(() => readReviewContextFile(secretRel, repo, env)).toThrow("potential secret path");
     }
 
     // Gitignore rejections: untracked ignored, ignored directory, tracked-but-ignored (--no-index), and leading-colon path.
@@ -457,23 +461,23 @@ describe("readReviewContextFile", () => {
     git("add", "-f", "forced-ignored.md");
     git("commit", "-q", "-m", "test: force-add ignored file");
 
-    expect(() => readReviewContextFile("ignored.md", repo, env)).toThrow("gitignored");
-    expect(() => readReviewContextFile("ignored-dir/notes.md", repo, env)).toThrow("gitignored");
-    expect(() => readReviewContextFile("forced-ignored.md", repo, env)).toThrow("gitignored");
-    expect(() => readReviewContextFile(":colon-ignored.md", repo, env)).toThrow("gitignored");
+    expect(() => readReviewContextFile("ignored.md", repo, env)).toThrow("gitignored file");
+    expect(() => readReviewContextFile("ignored-dir/notes.md", repo, env)).toThrow("gitignored file");
+    expect(() => readReviewContextFile("forced-ignored.md", repo, env)).toThrow("gitignored file");
+    expect(() => readReviewContextFile(":colon-ignored.md", repo, env)).toThrow("gitignored file");
 
     // On case-/Unicode-folding filesystems (such as macOS APFS), Unicode aliases
     // like U+017F (long s) open `.secrets` or `scratch.md`; canonical on-disk
     // re-validation must still refuse them as secret or gitignored.
     const foldedSecret = ".\u017fecrets/prod/token";
     if (existsSync(path.join(repo, foldedSecret))) {
-      expect(() => readReviewContextFile(foldedSecret, repo, env)).toThrow("secret");
+      expect(() => readReviewContextFile(foldedSecret, repo, env)).toThrow("potential secret path");
     } else {
       expect(() => readReviewContextFile(foldedSecret, repo, env)).toThrow("does not exist");
     }
     const foldedIgnored = "\u017fcratch.md";
     if (existsSync(path.join(repo, foldedIgnored))) {
-      expect(() => readReviewContextFile(foldedIgnored, repo, env)).toThrow("gitignored");
+      expect(() => readReviewContextFile(foldedIgnored, repo, env)).toThrow("gitignored file");
     } else {
       expect(() => readReviewContextFile(foldedIgnored, repo, env)).toThrow("does not exist");
     }

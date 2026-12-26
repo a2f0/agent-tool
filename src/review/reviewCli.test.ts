@@ -1191,10 +1191,10 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
       ["outside.txt", "outside the repository root"],
       ["../repo/link.txt", "symbolic link"],
       ["../repo/escape-dir/outside.txt", "symbolic link"],
-      ["../repo/.git/config", ".git"],
-      ["../repo/ignored-notes.txt", "gitignored"],
-      ["../repo/.secrets/prod/token", "secret"],
-      ["../repo/.env.local", "secret"],
+      ["../repo/.git/config", "repository metadata"],
+      ["../repo/ignored-notes.txt", "gitignored file"],
+      ["../repo/.secrets/prod/token", "potential secret path"],
+      ["../repo/.env.local", "potential secret path"],
     ];
     for (const [contextArg, expectedError] of rejectedContextCases) {
       const rejected = spawnSync(
