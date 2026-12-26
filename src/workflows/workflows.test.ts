@@ -209,12 +209,34 @@ const fields=a[a.indexOf('--json')+1], say=(value)=>console.log(JSON.stringify(v
 const pr={number:1,state:s.status,title:'chore: workflow',url:'https://github.com/o/r/pull/1',headRefName:'chore/workflow',headRefOid:s.apiHead,baseRefName:s.baseRefName??'main',baseRefOid:s.liveBase,isDraft:false,mergeable:'MERGEABLE',mergeStateStatus:'CLEAN',isCrossRepository:false,mergeCommit:{oid:s.commit}};
 if(a[0]==='repo')say({nameWithOwner:'o/r',defaultBranchRef:{name:s.defaultBranch??'main'},url:'file://'+s.remote,sshUrl:'file://'+s.remote});
 else if(a[0]==='config')console.log('https');
-else if(a[0]==='api' && a.some(value=>value.includes('/compare/')))say({behind_by:s.behindBy??0});
+else if(a[0]==='api' && a[1] && a[1].startsWith('repos/o/r/git/ref/heads/')){
+ const branch=a[1].slice('repos/o/r/git/ref/heads/'.length).split('/').map(decodeURIComponent).join('/');
+ try{
+  const sha=execFileSync('git',['--git-dir='+s.remote,'rev-parse','--verify','--quiet','refs/heads/'+branch+'^{commit}'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  say({ref:'refs/heads/'+branch,object:{type:'commit',sha}});
+ }catch{console.error('gh: Not Found (HTTP 404)');process.exit(1);}
+}
+else if(a[0]==='api' && a.some(value=>value.includes('/compare/'))){
+ const comparePath=a.find(value=>value.includes('/compare/'))??'';
+ const live=comparePath.split('/compare/')[1]?.split('...')[0]??'';
+ const behind=s.behindByOid && live in s.behindByOid ? s.behindByOid[live] : (s.behindBy??0);
+ say({behind_by:behind});
+}
 else if(a[0]==='run' && a[1]==='cancel'){appendFileSync(process.env.API_STATE+'.cancelled',a[2]+'\\n');if((s.cancelFail??[]).includes(Number(a[2]))){console.error('cannot cancel');process.exit(1);}}
 else if(a[0]==='run' && a[1]==='view' && a.includes('--json'))say({status:s.viewStatus??'in_progress'});
 else if(a[0]==='run' && a[1]==='list' && !a.includes('--workflow'))say(s.runs??[]);
-else if(a[0]==='pr' && a[1]==='checks')say(s.checks);
-else if(a[0]==='pr' && fields==='headRefOid,statusCheckRollup')say({headRefOid:s.apiHead,statusCheckRollup:s.checks});
+else if(a[0]==='pr' && a[1]==='checks'){
+ const file=process.env.API_STATE+'.check-index', index=existsSync(file)?Number(readFileSync(file,'utf8')):0;
+ const checks=Array.isArray(s.checksByPoll)?(s.checksByPoll[Math.min(index,s.checksByPoll.length-1)]??s.checks):s.checks;
+ if(Array.isArray(s.checksByPoll))writeFileSync(file,String(index+1));
+ if(s.moveBaseOnCheck && index+1===s.moveBaseOnCheck.poll)execFileSync('git',['--git-dir='+s.remote,'update-ref','refs/heads/'+(s.moveBaseOnCheck.branch??'main'),s.moveBaseOnCheck.oid]);
+ say(checks);
+}
+else if(a[0]==='pr' && fields==='headRefOid,statusCheckRollup'){
+ const file=process.env.API_STATE+'.check-index', index=existsSync(file)?Number(readFileSync(file,'utf8')):0;
+ const checks=Array.isArray(s.checksByPoll)?(s.checksByPoll[Math.min(index,s.checksByPoll.length-1)]??s.checks):s.checks;
+ say({headRefOid:s.apiHead,statusCheckRollup:checks});
+}
 else if(a[0]==='pr'){
  // closeOnView closes the PR from that full view onward, to reach checks made after the first reads.
  if(s.closeOnView&&fields&&fields.startsWith('number,url,state')){const file=process.env.API_STATE+'.views',count=(existsSync(file)?Number(readFileSync(file,'utf8')):0)+1;writeFileSync(file,String(count));if(count>=s.closeOnView)pr.state='CLOSED';}
@@ -290,12 +312,20 @@ test("with strict base freshness green checks on a head behind its base pass onl
   f.save({ behindBy: 0 }); const result = f.run(["pr", "checks", "--wait"]); expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, behind: false, base: { behindBy: 0 } });
 }, 30_000);
-test("CI waiter refuses a closed PR seen by its base read", () => {
-  const f = githubFixture(); f.save({ closeOnView: 2 });
-  const result = f.run(["pr", "checks", "--allow-behind"]); expect(result.status).toBe(1);
-  expect(readFileSync(f.stateFile + ".views", "utf8")).toBe("2");
+test("CI waiter refuses a closed PR seen by its post-check PR view", () => {
+  const f = githubFixture(); f.save({ closeOnView: 1 });
+  let result = f.run(["pr", "checks", "--allow-behind"]); expect(result.status).toBe(1);
+  expect(readFileSync(f.stateFile + ".views", "utf8")).toBe("1");
   expect(result.stderr).toContain("state changed");
-});
+
+  // Across a multi-tick wait, a PR closed on a later poll fails on that tick's single view.
+  const f2 = githubFixture();
+  f2.save({ closeOnView: 2, checksByPoll: [[{ name: "test", workflow: "CI", state: "PENDING" }], [{ name: "test", workflow: "CI", state: "SUCCESS" }]] });
+  result = f2.run(["pr", "checks", "--wait", "--timeout", "10", "--interval", "1"]);
+  expect(result.status).toBe(1);
+  expect(readFileSync(f2.stateFile + ".views", "utf8")).toBe("2");
+  expect(result.stderr).toContain("state changed");
+}, 20_000);
 test("CI waiter compares a retargeted PR with its new base", () => {
   const f = githubFixture(); f.git(["push", "origin", "main:refs/heads/release"]);
   f.save({ baseRefName: "release", behindBy: 4 });
@@ -317,6 +347,77 @@ test("a CI wait compares once per live base OID rather than once per poll", () =
   expect(calls.filter(line => line.includes("statusCheckRollup")).length).toBeGreaterThan(1);
   expect(calls.filter(line => line.includes("/compare/"))).toHaveLength(1);
 }, 20_000);
+test("pr checks --wait deduplicates gh calls, skips per-tick base checks without stopBehind, and avoids git ls-remote", () => {
+  const realGit = Bun.which("git")!;
+  const withGitSpy = (f: ReturnType<typeof githubFixture>) => {
+    const spyBin = path.join(f.root, ".git/spy-bin");
+    const gitCalls = path.join(f.root, ".git/git-calls.log");
+    mkdirSync(spyBin);
+    writeFileSync(path.join(spyBin, "git"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(gitCalls)}\nexec ${JSON.stringify(realGit)} "$@"\n`);
+    chmodSync(path.join(spyBin, "git"), 0o755);
+    return {
+      run: (args: string[]) => f.run(args, { PATH: `${f.bin}${path.delimiter}${spyBin}${path.delimiter}${process.env.PATH}` }),
+      ghCalls: () => readFileSync(f.stateFile + ".calls", "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]),
+      gitCalls: () => existsSync(gitCalls) ? readFileSync(gitCalls, "utf8").trim().split("\n").filter(Boolean) : [],
+    };
+  };
+
+  // Without strict base freshness (!stopBehind): 2 pending ticks then 1 passing tick.
+  // Pending ticks only run checkSnapshot (3 gh calls each); live base is read once when checks settle.
+  const f1 = githubFixture();
+  f1.save({
+    checksByPoll: [
+      [{ name: "test", workflow: "CI", state: "PENDING" }],
+      [{ name: "test", workflow: "CI", state: "PENDING" }],
+      [{ name: "test", workflow: "CI", state: "SUCCESS" }],
+    ],
+  });
+  const spy1 = withGitSpy(f1);
+  const res1 = spy1.run(["pr", "checks", "--wait", "--head", f1.commit, "--timeout", "30", "--interval", "1"]);
+  expect(res1.status).toBe(0);
+  expect(JSON.parse(res1.stdout)).toMatchObject({ ok: true, waiting: false, behind: false, base: { branch: "main", liveOid: f1.commit, behindBy: 0, behind: false } });
+  const gh1 = spy1.ghCalls();
+  expect(gh1.filter(c => c[0] === "repo")).toHaveLength(1);
+  expect(gh1.filter(c => c[0] === "config")).toHaveLength(0);
+  expect(gh1.filter(c => c[0] === "pr" && c[1] === "view" && c.includes("headRefOid,statusCheckRollup"))).toHaveLength(3);
+  expect(gh1.filter(c => c[0] === "pr" && c[1] === "checks")).toHaveLength(3);
+  expect(gh1.filter(c => c[0] === "pr" && c[1] === "view" && (c[c.indexOf("--json") + 1] ?? "").startsWith("number,url,state"))).toHaveLength(3);
+  expect(gh1.filter(c => c[0] === "api" && c[1]?.includes("/git/ref/heads/"))).toHaveLength(1);
+  expect(gh1.filter(c => c[0] === "api" && c[1]?.includes("/compare/"))).toHaveLength(1);
+  // 2 init (repo view, current-branch pr view) + 3*3 checkSnapshot + 1 git/ref + 1 compare = 13 total gh calls.
+  expect(gh1).toHaveLength(13);
+  expect(spy1.gitCalls().filter(line => line.includes("ls-remote"))).toHaveLength(0);
+
+  // With strict base freshness (stopBehind): checks base on every tick via REST API (still zero SSH ls-remote),
+  // caches /compare/ while live base OID is unchanged, and stops immediately when base moves on tick 3.
+  const f2 = githubFixture();
+  strictFreshness(f2.root);
+  const moved = f2.git(["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "chore: base advanced"]);
+  f2.git(["push", "origin", `${moved}:refs/heads/moved-tmp`]);
+  f2.save({
+    checksByPoll: [
+      [{ name: "test", workflow: "CI", state: "PENDING" }],
+      [{ name: "test", workflow: "CI", state: "PENDING" }],
+      [{ name: "test", workflow: "CI", state: "PENDING" }],
+    ],
+    moveBaseOnCheck: { poll: 3, branch: "main", oid: moved },
+    behindByOid: { [f2.commit]: 0, [moved]: 1 },
+  });
+  const spy2 = withGitSpy(f2);
+  const res2 = spy2.run(["pr", "checks", "--wait", "--head", f2.commit, "--timeout", "30", "--interval", "1"]);
+  expect(res2.status).toBe(1);
+  expect(JSON.parse(res2.stdout)).toMatchObject({ ok: false, waiting: false, behind: true, base: { branch: "main", liveOid: moved, behindBy: 1, behind: true } });
+  const gh2 = spy2.ghCalls();
+  expect(gh2.filter(c => c[0] === "repo")).toHaveLength(1);
+  expect(gh2.filter(c => c[0] === "config")).toHaveLength(0);
+  expect(gh2.filter(c => c[0] === "pr" && c[1] === "view" && (c[c.indexOf("--json") + 1] ?? "").startsWith("number,url,state"))).toHaveLength(3);
+  expect(gh2.filter(c => c[0] === "api" && c[1]?.includes("/git/ref/heads/"))).toHaveLength(3);
+  // Tick 1 compares original commit (cached on tick 2); tick 3 compares moved base -> 2 compare calls total.
+  expect(gh2.filter(c => c[0] === "api" && c[1]?.includes("/compare/"))).toHaveLength(2);
+  // 2 init + 3*3 checkSnapshot + 3 git/ref + 2 compare = 16 total gh calls.
+  expect(gh2).toHaveLength(16);
+  expect(spy2.gitCalls().filter(line => line.includes("ls-remote"))).toHaveLength(0);
+}, 30_000);
 test("pr cancel-runs cancels a head's unfinished runs on the PR branch only", () => {
   const f = githubFixture(); const old = "b".repeat(40);
   const run = (id: number, extra: Record<string, unknown> = {}) => ({ databaseId: id, status: "in_progress", headSha: old, headBranch: "chore/workflow", workflowName: "CI", event: "pull_request", url: `https://example.com/run/${id}`, ...extra });

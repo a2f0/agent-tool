@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync, writeSync } from "node:fs";
 import path from "node:path";
 import { gitEnvironment } from "../git/environment";
-import { runRead } from "../git/prContext";
+import { cacheRepositoryUrls, runRead } from "../git/prContext";
 import { boundedExecFileSync, withCallDeadline } from "../system/boundedCalls";
 import { TransientGitHubError } from "../system/githubRetry";
 import { outputTail } from "../system/outputTail";
@@ -89,6 +89,7 @@ export function repository(): Repository {
   if (top.status === 0) assertOwnCheckout(top.stdout.trim());
   const repo = json<Repository>(["repo", "view", "--json", "nameWithOwner,defaultBranchRef,url,sshUrl"]);
   assert(/^[^/\s]+\/[^/\s]+$/.test(repo.nameWithOwner) && repo.defaultBranchRef?.name, "Could not resolve repository identity and default branch.");
+  cacheRepositoryUrls(repo.nameWithOwner, repo.url ?? "", repo.sshUrl ?? "");
   return repo;
 }
 export function nativeBranch(name: string): boolean {
@@ -122,7 +123,11 @@ export function timeoutOptions(args: string[], defaultSeconds = 900): { timeoutM
  * still failed transiently after its retries is a missed observation rather
  * than a failed wait while time remains; at the deadline its error is thrown.
  */
-export async function poll<T>(inspect: () => { done: boolean; value: T } | Promise<{ done: boolean; value: T }>, options: { timeoutMs: number; intervalMs: number }): Promise<T> {
+export async function poll<T>(
+  inspect: () => { done: boolean; value: T } | Promise<{ done: boolean; value: T }>,
+  options: { timeoutMs: number; intervalMs: number },
+  onTimeout?: (value: T) => unknown,
+): Promise<T> {
   const deadline = Date.now() + options.timeoutMs;
   while (true) {
     let result: { done: boolean; value: T } | undefined;
@@ -133,7 +138,10 @@ export async function poll<T>(inspect: () => { done: boolean; value: T } | Promi
       if (!(error instanceof TransientGitHubError) || Date.now() >= deadline) throw error;
     }
     if (result?.done) return result.value;
-    if (result) assert(Date.now() < deadline, `Timed out waiting: ${JSON.stringify(result.value)} Pass --timeout <seconds> to wait longer.`);
+    if (result && Date.now() >= deadline) {
+      const finalValue = onTimeout ? await withCallDeadline(deadline, () => onTimeout(result.value)) : result.value;
+      assert(false, `Timed out waiting: ${JSON.stringify(finalValue)} Pass --timeout <seconds> to wait longer.`);
+    }
     await new Promise(resolve => setTimeout(resolve, Math.min(options.intervalMs, deadline - Date.now())));
   }
 }

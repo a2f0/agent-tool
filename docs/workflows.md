@@ -548,11 +548,13 @@ deadline does that error end the wait, so the timeout stays the bound.
 Every read-only `gh` call, in these commands and the rest of agent-tool, is
 retried after a transient failure: a network error (`i/o timeout`,
 `connection reset`, `broken pipe`, `EOF`, `TLS handshake timeout`, a client
-deadline), HTTP 502, 503, or 504, or GraphQL's own query timeout. So is every
+deadline), HTTP 502, 503, or 504, or GraphQL's own query timeout. That includes
+the GitHub Git references REST call `pr checks`, `pr context`, `pr cancel-runs`,
+`pr preflight`, and `pr merge` use to read the live base branch tip without
+opening an SSH connection. So is every
 read over Git's own transport: the `git ls-remote` of a branch that
-`pr checks`, `pr preflight`, `pr merge`, `pr open`, `repo context`,
-`repo cleanup`, `branch create`, `branch push`, `branch prune`, and
-`branch abandon` use, and the base fetch
+`pr open`, `repo context`, `repo cleanup`, `branch create`, `branch push`,
+`branch prune`, and `branch abandon` use, and the base fetch
 behind `repo context --fetch`, `repo cleanup`, `branch abandon`, `pr merge`,
 reviews, and `branch create`. One classification serves every retried call, `gh` reads
 and `repo cleanup`'s checked delete included, and it also counts as transient
@@ -583,16 +585,19 @@ described under [checkout cleanup](#checkout-cleanup). The [push gate](#push-gat
 `git ls-remote` is not retried: when it fails, the gate falls back to the old
 tip Git reported.
 
-Every observation also compares the head with the live tip of the PR's base
-branch through GitHub's compare API, asking again only after the base moves,
-and reports it as `behind` and `base` (`branch`, `liveOid`, `behindBy`,
-`behind`). The base branch is reread each time, so a retargeted PR is compared
-with its new base. A moved base is reported, not acted on: the wait continues
-on the head's checks and passes when they are green. Integrate the base only
+The head is compared with the live tip of the PR's base branch through GitHub's
+Git references and compare APIs, asking compare again only after the base moves,
+and reported as `behind` and `base` (`branch`, `liveOid`, `behindBy`,
+`behind`). The base branch is read from the post-check PR snapshot each time,
+so a retargeted PR is compared with its new base. A moved base is reported, not
+acted on: without `merge.requireStrictBaseFreshness` (or with `--allow-behind`),
+`--wait` skips per-poll base lookups while checks are still pending and reads
+the live base once checks settle (or when the wait times out), passing when
+checks are green. Integrate the base only
 when GitHub reports a conflict, when `versions check` fails against the live
 base, or when the repository opts in with `merge.requireStrictBaseFreshness`.
-Under that policy a head that lacks the live base cannot ship as reviewed, so
-waiting stops at once with `behind: true`, `ok: false`, a `reason`, and exit
+Under that policy every observation checks the live base so waiting stops at
+once with `behind: true`, `ok: false`, a `reason`, and exit
 status 1, whatever the checks show; `--allow-behind` then keeps waiting and
 passes on green checks, still reporting `behind`.
 
