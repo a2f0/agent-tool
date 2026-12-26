@@ -58,10 +58,6 @@ function readCheckSnapshot(pr: { prNumber: string; repo: string }, expected: str
   }
 }
 
-export function checkSnapshot(pr: { prNumber: string; repo: string }, expected: string): CheckSnapshot {
-  return readCheckSnapshot(pr, expected).snapshot;
-}
-
 /** Each failed GitHub Actions job of the PR head, saved to a private log with a bounded tail. */
 export function failedJobLogs(pr: { prNumber: string; repo: string }, expected: string, limits = DEFAULT_LIMITS) {
   const view = json<{ headRefOid: string }>(["pr", "view", pr.prNumber, "-R", pr.repo, "--json", "headRefOid"]);
@@ -128,16 +124,6 @@ function notReady(pr: PullRequest, baseBranch: string, strict: boolean): string 
   return `PR is not ready to merge (${state}).`;
 }
 
-/**
- * Read-only merge readiness. `reviewedBase` is the base the review covered,
- * or null for `pr merge`, which supplies the base it just fetched as
- * `fetchedLiveBase`. With `merge.requireStrictBaseFreshness` the live base
- * must equal the reviewed one and the head must contain it. Without it a base
- * that moved since review is accepted: the reviewed head is still the PR head,
- * its checks pass, GitHub reports no conflict, and configured package versions
- * must still be current against the live base, since two merges taking the
- * same version would leave the second unpublishable.
- */
 interface PreflightResult {
   readonly report: {
     ok: true;
@@ -156,6 +142,17 @@ interface PreflightResult {
   readonly strict: boolean;
 }
 
+/**
+ * Read-only merge readiness. `reviewedBase` is the base the review covered,
+ * or null for `pr merge`, which supplies the base it just fetched in
+ * `options.fetchedLiveBase` alongside its resolved `options.identity`. With
+ * `merge.requireStrictBaseFreshness` the live base must equal the reviewed one
+ * and the head must contain it. Without it a base that moved since review is
+ * accepted: the reviewed head is still the PR head, its checks pass, GitHub
+ * reports no conflict, and configured package versions must still be current
+ * against the live base, since two merges taking the same version would leave
+ * the second unpublishable.
+ */
 function runPreflight(
   expectedHead: string,
   baseBranch: string,
@@ -172,7 +169,7 @@ function runPreflight(
   assert(pr.headRefOid === expectedHead && pr.headRefName === branch, "PR does not match the current branch and reviewed HEAD.");
   assert(pr.baseRefName === baseBranch, `Pull request base changed from '${baseBranch}' to '${pr.baseRefName}'; revalidate and re-review before merging.`);
   // Specific structural blockers fail immediately; generic non-CLEAN states (BLOCKED, UNSTABLE, etc.)
-  // are checked after checkSnapshot so failing or pending CI checks report actionable diagnostics first.
+  // are checked after readCheckSnapshot so failing or pending CI checks report actionable diagnostics first.
   assert(
     pr.state === "OPEN" && !pr.isDraft && pr.mergeable === "MERGEABLE"
       && pr.mergeStateStatus !== "DIRTY" && pr.mergeStateStatus !== "BEHIND"
@@ -191,18 +188,15 @@ function runPreflight(
   }
   const { snapshot: checks, pr: afterChecksPr } = readCheckSnapshot(identity, expectedHead);
   assert(checks.ok, checks.reason ?? "Checks have not passed.");
-  assert(afterChecksPr.headRefName === branch, "PR head changed during preflight.");
   assert(afterChecksPr.baseRefName === baseBranch, `Pull request base changed from '${baseBranch}' to '${afterChecksPr.baseRefName}'; revalidate and re-review before merging.`);
-  if (pr.mergeStateStatus !== "CLEAN") {
-    // Reuse the post-check PR snapshot so a PR that finished transitioning from
-    // UNSTABLE/BLOCKED to CLEAN during checkSnapshot needs no extra view unless UNKNOWN.
-    const latestPr = readyPullRequest(identity, afterChecksPr);
-    assert(latestPr.headRefOid === expectedHead && latestPr.headRefName === branch, "PR head changed during preflight.");
-    assert(
-      latestPr.state === "OPEN" && !latestPr.isDraft && latestPr.mergeable === "MERGEABLE" && latestPr.mergeStateStatus === "CLEAN",
-      notReady(latestPr, baseBranch, strict),
-    );
-  }
+  // Always verify post-check mergeability from the already-fetched afterChecksPr (no extra view unless UNKNOWN),
+  // catching both UNSTABLE/BLOCKED -> CLEAN transitions and PRs that became CONFLICTING/DIRTY/DRAFT during checks.
+  const latestPr = readyPullRequest(identity, afterChecksPr);
+  assert(latestPr.headRefOid === expectedHead && latestPr.headRefName === branch, "PR head changed during preflight.");
+  assert(
+    latestPr.state === "OPEN" && !latestPr.isDraft && latestPr.mergeable === "MERGEABLE" && latestPr.mergeStateStatus === "CLEAN",
+    notReady(latestPr, baseBranch, strict),
+  );
   // Explicit version policy opts in; unversioned repositories need no manifest.
   if (config.versions.packages !== null) {
     const versionBase = strict ? baseOid : liveBase;
@@ -229,8 +223,8 @@ function runPreflight(
   };
 }
 
-export function preflight(expectedHead: string, baseBranch: string, reviewedBase: string | null, fetchedLiveBase?: string): unknown {
-  return runPreflight(expectedHead, baseBranch, reviewedBase, { fetchedLiveBase }).report;
+export function preflight(expectedHead: string, baseBranch: string, reviewedBase: string | null): unknown {
+  return runPreflight(expectedHead, baseBranch, reviewedBase).report;
 }
 
 function warnStderr(message: string): void {
@@ -474,9 +468,9 @@ export async function prWorkflowCommand(args: string[], invoked = process.cwd())
   const compared = new Map<string, Map<string, number>>();
   type CheckReport = CheckSnapshot & { behind: boolean; base: BaseFreshness };
   type CheckObservation =
-    | { readonly status: "pending"; readonly snapshot: CheckSnapshot; readonly baseBranch: string }
-    | { readonly status: "settled"; readonly report: CheckReport };
-  const settleWithBase = (snapshot: CheckSnapshot, branch: string): CheckReport => {
+    | { readonly status: "base-unread"; readonly snapshot: CheckSnapshot; readonly baseBranch: string }
+    | { readonly status: "base-compared"; readonly report: CheckReport };
+  const compareBase = (snapshot: CheckSnapshot, branch: string): CheckReport => {
     if (!compared.has(branch)) compared.set(branch, new Map());
     const base = baseFreshness(identity.repo, expected, branch, compared.get(branch));
     // Under the strict policy a head behind its base cannot ship as reviewed, so waiting on its CI only spends runner time.
@@ -491,14 +485,19 @@ export async function prWorkflowCommand(args: string[], invoked = process.cwd())
     if (wait && !stopBehind && snapshot.waiting) {
       // Without strict base freshness a head behind its base still merges, so skip per-tick base
       // polling while checks are running and read the live base once checks settle (or on timeout).
-      return { done: false, value: { status: "pending", snapshot, baseBranch: pr.baseRefName } };
+      return { done: false, value: { status: "base-unread", snapshot, baseBranch: pr.baseRefName } };
     }
-    const report = settleWithBase(snapshot, pr.baseRefName);
-    return { done: !report.waiting, value: { status: "settled", report } };
+    const report = compareBase(snapshot, pr.baseRefName);
+    return { done: !report.waiting, value: { status: "base-compared", report } };
+  };
+  const finalizeTimeout = (last: CheckObservation): CheckSnapshot | CheckReport => {
+    if (last.status === "base-compared") return last.report;
+    // Preserve the last pending-check snapshot if the post-deadline base lookup fails transiently or otherwise.
+    try { return compareBase(last.snapshot, last.baseBranch); } catch { return last.snapshot; }
   };
   const observation = wait
-    ? await poll(inspect, options, (last) => last.status === "settled" ? last.report : settleWithBase(last.snapshot, last.baseBranch))
+    ? await poll(inspect, options, finalizeTimeout)
     : inspect().value;
-  const result = observation.status === "settled" ? observation.report : settleWithBase(observation.snapshot, observation.baseBranch);
+  const result = observation.status === "base-compared" ? observation.report : compareBase(observation.snapshot, observation.baseBranch);
   output({ ...identity, ...result }); return result.ok ? 0 : 1;
 }

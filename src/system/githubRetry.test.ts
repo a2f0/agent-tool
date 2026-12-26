@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { viewCurrentBranchPr } from "../git/currentBranchPr";
-import { FETCH_BASE_LIMIT, fetchBase, remoteBranchHead, runRead } from "../git/prContext";
+import { FETCH_BASE_LIMIT, fetchBase, githubBranchHead, remoteBranchHead, runRead } from "../git/prContext";
 import { branchCommand } from "../workflows/branch";
 import { mutateGit } from "../workflows/core";
 import { FAILED_JOB_LOG_LIMIT, failedJobLogs } from "../workflows/pr";
@@ -195,9 +195,22 @@ process.exit(spawnSync("git", ["upload-pack", ${JSON.stringify(bare)}], { stdio:
   return { oid: fixtureGit(work, ["rev-parse", "HEAD"]), work, local, fail, calls: () => existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).length : 0 };
 }
 
+test("githubBranchHead retries transient gh failures by default and returns null on 404 without retrying", () => {
+  const oid = "a".repeat(40);
+  const okBody = JSON.stringify({ ref: "refs/heads/main", object: { type: "commit", sha: oid } });
+  let gh = fakeGh([TIMEOUT, "HTTP 502: Bad Gateway (https://api.github.com/repos/o/r/git/ref/heads/main)"], okBody);
+  expect(githubBranchHead("o/r", "main")).toBe(oid);
+  expect(gh.calls()).toBe(3);
+
+  rmSync(directory, { recursive: true, force: true }); mkdirSync(directory);
+  gh = fakeGh(["gh: Not Found (HTTP 404)", "gh: Not Found (HTTP 404)"], okBody);
+  expect(githubBranchHead("o/r", "missing")).toBeNull();
+  expect(gh.calls()).toBe(1);
+}, 15_000);
+
 test("a Git read over SSH is retried after a transient connection failure, and then succeeds", () => {
   const remote = fakeSsh([SSH_TIMEOUT, SSH_CLOSED]);
-  // The listing behind pr checks --wait, pr preflight, repo context, and repo cleanup.
+  // The listing behind pr open, repo context, and repo cleanup.
   expect(remoteBranchHead(SSH_URL, "main")).toBe(remote.oid);
   expect(remote.calls()).toBe(3);
   // The base fetch behind repo context --fetch, repo cleanup, and pr merge.

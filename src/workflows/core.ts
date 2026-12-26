@@ -139,7 +139,10 @@ export async function poll<T>(
     }
     if (result?.done) return result.value;
     if (result && Date.now() >= deadline) {
-      const finalValue = onTimeout ? await withCallDeadline(deadline, () => onTimeout(result.value)) : result.value;
+      let finalValue: unknown = result.value;
+      if (onTimeout) {
+        try { finalValue = await withCallDeadline(deadline, () => onTimeout(result.value)); } catch {}
+      }
       assert(false, `Timed out waiting: ${JSON.stringify(finalValue)} Pass --timeout <seconds> to wait longer.`);
     }
     await new Promise(resolve => setTimeout(resolve, Math.min(options.intervalMs, deadline - Date.now())));

@@ -82,7 +82,7 @@ if (args[0] === "repo" && args[1] === "view") {
   } else if (fields.startsWith("number,url,state")) {
     const views = (existsSync("pr-views") ? Number(readFileSync("pr-views", "utf8")) : 0) + 1;
     writeFileSync("pr-views", String(views));
-    const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci";
+    const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci" || (scenario === "clean-then-conflicting" && views >= 2);
     const mergeStateStatus = scenario === "blocked" || scenario === "blocked-failed-ci"
       ? "BLOCKED"
       : scenario === "unstable-pending-ci"
@@ -368,6 +368,13 @@ describe("PR CLI flows ported from a2f0.net", () => {
       const settledAfterUnknown = invoke("unstable-unknown-then-clean", ["pr", "preflight", head, "production", head]);
       expect(settledAfterUnknown.status).toBe(0);
       expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("3");
+
+      // If a CLEAN PR becomes CONFLICTING/DIRTY while checks are read, preflight catches it from afterChecksPr without an extra view.
+      rmSync(path.join(fixture, "pr-views"), { force: true });
+      const becameConflicting = invoke("clean-then-conflicting", ["pr", "preflight", head, "production", head]);
+      expect(becameConflicting.status).toBe(1);
+      expect(becameConflicting.stderr).toContain("PR conflicts with production (OPEN/CONFLICTING/DIRTY)");
+      expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("2");
     }, 20_000);
 
     test("pr merge deduplicates gh calls across preflight and squashMerge (default, strict, and versioned)", () => {

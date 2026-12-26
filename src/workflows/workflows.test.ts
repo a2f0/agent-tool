@@ -417,6 +417,18 @@ test("pr checks --wait deduplicates gh calls, skips per-tick base checks without
   // 2 init + 3*3 checkSnapshot + 3 git/ref + 2 compare = 16 total gh calls.
   expect(gh2).toHaveLength(16);
   expect(spy2.gitCalls().filter(line => line.includes("ls-remote"))).toHaveLength(0);
+
+  // If the post-deadline base lookup fails transiently on timeout, the pending-check snapshot is preserved.
+  const f3 = githubFixture();
+  f3.save({
+    checks: [{ name: "test", workflow: "CI", state: "PENDING" }],
+    transient: { "/git/ref/heads/": 5 },
+  });
+  const res3 = f3.run(["pr", "checks", "--wait", "--head", f3.commit, "--timeout", "0"]);
+  expect(res3.status).toBe(1);
+  expect(res3.stderr).toContain("Timed out waiting:");
+  expect(res3.stderr).toContain("CI check 'test' has not passed");
+  expect(res3.stderr).not.toContain("i/o timeout");
 }, 30_000);
 test("pr cancel-runs cancels a head's unfinished runs on the PR branch only", () => {
   const f = githubFixture(); const old = "b".repeat(40);
