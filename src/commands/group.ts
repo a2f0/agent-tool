@@ -292,9 +292,12 @@ export async function executeGroup(plan: { label: string; steps: PlanStep[] }, p
     catch (error) { if (code === 0) code = 1; settle = { type: "settleFailed", error: (error as Error).message }; }
     await handleSignals();
     send({ type: "finished", passed: code === 0, endedAt, durationMs }); send(settle);
-    save(report, record);
-    publish(record, report);
-    if (onFail === "full") emitFailedStepLogs(record);
+    try {
+      save(report, record);
+      publish(record, report);
+    } finally {
+      if (onFail === "full") emitFailedStepLogs(record);
+    }
     // Signals that arrived while publishing reach the handlers, which ignore them now.
     await handleSignals();
   } finally {

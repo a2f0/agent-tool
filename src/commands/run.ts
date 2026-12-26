@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, fstatSync, writeSync } from "node:fs";
 import { constants } from "node:os";
-import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, RUN_NESTED_ENV, isCi, isNestedRun, outputLimit, plainText, printLogTail, type OutputLimits } from "./output";
+import { DEFAULT_LIMITS, FULL_FAILURE_LIMITS, RUN_NESTED_ENV, isCi, isNestedRun, logTail, outputLimit, plainText, writeAllSync, type OutputLimits } from "./output";
 import { createLog } from "./logFile";
 
 export const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -118,7 +118,18 @@ export async function runCommand(
     if (!options.quiet) writeSync(1, `${JSON.stringify(receipt)}\n`);
     if (leftover) writeSync(2, `Processes this command started are still running in its process group ${leftover} (\`kill -TERM -${leftover}\`). Stop them, or start long-running processes with \`agent-tool proc start\`.\n`);
     if (exitCode !== 0 && options.printFailureTail !== false) {
-      try { printLogTail(log, limits, 2); } catch {}
+      let tail: { text: string; bytes: number; truncated: boolean } | null = null;
+      try {
+        tail = logTail(log, limits);
+      } catch (error) {
+        try { writeAllSync(2, `Unable to read log (${log}): ${(error as Error).message}\n`); } catch {}
+      }
+      if (tail) {
+        try {
+          writeAllSync(2, `${JSON.stringify({ log, outputBytes: tail.bytes, truncated: tail.truncated })}\n`);
+          if (tail.text) writeAllSync(2, `${tail.text}\n`);
+        } catch {}
+      }
     }
   } finally {
     if (timer) clearTimeout(timer);

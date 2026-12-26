@@ -452,6 +452,20 @@ test("a broken stderr pipe during CI log emission does not change the saved repo
       expect(record.steps[0].receipt.exitCode).toBe(17);
       expect(JSON.parse(readFileSync(record.report, "utf8")).status).toBe("failed");
     } finally { cleanupStepLogs(record); }
+
+    // A closed stdout pipe during publish still emits the failing step log to stderr in CI mode.
+    writeFileSync(plan, JSON.stringify({
+      label: "verify",
+      steps: [{ label: "closed-out", command: [process.execPath, "-e", 'console.error("VISIBLE_WITHOUT_STDOUT"); process.exit(19);'] }],
+    }));
+    const closedOut = spawn(process.execPath, [cli, "run-group", plan], { cwd: root, env: cleanRunEnv({ CI: "true" }), stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    closedOut.stderr.on("data", chunk => stderr += chunk);
+    closedOut.stdout.destroy();
+    await new Promise<void>(resolve => closedOut.once("close", () => resolve()));
+    expect(stderr).toContain("VISIBLE_WITHOUT_STDOUT");
+    const logLine = stderr.split("\n").find(line => line.startsWith('{"log":'));
+    if (logLine) rmSync(path.dirname(JSON.parse(logLine).log), { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 20_000);
 
