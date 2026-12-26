@@ -168,12 +168,12 @@ function parseCooldownStore(source: string): CooldownStore {
     }
     parsedEntries.set(key, parseEntry(value, key));
   }
-  const reviewers: Record<string, ReviewerCooldown> = {};
+  const reviewers: CooldownMap = {};
   for (const name of REVIEWERS) {
     const entry = parsedEntries.get(name);
     if (entry !== undefined) reviewers[name] = entry;
   }
-  return { schemaVersion: COOLDOWNS_SCHEMA_VERSION, reviewers: reviewers as CooldownMap };
+  return { schemaVersion: COOLDOWNS_SCHEMA_VERSION, reviewers };
 }
 
 type ReadCooldownResult =
@@ -369,20 +369,21 @@ export function activeCooldowns(
   store: CooldownStore = loadCooldowns(),
   nowMs: number = Date.now(),
 ): CooldownMap {
-  const active: Record<string, ReviewerCooldown> = {};
+  const active: CooldownMap = {};
   for (const name of REVIEWERS) {
     const entry = store.reviewers[name];
     if (entry !== undefined && Date.parse(entry.until) > nowMs) {
       active[name] = entry;
     }
   }
-  return active as CooldownMap;
+  return active;
 }
 
 /**
  * Record a reviewer cooldown atomically with mode `0o600` under a lockfile,
- * pruning expired entries. Refuses to write inside any Git repository and
- * degrades safely with a stderr warning on filesystem errors.
+ * pruning expired entries. Refuses to write inside any Git repository or
+ * overwrite an unrecognized/malformed existing file, and degrades safely with
+ * a stderr warning on filesystem errors.
  */
 export function recordCooldown(
   reviewer: ReviewerName,
@@ -398,29 +399,39 @@ export function recordCooldown(
     return null;
   }
 
+  // Refuse to touch an unrecognized or malformed existing file before acquiring a lock,
+  // so an ambient or mistyped AGENT_TOOL_COOLDOWNS_FILE can never clobber user files.
+  const initial = readCooldownStore(filePath);
+  if (initial.status === "invalid") {
+    warn(`${initial.error} Refusing to overwrite unrecognized cooldown file.`);
+    return null;
+  }
+
   try {
     const realTarget = prepareCooldownTarget(filePath);
     return withCooldownLock(realTarget, () => {
       const existing = readCooldownStore(realTarget);
+      if (existing.status === "invalid") {
+        warn(`${existing.error} Refusing to overwrite unrecognized cooldown file.`);
+        return null;
+      }
       const baseStore = existing.status === "loaded" ? existing.store : emptyStore();
-      if (existing.status === "invalid") warn(existing.error);
-
       const entry: ReviewerCooldown = {
         reason,
         recordedAt: new Date(nowMs).toISOString(),
         until: new Date(nowMs + ttlMs).toISOString(),
       };
-      const merged: Record<string, ReviewerCooldown> = {
+      const merged: CooldownMap = {
         ...activeCooldowns(baseStore, nowMs),
         [reviewer]: entry,
       };
-      const ordered: Record<string, ReviewerCooldown> = {};
+      const ordered: CooldownMap = {};
       for (const name of REVIEWERS) {
-        if (merged[name] !== undefined) ordered[name] = merged[name]!;
+        if (merged[name] !== undefined) ordered[name] = merged[name];
       }
       writeCooldownAtomic(realTarget, {
         schemaVersion: COOLDOWNS_SCHEMA_VERSION,
-        reviewers: ordered as CooldownMap,
+        reviewers: ordered,
       });
       return entry;
     });
@@ -462,7 +473,7 @@ export function clearCooldown(
         return false;
       }
       if (fresh.store.reviewers[reviewer] === undefined) return false;
-      const nextReviewers: Record<string, ReviewerCooldown> = {};
+      const nextReviewers: CooldownMap = {};
       for (const name of REVIEWERS) {
         if (name === reviewer) continue;
         const entry = fresh.store.reviewers[name];
@@ -472,7 +483,7 @@ export function clearCooldown(
       }
       writeCooldownAtomic(realTarget, {
         schemaVersion: COOLDOWNS_SCHEMA_VERSION,
-        reviewers: nextReviewers as CooldownMap,
+        reviewers: nextReviewers,
       });
       return true;
     });

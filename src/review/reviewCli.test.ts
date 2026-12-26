@@ -992,4 +992,104 @@ describe("single-snapshot reviewer fallback, review auto, and cooldowns", () => 
     expect(parseReceipts(stderr)).toHaveLength(1);
     expect(parseReceipts(stderr)[0]).toMatchObject({ reviewer: "claude", verdict: null, reason: "interrupted" });
   }, 30_000);
+
+  test("pre-fallback HEAD drift aborts before starting fallback, flushes output, and warns once per invocation on corrupt cooldowns", () => {
+    const setup = createReviewFixture();
+    const userConfig = path.join(setup.root, "user-config.json");
+    writeFileSync(userConfig, JSON.stringify({ schemaVersion: 1, review: { order: ["claude", "agy", "opencode"] } }));
+    const fallbackMarker = path.join(setup.root, "fallback-started");
+    const countFile = path.join(setup.root, "rev-parse-count");
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const q = (v: string) => JSON.stringify(v);
+
+    // Wrap git so the post-candidate rev-parse HEAD (after claude runs) sees the original commit,
+    // and the pre-fallback rev-parse HEAD immediately afterward commits a drift before reporting HEAD.
+    const claudeRan = path.join(setup.root, "claude-ran");
+    writeFileSync(
+      path.join(setup.bin, "git"),
+      [
+        "#!/bin/sh",
+        `if [ -f ${q(claudeRan)} ] && [ "$3" = "rev-parse" ] && [ "$4" = "HEAD" ]; then`,
+        `  n=$(cat ${q(countFile)} 2>/dev/null || echo 0)`,
+        "  n=$((n + 1))",
+        `  printf '%s' "$n" > ${q(countFile)}`,
+        '  if [ "$n" = "2" ]; then',
+        `    ${q(realGit)} -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false -C ${q(setup.repo)} commit --allow-empty -qm 'chore: between-fallback-drift'`,
+        "  fi",
+        "fi",
+        `exec ${q(realGit)} "$@"`,
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > /dev/null\ntouch ${q(claudeRan)}\nprintf 'Credit balance too low\\n'\nexit 2\n`,
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(setup.bin, "agy"),
+      `#!/bin/sh\ntouch ${q(fallbackMarker)}\nprintf '%s\\n' '{"event":"result","result":{"status":"SUCCESS","response":"VERDICT: CLEAN\\n"}}'\n`,
+      { mode: 0o755 },
+    );
+    const driftedBeforeFallback = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "agy", "--base", "main"],
+      { cwd: setup.repo, env: { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(driftedBeforeFallback.status).toBe(1);
+    expect(driftedBeforeFallback.stdout).toBe("Credit balance too low\n");
+    expect(driftedBeforeFallback.stderr).toContain("HEAD changed during review");
+    expect(existsSync(fallbackMarker)).toBe(false);
+    // Receipt was claude:quota (not head-moved), proving assertHeadStableBeforeFallback caught it.
+    expect(parseReceipts(driftedBeforeFallback.stderr)).toHaveLength(1);
+    expect(parseReceipts(driftedBeforeFallback.stderr)[0]).toMatchObject({ reviewer: "claude", reason: "quota" });
+
+    // Remove the git wrapper for subsequent checks.
+    rmSync(path.join(setup.bin, "git"));
+
+    // Distinct exhaustion notices:
+    // 1. Multiple attempted reviewers failed while another was cooling down.
+    writeFileSync(
+      path.join(setup.bin, "opencode"),
+      "#!/bin/sh\ncat > /dev/null\nprintf 'HTTP 401 unauthorized\\n'\nexit 7\n",
+      { mode: 0o755 },
+    );
+    rmSync(setup.cooldownsFile, { force: true });
+    recordCooldown("agy", "auth", { filePath: setup.cooldownsFile });
+    const multiFailSkipped = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "agy,opencode", "--base", "main"],
+      { cwd: setup.repo, env: { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(multiFailSkipped.status).toBe(7);
+    expect(multiFailSkipped.stderr).toContain("All attempted reviewers failed; skipped due to active cooldown: agy");
+
+    // 2. Bare `--fallback` resolves to zero eligible fallback reviewers.
+    rmSync(setup.cooldownsFile, { force: true });
+    const noEligibleFallbacks = spawnSync(
+      process.execPath,
+      [cli, "review", "claude", "--fallback", "--exclude", "agy,opencode,codex", "--base", "main"],
+      { cwd: setup.repo, env: { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(noEligibleFallbacks.status).toBe(2);
+    expect(noEligibleFallbacks.stderr).toContain("No eligible fallback reviewers remained");
+
+    // 3. `review auto` with a malformed cooldown file emits at most one cooldown warning per invocation.
+    writeFileSync(setup.cooldownsFile, "{corrupt");
+    writeFileSync(
+      path.join(setup.bin, "claude"),
+      `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"result":"Clean\\nVERDICT: CLEAN\\n"}'\n`,
+      { mode: 0o755 },
+    );
+    const autoCorrupt = spawnSync(
+      process.execPath,
+      [cli, "review", "auto", "--base", "main"],
+      { cwd: setup.repo, env: { ...setup.env, AGENT_TOOL_USER_CONFIG: userConfig }, encoding: "utf8", timeout: 15_000 },
+    );
+    expect(autoCorrupt.status).toBe(0);
+    expect(autoCorrupt.stdout).toBe("Clean\nVERDICT: CLEAN\n");
+    const warnings = autoCorrupt.stderr.match(/agent-tool review cooldowns warning:/g) ?? [];
+    expect(warnings.length).toBe(1);
+    expect(readFileSync(setup.cooldownsFile, "utf8")).toBe("{corrupt");
+  }, 60_000);
 });

@@ -176,17 +176,19 @@ describe("recordCooldown, activeCooldowns, and clearCooldown", () => {
       expect(readFileSync(filePath, "utf8")).toBe(invalid);
     }
 
-    // recordCooldown recovers from a corrupt JSON file by warning and writing a fresh valid store.
-    writeFileSync(filePath, "{corrupt");
-    const recoverWarnings: string[] = [];
-    const recovered = recordCooldown("claude", "quota", {
+    // recordCooldown refuses to overwrite an unrecognized or non-cooldown file (such as an ambient shell rc file).
+    const preciousContent = "export PATH=\"$HOME/bin:$PATH\"\n";
+    writeFileSync(filePath, preciousContent);
+    const refuseWarnings: string[] = [];
+    const refused = recordCooldown("claude", "quota", {
       filePath,
       now: Date.parse("2026-12-26T12:00:00.000Z"),
-      warn: (m) => recoverWarnings.push(m),
+      warn: (m) => refuseWarnings.push(m),
     });
-    expect(recovered).not.toBeNull();
-    expect(recoverWarnings.length).toBe(1);
-    expect(loadCooldowns({ filePath }).reviewers.claude).toEqual(recovered!);
+    expect(refused).toBeNull();
+    expect(refuseWarnings.length).toBe(1);
+    expect(refuseWarnings[0]).toContain("Refusing to overwrite unrecognized cooldown file");
+    expect(readFileSync(filePath, "utf8")).toBe(preciousContent);
 
     // Symlink cooldown file is refused for both read and write.
     const target = path.join(root, "target.json");

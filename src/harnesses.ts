@@ -185,8 +185,9 @@ function finalizeReviewRun(params: {
   readonly baseCommit: string;
   readonly headCommit: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly warnCooldown: (message: string) => void;
 }): void {
-  const { ledger, machineId, id, state, reviewer, model, effort, baseCommit, headCommit, env } = params;
+  const { ledger, machineId, id, state, reviewer, model, effort, baseCommit, headCommit, env, warnCooldown } = params;
   const finalOutcome = lifecycleOutcome(state);
   if (finalOutcome === null || (state.status !== "reviewed" && state.status !== "failed")) {
     return;
@@ -219,8 +220,8 @@ function finalizeReviewRun(params: {
     durationMs: state.durationMs,
     attempts: state.attempts.length,
   });
-  if (finalOutcome.status === "reviewed") clearCooldown(reviewer, { env });
-  else if (isCooldownReason(finalOutcome.reason)) recordCooldown(reviewer, finalOutcome.reason, { env });
+  if (finalOutcome.status === "reviewed") clearCooldown(reviewer, { env, warn: warnCooldown });
+  else if (isCooldownReason(finalOutcome.reason)) recordCooldown(reviewer, finalOutcome.reason, { env, warn: warnCooldown });
 }
 
 type CandidateRunResult =
@@ -291,8 +292,10 @@ async function runCandidateReview(params: {
   readonly prNumber: number | null;
   readonly requestedBy: ReviewCaller | null;
   readonly env: NodeJS.ProcessEnv;
+  readonly mayFallback: boolean;
+  readonly warnCooldown: (message: string) => void;
 }): Promise<CandidateRunResult> {
-  const { rootDir, harness, effortArg, effortSource, modelOverride, reviewConfig, context, input, ledger, repoSlug, branch, prNumber, requestedBy, env } = params;
+  const { rootDir, harness, effortArg, effortSource, modelOverride, reviewConfig, context, input, ledger, repoSlug, branch, prNumber, requestedBy, env, mayFallback, warnCooldown } = params;
   const effort = resolveReviewEffort(effortArg, harness.defaultEffort);
   const model = modelOverride ?? harness.configuredModel(reviewConfig);
   const id = randomUUID();
@@ -329,6 +332,15 @@ async function runCandidateReview(params: {
     },
   });
 
+  // Flush terminal review output before writing stderr receipts/cooldowns so a stderr
+  // failure (such as EPIPE/EAGAIN) can never discard a completed review.
+  const canDeferOutput =
+    mayFallback &&
+    runResult.kind === "completed" &&
+    runResult.outcome.status === "failed" &&
+    isFallbackEligible(runResult.outcome.reason);
+  if (!canDeferOutput) flushOutput(runResult.output);
+
   const finishedAt = new Date().toISOString();
   const durationMs = Math.max(0, Math.round(performance.now() - startedMono));
   const terminalEvent: ReviewLifecycleEvent =
@@ -341,8 +353,8 @@ async function runCandidateReview(params: {
           : { type: "complete", at: finishedAt, durationMs, outcome: runResult.outcome };
 
   state = reviewLifecycleTransition(state, terminalEvent);
-  finalizeReviewRun({ ledger, machineId, id, state, reviewer: harness.name, model, effort, baseCommit: input.baseCommit, headCommit: input.headCommit, env });
-  return runResult;
+  finalizeReviewRun({ ledger, machineId, id, state, reviewer: harness.name, model, effort, baseCommit: input.baseCommit, headCommit: input.headCommit, env, warnCooldown });
+  return canDeferOutput ? runResult : { ...runResult, output: "" };
 }
 
 function flushOutput(text: string): void {
@@ -386,6 +398,12 @@ export async function review(
 ): Promise<number> {
   const env = options.env ?? process.env;
   const harnesses = options.harnesses ?? HARNESSES;
+  const warnedCooldownMessages = new Set<string>();
+  const warnCooldown = (message: string): void => {
+    if (warnedCooldownMessages.has(message)) return;
+    warnedCooldownMessages.add(message);
+    writeSync(2, `agent-tool review cooldowns warning: ${message}\n`);
+  };
   const selection = resolveReviewSelection({
     name,
     effortArg,
@@ -394,6 +412,7 @@ export async function review(
     exclude: options.exclude,
     ignoreCooldown: options.ignoreCooldown,
     env,
+    warnCooldown,
   });
   const candidates = selection.candidates.map(reviewer => harnessNamed(reviewer, harnesses));
   const effortSource: ReviewEffortSource =
@@ -415,13 +434,14 @@ export async function review(
   return await withPinnedReviewInput(rootDir, context, async input => {
     let previousFailure: PreviousFailure | null = null;
     let liveCooldowns: CooldownMap | null = null;
+    let attemptedCount = 0;
     const skippedCoolingDown: SkippedCooldownCandidate[] = [];
 
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index]!;
       const bypassCooldown = selection.ignoreCooldown || (selection.mode !== "auto" && index === 0);
       if (!bypassCooldown) {
-        liveCooldowns ??= activeCooldowns(loadCooldowns({ env }));
+        liveCooldowns ??= activeCooldowns(loadCooldowns({ env, warn: warnCooldown }));
         const active = liveCooldowns[candidate.name];
         if (active !== undefined) {
           const entry = { reviewer: candidate.name, cooldown: active };
@@ -431,7 +451,14 @@ export async function review(
         }
       }
       if (previousFailure !== null) {
-        if (await assertHeadStableBeforeFallback(rootDir, input.headCommit) === "interrupted") {
+        let stability: "ok" | "interrupted";
+        try {
+          stability = await assertHeadStableBeforeFallback(rootDir, input.headCommit);
+        } catch (error) {
+          flushOutput(previousFailure.output);
+          throw error;
+        }
+        if (stability === "interrupted") {
           flushOutput(previousFailure.output);
           return previousFailure.code;
         }
@@ -439,20 +466,18 @@ export async function review(
       }
 
       liveCooldowns = null;
+      attemptedCount += 1;
       const result = await runCandidateReview({
         rootDir, harness: candidate, effortArg, effortSource, modelOverride, reviewConfig,
         context, input, ledger, repoSlug, branch, prNumber, requestedBy: selection.requestedBy, env,
+        mayFallback: index + 1 < candidates.length,
+        warnCooldown,
       });
-      if (result.kind === "error") {
-        flushOutput(result.output);
-        throw result.error;
-      }
+      if (result.kind === "error") throw result.error;
       if (result.kind === "head-moved") {
-        flushOutput(result.output);
         throw new Error("HEAD changed during review; review the new commit again.");
       }
       if (result.kind === "interrupted" || result.outcome.status === "reviewed" || !isFallbackEligible(result.outcome.reason)) {
-        flushOutput(result.output);
         return result.code;
       }
       previousFailure = {
@@ -468,7 +493,10 @@ export async function review(
         const details = skippedCoolingDown
           .map(({ reviewer, cooldown }) => `${reviewer} (${cooldown.reason} until ${cooldown.until})`)
           .join(", ");
-        writeSync(2, `No fallback reviewer available; skipped due to active cooldown: ${details}. Pass --ignore-cooldown to override.\n`);
+        const prefix = attemptedCount > 1 ? "All attempted reviewers failed" : "No fallback reviewer available";
+        writeSync(2, `${prefix}; skipped due to active cooldown: ${details}. Pass --ignore-cooldown to override.\n`);
+      } else if (selection.mode === "explicit-fallback" && attemptedCount === 1) {
+        writeSync(2, "No eligible fallback reviewers remained after applying user configuration, --exclude, and caller self-exclusion.\n");
       }
       flushOutput(previousFailure.output);
       return previousFailure.code;

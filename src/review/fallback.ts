@@ -197,8 +197,9 @@ function resolveAutoSelection(params: {
   readonly ignoreCooldown: boolean;
   readonly env: NodeJS.ProcessEnv;
   readonly requestedBy: ReviewCaller | null;
+  readonly warnCooldown?: (message: string) => void;
 }): ResolvedReviewSelection {
-  const { userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy } = params;
+  const { userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy, warnCooldown } = params;
   const enabled = orderedEnabledReviewers(userConfig);
   if (enabled.length === 0) {
     throw new Error(`No reviewers are enabled in ${userConfig.path} (review.disabled).`);
@@ -219,7 +220,7 @@ function resolveAutoSelection(params: {
   }
   // Fail fast before taking a snapshot when every eligible candidate is already cooling down.
   if (!ignoreCooldown) {
-    const cooldowns = activeCooldowns(loadCooldowns({ env }));
+    const cooldowns = activeCooldowns(loadCooldowns({ env, ...(warnCooldown ? { warn: warnCooldown } : {}) }));
     const skipped: SkippedCooldownCandidate[] = [];
     for (const reviewer of eligible) {
       const cooldown = cooldowns[reviewer];
@@ -241,8 +242,9 @@ export function resolveReviewSelection(params: {
   readonly exclude?: readonly ReviewerName[];
   readonly ignoreCooldown?: boolean;
   readonly env: NodeJS.ProcessEnv;
+  readonly warnCooldown?: (message: string) => void;
 }): ResolvedReviewSelection {
-  const { name, effortArg, modelOverride, env } = params;
+  const { name, effortArg, modelOverride, env, warnCooldown } = params;
   if (effortArg !== undefined) resolveReviewEffort(effortArg, "high");
   const exclude = params.exclude !== undefined ? validateDistinctReviewers(params.exclude, "--exclude") : undefined;
   const fallback: ReviewFallbackSpec | undefined =
@@ -259,7 +261,7 @@ export function resolveReviewSelection(params: {
   const ignoreCooldown = params.ignoreCooldown === true;
 
   if (name === "auto") {
-    return resolveAutoSelection({ userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy });
+    return resolveAutoSelection({ userConfig, excluded, callerReviewers, ignoreCooldown, env, requestedBy, warnCooldown });
   }
   if (!isReviewerName(name)) {
     throw new Error(`Unknown harness '${name}'; choose agy, claude, codex, or opencode.`);
