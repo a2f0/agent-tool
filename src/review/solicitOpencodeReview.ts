@@ -13,6 +13,7 @@ import {
   validModelId,
 } from "./modelMetadata";
 import type { ReviewEffort } from "./reviewEffort";
+import { reviewOutputProblem } from "./reviewOutput";
 import {
   executeReviewerProcess,
   type ReviewAttempt,
@@ -153,6 +154,7 @@ export interface OpencodeJsonEvents {
   readonly costUsd?: number;
   readonly error: string | null;
   readonly apiErrorStatus: number | null;
+  readonly recoveredAfterError?: boolean;
 }
 
 function combineProviderModel(provider: unknown, model: unknown): string | null {
@@ -242,6 +244,7 @@ export function extractOpencodeJsonEvents(stdout: string): OpencodeJsonEvents {
   let error: string | null = null;
   let apiErrorStatus: number | null = null;
   const textParts = new Map<string, string>();
+  const postErrorTextParts = new Map<string, string>();
   let anonIndex = 0;
 
   for (const line of stdout.split("\n")) {
@@ -274,6 +277,7 @@ export function extractOpencodeJsonEvents(stdout: string): OpencodeJsonEvents {
             ? part.id
             : `anon-${anonIndex++}`;
         textParts.set(key, text);
+        if (error !== null) postErrorTextParts.set(key, text);
       }
       continue;
     }
@@ -301,17 +305,25 @@ export function extractOpencodeJsonEvents(stdout: string): OpencodeJsonEvents {
         (extracted.apiErrorStatus !== null
           ? `OpenCode error (HTTP ${extracted.apiErrorStatus})`
           : "OpenCode reported an error event");
+      postErrorTextParts.clear();
     }
   }
 
+  const review = joinTextParts(textParts.values());
+  const recoveredAfterError =
+    error !== null &&
+    postErrorTextParts.size > 0 &&
+    reviewOutputProblem(joinTextParts(postErrorTextParts.values())) === null;
+
   return {
     parsedAnyEvent,
-    review: joinTextParts(textParts.values()),
+    review,
     actualModel,
     ...(usage !== undefined ? { usage } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
     error,
     apiErrorStatus,
+    ...(recoveredAfterError ? { recoveredAfterError: true } : {}),
   };
 }
 
@@ -351,7 +363,7 @@ function buildOpencodeAttempt(
       }),
     };
   }
-  if (events.error !== null) {
+  if (events.error !== null && !events.recoveredAfterError) {
     process.stderr.write(`opencode review error: ${events.error}\n`);
     return {
       exitCode: 1,

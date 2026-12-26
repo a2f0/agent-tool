@@ -409,6 +409,23 @@ describe("spawnOpencodeReview", () => {
     ).toBe(1);
     expect(readFileSync(countPath, "utf8").trim().split("\n")).toHaveLength(1);
     expect(outcomes).toEqual([{ status: "failed", reason: "service-error" }]);
+
+    // Transient error followed by a recovered complete review with verdict on exit 0 succeeds.
+    const recoveredPayload = [
+      JSON.stringify({ type: "error", error: { name: "TransientError", data: { statusCode: 503 } } }),
+      JSON.stringify({
+        type: "text",
+        part: { id: "prt_ok", type: "text", text: "## Review\n\nRecovered cleanly.\n\nVERDICT: CLEAN\n" },
+      }),
+    ].join("\n") + "\n";
+    stubOpencodeRaw(recoveredPayload, 0);
+    outcomes.length = 0;
+    expect(
+      await spawnOpencodeReview("prompt", "high", stubDir, stubEnv, {
+        onOutcome: (outcome) => { outcomes.push(outcome); },
+      }),
+    ).toBe(0);
+    expect(outcomes).toEqual([{ status: "reviewed", verdict: "CLEAN" }]);
   });
 
   test("passes through a nonzero plain-text crash and classifies structured JSON errors on nonzero exit", async () => {

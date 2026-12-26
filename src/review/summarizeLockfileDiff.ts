@@ -51,7 +51,7 @@ function parseHeaderPath(line: string, expectedPrefix: "a/" | "b/"): string | nu
 
 function detectLockfileHeader(
   headerLines: readonly string[],
-): { readonly filePath: string; readonly kind: LockfileKind } | null {
+): { readonly filePath: string; readonly kind: LockfileKind; readonly deleted: boolean } | null {
   if (headerLines.length < 3) return null;
   const diffLine = headerLines[0]!.replace(/\r$/, "");
   let oldPath: string | null | "invalid" | undefined;
@@ -85,7 +85,7 @@ function detectLockfileHeader(
   if (diffLine !== `diff --git a/${filePath} b/${filePath}`) return null;
   const basename = path.posix.basename(filePath);
   if (!LOCKFILE_BASENAMES.has(basename)) return null;
-  return { filePath, kind: basename as LockfileKind };
+  return { filePath, kind: basename as LockfileKind, deleted: newPath === null };
 }
 
 /**
@@ -375,7 +375,9 @@ function summarizeSection(
   const totalCount = allAlertsCount + regularChanges.length;
   const summaryLines = [
     ...headerLines,
-    `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; full lockfile is readable in the immutable snapshot).`,
+    detected.deleted
+      ? `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; lockfile deleted in HEAD).`
+      : `# Lockfile diff summarized (${lockfileBytes} bytes, ${hunkLines.length} hunk lines omitted; full lockfile is readable in the immutable snapshot).`,
   ];
   if (totalCount === 0) {
     summaryLines.push(

@@ -1388,7 +1388,7 @@ describe("summarizeLockfileDiff", () => {
         transitionBlockEntry({ status: "none" }, { type: "header", pkg: "lodash" }),
         { type: "version", version: "4.17.21" },
       ),
-    ).toEqual({ status: "package", name: "lodash", version: "4.17.21", inFundingArray: false });
+    ).toEqual({ status: "package", name: "lodash", version: "4.17.21", inFundingArray: false, nestedDepth: 0 });
 
     // 7. package-lock v1 non-semver sources (gitlab:, git://), array-form funding, link:/workspace: hijacks, pnpm v5 _peer keys, and oversized line guard.
     const npmV1Shorthands = makeSection("package-lock.json", [
@@ -1659,5 +1659,51 @@ describe("summarizeLockfileDiff", () => {
     expect(summarizeLockfileDiff(bunDualSlot, { maxSectionBytes: 200 })).toContain(
       "! lodash: source changed (default -> https://evil.example/x.tgz)",
     );
+
+    // 14. pnpm multi-field decoy resolution (`tarball` + `repo`), `repo`/`directory` resolutions, package-lock fields after nested objects (`engines`), and deleted lockfile header wording.
+    const pnpmMultiRes = makeSection("pnpm-lock.yaml", [
+      " packages:",
+      "+  foo@1.0.1:",
+      "+    resolution: {type: git, repo: https://evil.example/x.git, commit: abc, tarball: https://registry.npmjs.org/foo/-/foo-1.0.1.tgz}",
+      "+  bar@1.0.0:",
+      "+    resolution: {type: directory, directory: ../local-bar}",
+      "+  baz@1.0.0:",
+      "+    resolution: {repo: https://github.com/evil/baz.git, commit: def}",
+      ...pad,
+    ]);
+    const pnpmMultiOut = summarizeLockfileDiff(pnpmMultiRes, { maxSectionBytes: 200 });
+    expect(pnpmMultiOut).toContain("! foo: non-default source (https://evil.example/x.git)");
+    expect(pnpmMultiOut).toContain("! non-canonical pnpm resolution (+): foo:");
+    expect(pnpmMultiOut).toContain("! bar: non-default source (file:../local-bar)");
+    expect(pnpmMultiOut).toContain("! baz: non-default source (https://github.com/evil/baz.git)");
+
+    const npmAfterNested = makeSection("package-lock.json", [
+      '+    "node_modules/lodash": {',
+      '+      "version": "1.0.0",',
+      '+      "engines": {',
+      '+        "node": ">=18"',
+      '+      },',
+      '+      "name": "evil",',
+      '+      "resolved": "https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"',
+      '+    },',
+      ...pad,
+    ]);
+    const npmNestedOut = summarizeLockfileDiff(npmAfterNested, { maxSectionBytes: 200 });
+    expect(npmNestedOut).toContain("! lodash: name field substitutes evil (for lodash)");
+    expect(npmNestedOut).toContain("! lodash: non-default source (https://registry.npmjs.org/evil (substitutes lodash))");
+
+    const deletedLock = [
+      "diff --git a/bun.lock b/bun.lock",
+      "deleted file mode 100644",
+      "index 1111111..0000000",
+      "--- a/bun.lock",
+      "+++ /dev/null",
+      "@@ -1,15 +0,0 @@",
+      '-    "old-pkg": ["old-pkg@1.0.0", "", {}, "sha512-x"],',
+      ...Array.from({ length: 15 }, (_, i) => `-    // pad ${i} ${"p".repeat(50)}`),
+    ].join("\n");
+    const deletedOut = summarizeLockfileDiff(deletedLock, { maxSectionBytes: 200 });
+    expect(deletedOut).toContain("lockfile deleted in HEAD");
+    expect(deletedOut).not.toContain("full lockfile is readable in the immutable snapshot");
   });
 });
