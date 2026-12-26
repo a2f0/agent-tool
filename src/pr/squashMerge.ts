@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 
 import { loadConfig } from "../config";
-import { prState, resolvePr, runRead, spawnExitCode } from "../git/prContext";
+import { prState, resolvePr, runRead, spawnExitCode, type PrIdentity } from "../git/prContext";
 import { assertStrictBaseFreshness } from "./baseFreshness";
 import { requirePassingMergeChecks } from "./mergeChecks";
 import {
@@ -59,10 +59,17 @@ const MERGE_PULL_REQUEST_MUTATION = `
   }
 `;
 
-interface PullRequestMergeTarget {
+export interface PullRequestMergeTarget {
   readonly baseRefName: string;
   readonly headOid: string;
   readonly id: string;
+}
+
+export interface VerifiedMergePreflight {
+  readonly pr: PrIdentity;
+  readonly mergeTarget: PullRequestMergeTarget;
+  readonly expectedHeadOid: string;
+  readonly strictBaseFreshness: boolean;
 }
 
 function recordField(value: unknown, key: string): unknown {
@@ -208,8 +215,26 @@ export function squashMerge(
   subjectArg: string | undefined,
   expectedHeadSha?: string,
   expectedBaseRef?: string,
+  verified?: VerifiedMergePreflight,
 ): number {
-  const pr = resolvePr();
+  if (verified !== undefined) {
+    if (
+      expectedHeadSha !== undefined &&
+      (verified.expectedHeadOid !== expectedHeadSha ||
+        verified.mergeTarget.headOid !== expectedHeadSha)
+    ) {
+      throw new Error("Verified preflight head does not match the requested merge head.");
+    }
+    if (
+      expectedBaseRef !== undefined &&
+      verified.mergeTarget.baseRefName !== expectedBaseRef
+    ) {
+      throw new Error(
+        `Pull request base changed from '${expectedBaseRef}' to '${verified.mergeTarget.baseRefName}'; revalidate and re-review before merging.`,
+      );
+    }
+  }
+  const pr = verified?.pr ?? resolvePr();
   const subject = resolveSubject(subjectArg, pr.title);
 
   // Validate the human-authored subject without the PR-number suffix: GitHub's
@@ -220,11 +245,15 @@ export function squashMerge(
   const baseSubject = stripPrNumberSuffix(subject);
   validateCommitSubject(rootDir, baseSubject);
   const finalSubject = appendPrNumberSuffix(baseSubject, pr.prNumber);
-  const mergeTarget = resolvePullRequestMergeTarget(pr, expectedBaseRef);
-  if (loadConfig(rootDir).merge.requireStrictBaseFreshness) {
+  const mergeTarget =
+    verified?.mergeTarget ?? resolvePullRequestMergeTarget(pr, expectedBaseRef);
+  const requireStrict = loadConfig(rootDir).merge.requireStrictBaseFreshness;
+  if (requireStrict && !verified?.strictBaseFreshness) {
     assertStrictBaseFreshness(pr.repo, mergeTarget.baseRefName);
   }
-  requirePassingMergeChecks(pr, expectedHeadSha || mergeTarget.headOid);
+  if (verified === undefined) {
+    requirePassingMergeChecks(pr, expectedHeadSha || mergeTarget.headOid);
+  }
 
   const result = spawnSync(
     "gh",

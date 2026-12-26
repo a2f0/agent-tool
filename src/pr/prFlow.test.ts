@@ -82,19 +82,23 @@ if (args[0] === "repo" && args[1] === "view") {
   } else if (fields.startsWith("number,url,state")) {
     const views = (existsSync("pr-views") ? Number(readFileSync("pr-views", "utf8")) : 0) + 1;
     writeFileSync("pr-views", String(views));
-    const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci";
+    const isConflicting = scenario === "conflicting" || scenario === "conflicting-failed-ci" || (scenario === "clean-then-conflicting" && views >= 2);
     const mergeStateStatus = scenario === "blocked" || scenario === "blocked-failed-ci"
       ? "BLOCKED"
       : scenario === "unstable-pending-ci"
         ? "UNSTABLE"
         : scenario === "unstable-then-clean"
           ? (views === 1 ? "UNSTABLE" : "CLEAN")
-          : scenario === "behind"
-            ? "BEHIND"
-            : isConflicting
-              ? "DIRTY"
-              : "CLEAN";
-    reply({number:12, url:"https://github.com/owner/repo/pull/12", state:"OPEN", title:"feat: example", headRefName:"feature", headRefOid:head, baseRefName:"production", baseRefOid:head, isDraft:false, mergeable:isConflicting ? "CONFLICTING" : "MERGEABLE", mergeStateStatus, isCrossRepository:false, mergeCommit:null});
+          : scenario === "unstable-unknown-then-clean"
+            ? (views === 1 ? "UNSTABLE" : views === 2 ? "UNKNOWN" : "CLEAN")
+            : scenario === "behind"
+              ? "BEHIND"
+              : isConflicting
+                ? "DIRTY"
+                : "CLEAN";
+    const headRefOid = scenario === "head-drift" && views >= 2 ? "b".repeat(40) : head;
+    const baseRefName = scenario === "retargeted" ? "staging" : "production";
+    reply({number:12, url:"https://github.com/owner/repo/pull/12", state:"OPEN", title:"feat: example", headRefName:"feature", headRefOid, baseRefName, baseRefOid:head, isDraft:false, mergeable:isConflicting ? "CONFLICTING" : "MERGEABLE", mergeStateStatus, isCrossRepository:false, mergeCommit:null});
   } else if (args.includes("headRefOid")) {
     reply({headRefOid:scenario === "head-drift" ? "b".repeat(40) : head});
   } else if (args.includes("state")) {
@@ -104,6 +108,15 @@ if (args[0] === "repo" && args[1] === "view") {
     process.exitCode = 1;
   } else {
     reply({number:12, state:"OPEN", title:"feat: example", baseRefName:"production", url:"https://github.com/owner/repo/pull/12"});
+  }
+} else if (args[0] === "api" && args[1] && args[1].startsWith("repos/owner/repo/git/ref/heads/")) {
+  const branch = args[1].slice("repos/owner/repo/git/ref/heads/".length).split("/").map(decodeURIComponent).join("/");
+  try {
+    const sha = execFileSync("git", ["--git-dir", ${JSON.stringify(remote)}, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch + "^{commit}"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    reply({ ref: "refs/heads/" + branch, object: { type: "commit", sha } });
+  } catch {
+    console.error("gh: Not Found (HTTP 404)");
+    process.exitCode = 1;
   }
 } else if (args[0] === "api" && args[1] === "--paginate" && args[2] === "repos/owner/repo/rules/branches/production") {
   console.log(JSON.stringify({type:"required_status_checks", ruleset_id:7, parameters:{strict_required_status_checks_policy:true, required_status_checks:[{context:"build"}]}}));
@@ -118,10 +131,10 @@ if (args[0] === "repo" && args[1] === "view") {
       process.exitCode = 1;
     } else reply({data:{mergePullRequest:{pullRequest:{state:"MERGED"}}}});
   } else {
-    // retarget-late moves the PR to staging from the second target read on, after preflight.
+    // retarget-late moves the PR to staging after initial preflight views/checks, caught by the final target read.
     const reads = (existsSync("target-reads") ? Number(readFileSync("target-reads", "utf8")) : 0) + 1;
     writeFileSync("target-reads", String(reads));
-    const retargeted = scenario === "retargeted" || (scenario === "retarget-late" && reads >= 2);
+    const retargeted = scenario === "retargeted" || scenario === "retarget-late";
     reply({data:{repository:{pullRequest:{id:"PR_test", headRefOid:head, baseRefName:retargeted ? "staging" : "production", state:"OPEN", autoMergeRequest:null, isInMergeQueue:false}}}});
   }
 } else {
@@ -342,14 +355,88 @@ describe("PR CLI flows ported from a2f0.net", () => {
       expect(behind.status).toBe(1);
       expect(behind.stderr).toContain("GitHub still requires an up-to-date branch (OPEN/MERGEABLE/BEHIND)");
 
-      // If GitHub transitions from UNSTABLE to CLEAN while checks finish, re-reading after checkSnapshot lets preflight pass.
+      // If GitHub transitions from UNSTABLE to CLEAN while checks finish, reusing checkSnapshot's after-view lets preflight pass with no 3rd view.
       rmSync(path.join(fixture, "pr-views"), { force: true });
       const settledClean = invoke("unstable-then-clean", ["pr", "preflight", head, "production", head]);
       expect(settledClean.status).toBe(0);
       expect(JSON.parse(settledClean.stdout)).toMatchObject({ ok: true, headOid: head });
-      // 1: initial readyPullRequest (UNSTABLE), 2: checkSnapshot after-view, 3: post-check readyPullRequest re-read (CLEAN).
+      // 1: initial readyPullRequest (UNSTABLE), 2: checkSnapshot after-view (CLEAN, reused directly).
+      expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("2");
+
+      // If checkSnapshot's after-view still reports UNKNOWN mergeStateStatus, preflight polls until CLEAN.
+      rmSync(path.join(fixture, "pr-views"), { force: true });
+      const settledAfterUnknown = invoke("unstable-unknown-then-clean", ["pr", "preflight", head, "production", head]);
+      expect(settledAfterUnknown.status).toBe(0);
       expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("3");
+
+      // If a CLEAN PR becomes CONFLICTING/DIRTY while checks are read, preflight catches it from afterChecksPr without an extra view.
+      rmSync(path.join(fixture, "pr-views"), { force: true });
+      const becameConflicting = invoke("clean-then-conflicting", ["pr", "preflight", head, "production", head]);
+      expect(becameConflicting.status).toBe(1);
+      expect(becameConflicting.stderr).toContain("PR conflicts with production (OPEN/CONFLICTING/DIRTY)");
+      expect(readFileSync(path.join(fixture, "pr-views"), "utf8")).toBe("2");
     }, 20_000);
+
+    test("pr merge deduplicates gh calls across preflight and squashMerge (default, strict, and versioned)", () => {
+      const readCalls = () => readFileSync(path.join(fixture, "gh-calls.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line) as string[]);
+
+      // Default merge: 1 repo view, 1 config get, 1 current-branch pr view, 1 readyPullRequest,
+      // 3 checkSnapshot (rollup, checks, after-view), 1 GraphQL merge target, 1 GraphQL mutation, 1 state confirm = 10 gh calls.
+      const defaultResult = invoke("merged", ["pr", "merge", "", head, "production"]);
+      expect(defaultResult.status).toBe(0);
+      const defaultCalls = readCalls();
+      expect(defaultCalls.filter(c => c[0] === "repo")).toHaveLength(1);
+      expect(defaultCalls.filter(c => c[0] === "config")).toHaveLength(1);
+      expect(defaultCalls.filter(c => c[0] === "pr" && c[1] === "checks")).toHaveLength(1);
+      expect(defaultCalls.filter(c => c[0] === "api" && c[1] === "graphql" && !c.some(arg => arg.includes("mutation(")))).toHaveLength(1);
+      expect(defaultCalls.filter(c => c[0] === "api" && c[1] === "graphql" && c.some(arg => arg.includes("mutation(")))).toHaveLength(1);
+      expect(defaultCalls).toHaveLength(10);
+
+      // Strict merge adds 2 ruleset verification calls once (not duplicated between preflight and squashMerge) = 12 gh calls.
+      rmSync(path.join(fixture, "gh-calls.jsonl"), { force: true });
+      rmSync(path.join(fixture, "mutation.json"), { force: true });
+      const strictConfig = path.join(temporary, "strict-count.json");
+      writeFileSync(strictConfig, JSON.stringify({
+        schemaVersion: 1,
+        merge: { requiredChecks: [{ name: "build", workflow: "CI" }], requireStrictBaseFreshness: true },
+      }));
+      const strictResult = invoke("never", ["pr", "merge", "", head, "production"], "", strictConfig);
+      expect(strictResult.status).toBe(0);
+      const strictCalls = readCalls();
+      expect(strictCalls.filter(c => c[0] === "api" && c.some(arg => arg.includes("/rules/branches/")))).toHaveLength(1);
+      expect(strictCalls.filter(c => c[0] === "api" && c.some(arg => arg.includes("/rulesets/")))).toHaveLength(1);
+      expect(strictCalls.filter(c => c[0] === "pr" && c[1] === "checks")).toHaveLength(1);
+      expect(strictCalls).toHaveLength(12);
+
+      // Versioned (!strict) merge adds 1 REST git/ref settled-base check (no second repo view or config get) = 11 gh calls.
+      const commit = (message: string) => { git("add", "."); git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", message); return git("rev-parse", "HEAD"); };
+      const remote = path.join(temporary, "remote.git");
+      writeFileSync(path.join(fixture, "package.json"), JSON.stringify({ name: "example", version: "1.0.0" }));
+      const base = commit("feat: base pkg");
+      git("push", "-q", remote, `${base}:refs/heads/production`);
+      writeFileSync(path.join(fixture, "package.json"), JSON.stringify({ name: "example", version: "1.0.1" }));
+      writeFileSync(path.join(fixture, "bump.txt"), "bump\n");
+      head = commit("feat: bump pkg");
+      git("push", "-q", remote, "feature");
+      const versionConfig = path.join(temporary, "version-count.json");
+      writeFileSync(versionConfig, JSON.stringify({
+        schemaVersion: 1,
+        merge: { requiredChecks: [{ name: "build", workflow: "CI" }] },
+        versions: { packages: ["."], lockfile: null },
+      }));
+      rmSync(path.join(fixture, "gh-calls.jsonl"), { force: true });
+      rmSync(path.join(fixture, "mutation.json"), { force: true });
+      const versionResult = invoke("merged", ["pr", "merge", "", head, "production"], "", versionConfig);
+      expect(versionResult.status).toBe(0);
+      const versionCalls = readCalls();
+      expect(versionCalls.filter(c => c[0] === "repo")).toHaveLength(1);
+      expect(versionCalls.filter(c => c[0] === "config")).toHaveLength(1);
+      expect(versionCalls.filter(c => c[0] === "api" && c[1] === "repos/owner/repo/git/ref/heads/production")).toHaveLength(1);
+      expect(versionCalls).toHaveLength(11);
+    }, 30_000);
   });
 
   test("does not report success if GitHub still reports OPEN after mutation", () => {

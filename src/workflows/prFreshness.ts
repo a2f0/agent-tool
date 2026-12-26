@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { gitEnvironment } from "../git/environment";
-import { remoteBranchHead, resolveRepositoryGitUrl } from "../git/prContext";
+import { githubBranchHead } from "../git/prContext";
 import { assert, json } from "./core";
 
 export interface BaseFreshness { branch: string; liveOid: string; behindBy: number; behind: boolean }
@@ -12,7 +12,7 @@ export interface BaseFreshness { branch: string; liveOid: string; behindBy: numb
  * the base moves.
  */
 export function baseFreshness(repo: string, head: string, branch: string, cache = new Map<string, number>()): BaseFreshness {
-  const liveOid = remoteBranchHead(resolveRepositoryGitUrl(repo), branch);
+  const liveOid = githubBranchHead(repo, branch);
   assert(liveOid, `Could not read the live ${branch} branch of ${repo}.`);
   let behindBy = cache.get(liveOid);
   if (behindBy === undefined) {

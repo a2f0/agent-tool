@@ -145,18 +145,150 @@ export function selectRepositoryGitUrl(
   throw new Error(`Unsupported or unavailable git protocol '${protocol}'.`);
 }
 
+interface CachedRepositoryUrls {
+  readonly httpsUrl: string;
+  readonly sshUrl: string;
+}
+
+const repositoryUrlsCache = new Map<string, CachedRepositoryUrls>();
+const gitProtocolCache = new Map<string, string>();
+const repositoryGitUrlCache = new Map<string, string>();
+
+function cacheEnvKey(): string {
+  return [
+    process.env.PATH ?? "",
+    process.env.GH_HOST ?? "",
+    process.env.GH_CONFIG_DIR ?? "",
+  ].join("\0");
+}
+
+/** Seed cached repository URLs from an earlier `gh repo view` in the same process. */
+export function cacheRepositoryUrls(
+  repo: string,
+  httpsUrl: string,
+  sshUrl: string,
+): void {
+  if (repo.length === 0 || httpsUrl.length === 0 || sshUrl.length === 0) {
+    return;
+  }
+  repositoryUrlsCache.set(`${cacheEnvKey()}\0${repo}`, { httpsUrl, sshUrl });
+}
+
+/** Clear memoized repository URL and git-protocol lookups (for tests). */
+export function clearRepositoryGitUrlCache(): void {
+  repositoryUrlsCache.clear();
+  gitProtocolCache.clear();
+  repositoryGitUrlCache.clear();
+}
+
 export function resolveRepositoryGitUrl(repo: string): string {
-  const repoRaw = runRead("gh", ["repo", "view", repo, "--json", "url,sshUrl"]);
-  const httpsUrl = stringField(repoRaw, "url");
-  const sshUrl = stringField(repoRaw, "sshUrl");
+  const envKey = cacheEnvKey();
+  const repoKey = `${envKey}\0${repo}`;
+  const cachedUrl = repositoryGitUrlCache.get(repoKey);
+  if (cachedUrl !== undefined) {
+    return cachedUrl;
+  }
+
+  let urls = repositoryUrlsCache.get(repoKey);
+  if (urls === undefined) {
+    const repoRaw = runRead("gh", ["repo", "view", repo, "--json", "url,sshUrl"]);
+    const httpsUrl = stringField(repoRaw, "url");
+    const sshUrl = stringField(repoRaw, "sshUrl");
+    urls = { httpsUrl, sshUrl };
+    if (httpsUrl.length > 0 && sshUrl.length > 0) {
+      repositoryUrlsCache.set(repoKey, urls);
+    }
+  }
+
   let host = "";
   try {
-    host = new URL(httpsUrl).host;
+    host = new URL(urls.httpsUrl).host;
   } catch {
     throw new Error(`Could not resolve the GitHub host for '${repo}'.`);
   }
-  const protocol = run("gh", ["config", "get", "git_protocol", "--host", host]);
-  return selectRepositoryGitUrl(protocol, httpsUrl, sshUrl);
+
+  const hostKey = `${envKey}\0${host}`;
+  let protocol = gitProtocolCache.get(hostKey);
+  if (protocol === undefined) {
+    protocol = run("gh", ["config", "get", "git_protocol", "--host", host]);
+    gitProtocolCache.set(hostKey, protocol);
+  }
+
+  const url = selectRepositoryGitUrl(protocol, urls.httpsUrl, urls.sshUrl);
+  repositoryGitUrlCache.set(repoKey, url);
+  return url;
+}
+
+const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
+
+function encodeBranchPath(branch: string): string {
+  return branch.split("/").map(encodeURIComponent).join("/");
+}
+
+/** Parse a GitHub Git References API response for an exact `refs/heads/<branch>` commit. */
+export function parseGitHubBranchRef(
+  source: string,
+  branch: string,
+): string | null {
+  const parsed = safeParse(source);
+  // GitHub returns an array of prefix-matching refs when the exact ref is absent;
+  // only an exact single-object match on `refs/heads/<branch>` counts.
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  if (fieldOf(parsed, "ref") !== `refs/heads/${branch}`) {
+    return null;
+  }
+  const object = fieldOf(parsed, "object");
+  if (fieldOf(object, "type") !== "commit") {
+    return null;
+  }
+  const sha = fieldOf(object, "sha");
+  return typeof sha === "string" && FULL_OID.test(sha) ? sha : null;
+}
+
+function isGitHubNotFound(error: unknown): boolean {
+  const parts: string[] = [];
+  if (typeof error === "object" && error !== null) {
+    const stderr = Reflect.get(error, "stderr");
+    if (typeof stderr === "string") {
+      parts.push(stderr);
+    } else if (Buffer.isBuffer(stderr)) {
+      parts.push(stderr.toString("utf8"));
+    }
+  }
+  if (error instanceof Error) {
+    parts.push(error.message);
+  }
+  return /\bHTTP 404\b/.test(parts.join("\n"));
+}
+
+/**
+ * The commit a branch points to on GitHub via the Git References REST API, or
+ * null when absent. Uses `runRead` so transient failures are retried and
+ * bounded by any active poll deadline, without spawning SSH `git ls-remote`.
+ */
+export function githubBranchHead(
+  repo: string,
+  branch: string,
+  read: typeof run = runRead,
+): string | null {
+  const parts = repo.split("/");
+  if (parts.length !== 2 || parts.some((part) => part.length === 0)) {
+    throw new Error(`Invalid repository slug '${repo}'.`);
+  }
+  try {
+    const raw = read("gh", [
+      "api",
+      `repos/${repo}/git/ref/heads/${encodeBranchPath(branch)}`,
+    ]);
+    return parseGitHubBranchRef(raw, branch);
+  } catch (error) {
+    if (isGitHubNotFound(error)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 /** The line of an `ls-remote` listing naming exactly `refs/heads/<branch>`. */
@@ -325,13 +457,16 @@ export function resolveRepoContext(): {
     "repo",
     "view",
     "--json",
-    "nameWithOwner,defaultBranchRef",
+    "nameWithOwner,defaultBranchRef,url,sshUrl",
   ]);
   const repo = infoRaw === null ? "" : stringField(infoRaw, "nameWithOwner");
   if (repo.length === 0) {
     throw new Error(
       "Could not determine repository. Ensure gh is authenticated.",
     );
+  }
+  if (infoRaw !== null) {
+    cacheRepositoryUrls(repo, stringField(infoRaw, "url"), stringField(infoRaw, "sshUrl"));
   }
   const defaultBranch = infoRaw === null ? "" : defaultBranchName(infoRaw);
 
