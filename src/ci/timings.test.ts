@@ -427,30 +427,51 @@ test("--json refuses other modes' options and a missing workflow before calling 
   expect(() => f.calls()).toThrow();
 }, 20_000);
 
-test("parseKnownRuns accepts arrays and store objects, ignores unfinished runs, and checks turbo counts under --turbo-cache", () => {
+test("parseKnownRuns accepts arrays, store objects, and JSONL, ignores unfinished runs, and checks turbo presence under --turbo-cache", () => {
   const fromArray = parseKnownRuns(JSON.stringify([{ id: 1, attempt: 1 }, { id: 2, attempt: 2, conclusion: "failure" }, { id: 3, attempt: 1, conclusion: null }, { id: 4, attempt: 1, status: "in_progress", conclusion: "success" }]), "arr.json", false);
   expect(fromArray.repo).toBeNull();
   expect(fromArray.workflow).toBeNull();
+  expect(fromArray.gate).toBeUndefined();
   expect([...fromArray.keys]).toEqual(["1:1", "2:2"]);
 
   const storeText = JSON.stringify({
     schemaVersion: 1,
     repo: "o/r",
     workflow: "ci.yml",
+    gate: "CI gate",
     runs: [
-      { id: 10, attempt: 1, conclusion: "success", turbo: null },
-      { id: 11, attempt: 1, conclusion: "success", turbo: { hit: 2, miss: 1, bypass: 0 } },
-      { id: 12, attempt: 1, conclusion: "" },
+      // Omitted turbo: unread under --turbo-cache.
+      { id: 10, attempt: 1, conclusion: "success" },
+      // Explicit turbo: null (e.g. expired logs or no executed jobs) counts as known under --turbo-cache.
+      { id: 11, attempt: 1, conclusion: "success", turbo: null },
+      { id: 12, attempt: 1, conclusion: "success", turbo: { hit: 2, miss: 1, bypass: 0 } },
+      { id: 13, attempt: 1, conclusion: "" },
     ],
   });
   const withoutTurbo = parseKnownRuns(storeText, "store.json", false);
   expect(withoutTurbo.repo).toBe("o/r");
   expect(withoutTurbo.workflow).toBe("ci.yml");
-  expect([...withoutTurbo.keys]).toEqual(["10:1", "11:1"]);
+  expect(withoutTurbo.gate).toBe("CI gate");
+  expect([...withoutTurbo.keys]).toEqual(["10:1", "11:1", "12:1"]);
   const withTurbo = parseKnownRuns(storeText, "store.json", true);
-  expect([...withTurbo.keys]).toEqual(["11:1"]);
+  expect([...withTurbo.keys]).toEqual(["11:1", "12:1"]);
 
-  for (const bad of ["{", "123", JSON.stringify({ runs: "nope" }), JSON.stringify([{ id: 0, attempt: 1 }]), JSON.stringify([{ id: 1, attempt: 0 }]), JSON.stringify({ repo: 1, runs: [] }), JSON.stringify([{ id: 1, attempt: 1, conclusion: 42 }])]) {
+  // An export explicitly marked turboCache: false skips nothing when --turbo-cache is requested.
+  const nonTurboExport = JSON.stringify({ repo: "o/r", workflow: "ci.yml", gate: null, turboCache: false, runs: [{ id: 10, attempt: 1, conclusion: "success", turbo: null }] });
+  expect([...parseKnownRuns(nonTurboExport, "export.json", true).keys]).toEqual([]);
+  expect([...parseKnownRuns(nonTurboExport, "export.json", false).keys]).toEqual(["10:1"]);
+
+  // JSONL input (including a single line or a truncated final line from an interrupted stream) parses cleanly.
+  const singleJsonl = `${JSON.stringify({ type: "run", run: { id: 21, attempt: 1, conclusion: "success" } })}\n`;
+  expect([...parseKnownRuns(singleJsonl, "one.jsonl", false).keys]).toEqual(["21:1"]);
+  const truncatedJsonl = `${JSON.stringify({ type: "run", run: { id: 21, attempt: 1, conclusion: "success", turbo: null } })}\n${JSON.stringify({ type: "summary", repo: "o/r", workflow: "ci.yml", gate: "CI gate" })}\n{"type":"run","run":{"id":22`;
+  const parsedJsonl = parseKnownRuns(truncatedJsonl, "partial.jsonl", true);
+  expect(parsedJsonl.repo).toBe("o/r");
+  expect(parsedJsonl.workflow).toBe("ci.yml");
+  expect(parsedJsonl.gate).toBe("CI gate");
+  expect([...parsedJsonl.keys]).toEqual(["21:1"]);
+
+  for (const bad of ["{", "123", JSON.stringify({ runs: "nope" }), JSON.stringify([{ id: 0, attempt: 1 }]), JSON.stringify([{ id: 1, attempt: 0 }]), JSON.stringify({ repo: 1, runs: [] }), JSON.stringify({ gate: 1, runs: [] }), JSON.stringify([{ id: 1, attempt: 1, conclusion: 42 }]), JSON.stringify([{ id: 1, attempt: 1, turbo: "bad" }]), `${singleJsonl}corrupt\n`]) {
     expect(() => parseKnownRuns(bad, "bad.json", false), bad).toThrow("--known file");
   }
 });
@@ -470,12 +491,13 @@ test("--json --known skips stored finished attempts, still fetches new attempts 
   writeFileSync(path.join(callerDir, "known.json"), JSON.stringify({
     repo: "o/r",
     workflow: "ci.yml",
+    gate: "CI gate",
     runs: [
       { id: 11, attempt: 1, conclusion: "success", turbo: { hit: 2, miss: 1, bypass: 0 } },
       // Earlier attempt 1 of run 12 does not skip attempt 2.
-      { id: 12, attempt: 1, conclusion: "failure", turbo: null },
+      { id: 12, attempt: 1, conclusion: "failure" },
       // Unfinished run 13 is not skipped.
-      { id: 13, attempt: 1, conclusion: null, turbo: null },
+      { id: 13, attempt: 1, conclusion: null },
     ],
   }));
   const result = f.runCli(["--repo", f.root, "ci", "timings", "--json", "--workflow", "ci.yml", "--gate", "CI gate", "--known", "known.json"], callerDir);
@@ -490,32 +512,34 @@ test("--json --known skips stored finished attempts, still fetches new attempts 
     "repos/o/r/actions/runs/12/attempts/2/jobs?per_page=100",
   ]);
 
-  // With --turbo-cache, a known run lacking turbo counts is re-fetched while one with turbo counts stays skipped.
+  // With --turbo-cache, an omitted turbo key is re-fetched while turbo counts or explicit turbo: null stay skipped.
   const fTurbo = githubFixture({
-    exportPages: { 1: { total: 2, runs: [listed(11, 1), listed(14, 1)] } },
+    exportPages: { 1: { total: 3, runs: [listed(11, 1), listed(14, 1), listed(16, 1)] } },
     attempts: { "14/attempts/1": [job(6, "Lint", 1, 2)] },
     log,
   });
   const turboKnown = path.join(callerDir, "turbo-known.json");
   writeFileSync(turboKnown, JSON.stringify([
     { id: 11, attempt: 1, conclusion: "success", turbo: { hit: 2, miss: 1, bypass: 0 } },
-    { id: 14, attempt: 1, conclusion: "success", turbo: null },
+    { id: 14, attempt: 1, conclusion: "success" },
+    { id: 16, attempt: 1, conclusion: "success", turbo: null },
   ]));
   const turboRes = fTurbo.timings(["--json", "--workflow", "ci.yml", "--turbo-cache", "--known", turboKnown]);
   expect(turboRes.status).toBe(0);
-  expect(JSON.parse(turboRes.stdout)).toMatchObject({ listed: 2, skipped: 1 });
+  expect(JSON.parse(turboRes.stdout)).toMatchObject({ listed: 3, skipped: 2 });
   expect(fTurbo.calls().flat().filter(arg => /\/(jobs|logs)\b/.test(arg))).toEqual([
     "repos/o/r/actions/runs/14/attempts/1/jobs?per_page=100",
     "repos/o/r/actions/jobs/6/logs",
   ]);
 
-  // When --known skips runs and the remaining delta has only a gate-less/cancelled run, --gate does not falsely fail.
+  // When --known skips runs and the remaining delta has only a gate-less/cancelled run, --gate warns on stderr without failing.
   const fCancelled = githubFixture({
     exportPages: { 1: { total: 2, runs: [listed(11, 1), listed(15, 1, "cancelled")] } },
     attempts: { "15/attempts/1": [job(7, "Lint", 1, 2, "cancelled")] },
   });
   const cancelledRes = fCancelled.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--known", turboKnown]);
   expect(cancelledRes.status).toBe(0);
+  expect(cancelledRes.stderr).toContain("none of the 1 fetched run(s) had a job named 'CI gate' (1 known run(s) skipped)");
   expect(JSON.parse(cancelledRes.stdout)).toMatchObject({ listed: 2, skipped: 1, runs: [{ id: 15, wallMs: null }] });
 }, 20_000);
 
@@ -542,9 +566,13 @@ test("--json --known rejects missing, symlinked, or mismatched files cleanly", (
   const wrongWf = path.join(f.root, "wrong-wf.json");
   writeFileSync(wrongWf, JSON.stringify({ repo: "o/r", workflow: "deploy.yml", runs: [] }));
   expect(f.timings(["--json", "--workflow", "ci.yml", "--known", wrongWf]).stderr).toContain("describes workflow 'deploy.yml', not 'ci.yml'");
+
+  const wrongGate = path.join(f.root, "wrong-gate.json");
+  writeFileSync(wrongGate, JSON.stringify({ repo: "o/r", workflow: "ci.yml", gate: "Other gate", runs: [] }));
+  expect(f.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--known", wrongGate]).stderr).toContain('used gate "Other gate", not "CI gate"');
 }, 20_000);
 
-test("--json --jsonl streams each fetched run followed by a matching summary line", () => {
+test("--json --jsonl streams each fetched run followed by a matching summary line, including --turbo-cache and gate buffering", () => {
   const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, status: "completed", event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
   const state = {
     exportPages: { 1: { total: 3, runs: [listed(11), listed(12, 2, "failure"), listed(13)] } },
@@ -557,7 +585,7 @@ test("--json --jsonl streams each fetched run followed by a matching summary lin
   };
   const f = githubFixture(state);
   const knownFile = path.join(f.root, "known.json");
-  writeFileSync(knownFile, JSON.stringify([{ id: 13, attempt: 1 }]));
+  writeFileSync(knownFile, JSON.stringify([{ id: 13, attempt: 1, turbo: { hit: 1, miss: 0, bypass: 0 } }]));
   const jsonResult = f.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--known", knownFile]);
   const jsonlResult = f.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI gate", "--known", knownFile]);
   expect(jsonResult.status).toBe(0);
@@ -570,10 +598,24 @@ test("--json --jsonl streams each fetched run followed by a matching summary lin
   const { runs: _runs, ...expectedHeaderAndSummary } = expected;
   expect(lines[2]).toEqual({ type: "summary", ...expectedHeaderAndSummary });
 
-  // A bad --gate with skipped === 0 exits 1 without emitting a summary line.
-  const badGate = githubFixture(state).timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI Gate"]);
+  // Combining --jsonl with --turbo-cache matches plain --json --turbo-cache (including buffering a leading gate-less run before flushing).
+  const fTurbo = githubFixture(state);
+  const jsonTurbo = fTurbo.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--turbo-cache"]);
+  const jsonlTurbo = fTurbo.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI gate", "--turbo-cache"]);
+  expect(jsonTurbo.status).toBe(0);
+  expect(jsonlTurbo.status).toBe(0);
+  const expectedTurbo = JSON.parse(jsonTurbo.stdout);
+  const turboLines = jsonlTurbo.stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(turboLines).toHaveLength(4);
+  expect(turboLines.slice(0, 3)).toEqual(expectedTurbo.runs.map((item: unknown) => ({ type: "run", run: item })));
+  const { runs: _turboRuns, ...expectedTurboSummary } = expectedTurbo;
+  expect(turboLines[3]).toEqual({ type: "summary", ...expectedTurboSummary });
+
+  // A bad --gate with skipped === 0 fails with nothing written to stdout and zero job logs read.
+  const badFixture = githubFixture(state);
+  const badGate = badFixture.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI Gate", "--turbo-cache"]);
   expect(badGate.status).toBe(1);
   expect(badGate.stderr).toContain("No run had a job named 'CI Gate'");
-  const badLines = badGate.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
-  expect(badLines.every(item => item.type === "run")).toBe(true);
+  expect(badGate.stdout).toBe("");
+  expect(badFixture.calls().flat().some(arg => arg.endsWith("/logs"))).toBe(false);
 }, 20_000);

@@ -23,12 +23,12 @@ successful first attempts (schemaVersion 1; docs/workflows.md lists the
 fields). --since reads every run created on or after a UTC date (--limit,
 default 20000); without it the latest --limit runs (default 100, at most 1000).
 --turbo-cache also reads every executed job's log for Turbo cache counts (slow).
---known <file> reads a JSON array of {id, attempt} objects or an object with a
-runs array (such as a previous export or run store) and skips per-run jobs and
-log reads for finished runs already present there (with --turbo-cache, only runs
-that already have Turbo counts are skipped). --jsonl streams one {"type":"run"}
-line per fetched run followed by a final {"type":"summary"} line so callers can
-save progress incrementally.
+--known <file> reads a JSON array of {id, attempt} objects, an object with a
+runs array (such as a previous export or run store), or --jsonl output and skips
+per-run jobs and log reads for finished runs already present there (with
+--turbo-cache, only runs carrying a turbo field are skipped). --jsonl streams
+one {"type":"run"} line per fetched run followed by a final {"type":"summary"}
+line so callers can save progress incrementally.
 Prints JSON; reads GitHub through gh and changes nothing.`;
 
 const JOB_FIELDS = "id, name, conclusion, startedAt: .started_at, completedAt: .completed_at";
@@ -211,6 +211,7 @@ function attemptJobs(repo: string, run: ListedRun): ExportJobInput[] {
 export interface KnownRuns {
   readonly repo: string | null;
   readonly workflow: string | null;
+  readonly gate: string | null | undefined;
   readonly keys: ReadonlySet<string>;
 }
 
@@ -218,48 +219,130 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const isNonNegInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const hasTurboCounts = (value: unknown): boolean => isRecord(value) && isNonNegInt(value.hit) && isNonNegInt(value.miss) && isNonNegInt(value.bypass);
 
+function addKnownRunItem(item: unknown, source: string, turboCache: boolean, keys: Set<string>): void {
+  assert(
+    isRecord(item) && Number.isSafeInteger(item.id) && (item.id as number) > 0 && Number.isSafeInteger(item.attempt) && (item.attempt as number) >= 1,
+    `--known file '${source}' contains a run without positive numeric id and attempt.`,
+  );
+  if ("status" in item && item.status !== undefined) {
+    assert(typeof item.status === "string", `--known file '${source}' contains a run with a non-string status.`);
+    if (item.status !== "completed") return;
+  }
+  if ("conclusion" in item && item.conclusion !== undefined) {
+    assert(item.conclusion === null || typeof item.conclusion === "string", `--known file '${source}' contains a run with an invalid conclusion.`);
+    if (item.conclusion === null || item.conclusion === "") return;
+  }
+  if ("turbo" in item && item.turbo !== undefined) {
+    assert(item.turbo === null || hasTurboCounts(item.turbo), `--known file '${source}' contains a run with an invalid turbo field.`);
+  }
+  // Under --turbo-cache, an explicit `turbo` property (including `null` for runs with no jobs or expired logs) means logs were already checked; an omitted property means they were not.
+  if (turboCache && (!("turbo" in item) || item.turbo === undefined)) return;
+  keys.add(`${item.id}:${item.attempt}`);
+}
+
+function readKnownMetadata(value: Record<string, unknown>, source: string): { repo: string | null; workflow: string | null; gate: string | null | undefined; turboCache: boolean | undefined } {
+  assert(value.repo === undefined || value.repo === null || typeof value.repo === "string", `--known file '${source}' has a non-string repo field.`);
+  assert(value.workflow === undefined || value.workflow === null || typeof value.workflow === "string", `--known file '${source}' has a non-string workflow field.`);
+  assert(value.gate === undefined || value.gate === null || typeof value.gate === "string", `--known file '${source}' has a non-string gate field.`);
+  assert(value.turboCache === undefined || typeof value.turboCache === "boolean", `--known file '${source}' has a non-boolean turboCache field.`);
+  return {
+    repo: typeof value.repo === "string" ? value.repo : null,
+    workflow: typeof value.workflow === "string" ? value.workflow : null,
+    gate: "gate" in value && value.gate !== undefined ? (value.gate as string | null) : undefined,
+    turboCache: typeof value.turboCache === "boolean" ? value.turboCache : undefined,
+  };
+}
+
+function parseKnownJsonl(text: string, source: string, turboCache: boolean): KnownRuns {
+  const endedWithNewline = /\r?\n$/.test(text);
+  const rawLines = text.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") rawLines.pop();
+  const keys = new Set<string>();
+  let repo: string | null = null;
+  let workflow: string | null = null;
+  let gate: string | null | undefined = undefined;
+  let validRecords = 0;
+  for (let index = 0; index < rawLines.length; index++) {
+    const line = rawLines[index]!;
+    if (!line.trim()) continue;
+    let record: unknown;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      // Tolerate a truncated trailing line (no newline) from an interrupted `--jsonl` stream once prior records parsed.
+      if (!endedWithNewline && index === rawLines.length - 1 && validRecords > 0) break;
+      throw new Error(`--known file '${source}' is not valid JSON.`);
+    }
+    assert(isRecord(record) && (record.type === "run" || record.type === "summary"), `--known file '${source}' is not valid JSON or ci timings JSONL.`);
+    validRecords++;
+    if (record.type === "run") {
+      addKnownRunItem(record.run, source, turboCache, keys);
+    } else {
+      const meta = readKnownMetadata(record, source);
+      if (meta.repo !== null) {
+        assert(repo === null || repo === meta.repo, `--known file '${source}' mixes repositories '${repo}' and '${meta.repo}'.`);
+        repo = meta.repo;
+      }
+      if (meta.workflow !== null) {
+        assert(workflow === null || workflow === meta.workflow, `--known file '${source}' mixes workflows '${workflow}' and '${meta.workflow}'.`);
+        workflow = meta.workflow;
+      }
+      if (meta.gate !== undefined) {
+        assert(gate === undefined || gate === meta.gate, `--known file '${source}' mixes gates ${JSON.stringify(gate)} and ${JSON.stringify(meta.gate)}.`);
+        gate = meta.gate;
+      }
+    }
+  }
+  assert(validRecords > 0, `--known file '${source}' is not valid JSON.`);
+  return { repo, workflow, gate, keys };
+}
+
 /**
- * Parse a `--known` file: either a JSON array of `{id, attempt}` records or an
- * object with a `runs` array (such as a previous `ci timings --json` export or
- * a caller's run store). Runs without a conclusion (or with a non-completed
- * status) are not skipped, and with `--turbo-cache` only runs that already have
- * Turbo counts are skipped.
+ * Parse a `--known` file: a JSON array of `{id, attempt}` records, an object
+ * with a `runs` array (such as a previous `ci timings --json` export or caller
+ * run store), or `--jsonl` output (tolerating a truncated final line from an
+ * interrupted run). Runs without a conclusion (or with a non-completed status)
+ * are not skipped; under `--turbo-cache`, only runs with a `turbo` property
+ * (including `null` for runs whose logs were already checked) are skipped.
  */
 export function parseKnownRuns(text: string, source: string, turboCache: boolean): KnownRuns {
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new Error(`--known file '${source}' is not valid JSON.`); }
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return parseKnownJsonl(text, source, turboCache);
+  }
+  if (isRecord(parsed) && (parsed.type === "run" || parsed.type === "summary")) {
+    return parseKnownJsonl(text, source, turboCache);
+  }
   let repo: string | null = null;
   let workflow: string | null = null;
+  let gate: string | null | undefined = undefined;
+  let exportTurboCache: boolean | undefined = undefined;
   let items: unknown[];
   if (Array.isArray(parsed)) {
     items = parsed;
   } else if (isRecord(parsed) && Array.isArray(parsed.runs)) {
-    assert(parsed.repo === undefined || parsed.repo === null || typeof parsed.repo === "string", `--known file '${source}' has a non-string repo field.`);
-    assert(parsed.workflow === undefined || parsed.workflow === null || typeof parsed.workflow === "string", `--known file '${source}' has a non-string workflow field.`);
-    repo = typeof parsed.repo === "string" ? parsed.repo : null;
-    workflow = typeof parsed.workflow === "string" ? parsed.workflow : null;
+    const meta = readKnownMetadata(parsed, source);
+    repo = meta.repo;
+    workflow = meta.workflow;
+    gate = meta.gate;
+    exportTurboCache = meta.turboCache;
     items = parsed.runs;
   } else {
-    throw new Error(`--known file '${source}' must be a JSON array of runs or an object with a 'runs' array.`);
+    throw new Error(`--known file '${source}' must be a JSON array of runs, an object with a 'runs' array, or ci timings JSONL.`);
   }
   const keys = new Set<string>();
+  const skipForTurbo = turboCache && exportTurboCache === false;
   for (const item of items) {
-    assert(
-      isRecord(item) && Number.isSafeInteger(item.id) && (item.id as number) > 0 && Number.isSafeInteger(item.attempt) && (item.attempt as number) >= 1,
-      `--known file '${source}' contains a run without positive numeric id and attempt.`,
-    );
-    if ("status" in item && item.status !== undefined) {
-      assert(typeof item.status === "string", `--known file '${source}' contains a run with a non-string status.`);
-      if (item.status !== "completed") continue;
+    if (skipForTurbo) {
+      // Still validate run records so malformed files fail fast, but do not skip them under --turbo-cache.
+      addKnownRunItem(item, source, false, new Set<string>());
+      continue;
     }
-    if ("conclusion" in item && item.conclusion !== undefined) {
-      assert(item.conclusion === null || typeof item.conclusion === "string", `--known file '${source}' contains a run with an invalid conclusion.`);
-      if (item.conclusion === null || item.conclusion === "") continue;
-    }
-    if (turboCache && !hasTurboCounts(item.turbo)) continue;
-    keys.add(`${item.id}:${item.attempt}`);
+    addKnownRunItem(item, source, turboCache, keys);
   }
-  return { repo, workflow, keys };
+  return { repo, workflow, gate, keys };
 }
 
 function readKnownRuns(filePath: string, turboCache: boolean): KnownRuns {
@@ -278,6 +361,8 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   if (known) {
     assert(known.repo === null || known.repo === repo, `--known file describes '${known.repo}', not '${repo}'.`);
     assert(known.workflow === null || known.workflow === args.workflow, `--known file describes workflow '${known.workflow}', not '${args.workflow}'.`);
+    const expectedGate = args.gate ?? null;
+    assert(known.gate === undefined || known.gate === expectedGate, `--known file used gate ${JSON.stringify(known.gate)}, not ${JSON.stringify(expectedGate)}.`);
   }
   const listed = listCompletedRuns(repo, { workflow: args.workflow, branch: args.branch, event: args.event }, { since, limit: count }, <T,>(readArgs: string[]) => JSON.parse(readWaitingOnRateLimit(readArgs)) as T);
   const toFetch = known ? listed.runs.filter(run => !known.keys.has(`${run.id}:${run.attempt}`)) : listed.runs;
@@ -296,36 +381,52 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
     skipped,
     complete: listed.complete,
   };
-  const assertGatePresent = (sawExecutedJobs: boolean, sawGateJob: boolean) => {
-    // Only assert against fetched runs when nothing was skipped; otherwise the unfetched delta may legitimately hold only cancelled or gate-less runs.
-    assert(
-      args.gate === undefined || skipped > 0 || !sawExecutedJobs || sawGateJob,
-      `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`,
-    );
+  const checkGate = (sawExecutedJobs: boolean, sawGateJob: boolean) => {
+    if (args.gate === undefined || !sawExecutedJobs || sawGateJob) return;
+    if (skipped > 0) {
+      writeSync(2, `ci timings: none of the ${toFetch.length} fetched run(s) had a job named '${args.gate}' (${skipped} known run(s) skipped).\n`);
+      return;
+    }
+    throw new Error(`No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
   };
   if (args.jsonl) {
     const entries: ExportedRunEntry[] = [];
     let sawExecutedJobs = false, sawGateJob = false;
+    let gateVerified = args.gate === undefined || skipped > 0;
+    const pending: { run: ListedRun; jobs: ExportJobInput[]; executed: (TimedJob & { startedAt: string; completedAt: string })[] }[] = [];
+    const emitRun = (item: { run: ListedRun; jobs: ExportJobInput[]; executed: (TimedJob & { startedAt: string; completedAt: string })[] }) => {
+      const input: ExportRunInput = args.turboCache
+        ? { ...item.run, jobs: item.jobs, turbo: Object.fromEntries(item.executed.map(job => [job.id, jobTurbo(repo, job.id)])) }
+        : { ...item.run, jobs: item.jobs };
+      const entry = exportRun(input, { gate: args.gate, turboCache: args.turboCache });
+      entries.push(entry);
+      writeSync(1, `${JSON.stringify({ type: "run", run: entry.record })}\n`);
+    };
     for (const run of toFetch) {
       const runJobs = attemptJobs(repo, run);
       const executed = executedJobs(runJobs);
       if (executed.length) sawExecutedJobs = true;
-      if (args.gate !== undefined && executed.some(job => job.name === args.gate)) sawGateJob = true;
-      const input: ExportRunInput = args.turboCache
-        ? { ...run, jobs: runJobs, turbo: Object.fromEntries(executed.map(job => [job.id, jobTurbo(repo, job.id)])) }
-        : { ...run, jobs: runJobs };
-      const entry = exportRun(input, { gate: args.gate, turboCache: args.turboCache });
-      entries.push(entry);
-      writeSync(1, `${JSON.stringify({ type: "run", run: entry.record })}\n`);
+      if (args.gate !== undefined && executed.some(job => job.name === args.gate)) {
+        sawGateJob = true;
+        gateVerified = true;
+      }
+      const item = { run, jobs: runJobs, executed };
+      if (!gateVerified) {
+        pending.push(item);
+      } else {
+        while (pending.length) emitRun(pending.shift()!);
+        emitRun(item);
+      }
     }
-    assertGatePresent(sawExecutedJobs, sawGateJob);
+    checkGate(sawExecutedJobs, sawGateJob);
+    while (pending.length) emitRun(pending.shift()!);
     const summary = summarizeExportedRuns(entries, { turboCache: args.turboCache });
     writeSync(1, `${JSON.stringify({ type: "summary", ...header, summary })}\n`);
     return 0;
   }
   const withJobs = toFetch.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
   // Checked before any log read, the slow part of a backfill.
-  assertGatePresent(
+  checkGate(
     withJobs.some(run => executedJobs(run.jobs).length > 0),
     args.gate !== undefined && withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate)),
   );

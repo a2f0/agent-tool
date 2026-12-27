@@ -547,8 +547,9 @@ deadline does that error end the wait, so the timeout stays the bound.
 
 Every read-only `gh` call, in these commands and the rest of agent-tool, is
 retried after a transient failure: a network error (`i/o timeout`,
-`connection reset`, `broken pipe`, `EOF`, `TLS handshake timeout`, a client
-deadline), HTTP 502, 503, or 504, or GraphQL's own query timeout. That includes
+`connection reset`, `broken pipe`, `EOF`, `unexpected end of JSON input`,
+`TLS handshake timeout`, a client deadline), HTTP 502, 503, or 504, or GraphQL's
+own query timeout. That includes
 the GitHub Git references REST call `pr checks`, `pr context`, `pr cancel-runs`,
 `pr preflight`, and `pr merge` use to read the live base branch tip without
 opening an SSH connection. So is every
@@ -1084,22 +1085,30 @@ runs that start or finish while it pages cannot shift a page. Reads are
 serial: one listing read per 100 runs (plus a few per crowded window), then one
 jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
 about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. Pass
-`--known <file>` (a JSON array of `{id, attempt}` objects, or an object with a
-`runs` array such as an earlier export or caller run store; optional `repo` and
-`workflow` fields must match when present) to skip the per-run jobs and log
-reads for finished attempts the caller already holds, so incremental refreshes
-scale with new runs rather than window size. Runs in `--known` with a null or
-empty `conclusion`, a non-`completed` `status`, or (with `--turbo-cache`) no
-`turbo` counts are still fetched. Pass `--jsonl` with `--json` to stream one
-`{"type":"run","run":...}` JSON line per fetched run followed by a final
-`{"type":"summary",...}` line containing the top-level metadata and `summary`,
-so callers can save progress incrementally without losing work if interrupted.
-When GitHub reports a rate limit, the export waits for the core limit's reset time
-from `gh api rate_limit` (at most about an hour), or a minute per attempt when
-the core limit is not exhausted (a secondary limit), and reads again, up to
-three times per read. A `--gate` that names no job that ran in any run exits 1 after the
-jobs reads when no runs were skipped via `--known`. `--turbo-cache` then reads the log of every job that ran, one more
-read per job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
+`--known <file>` (a JSON array of `{id, attempt}` objects, an object with a
+`runs` array such as an earlier export or caller run store, or `--jsonl`
+output—tolerating a truncated final line from an interrupted stream; optional
+`repo`, `workflow`, and `gate` fields must match when present) to skip the
+per-run jobs and log reads for finished attempts the caller already holds, so
+incremental refreshes scale with new runs rather than window size. Runs in
+`--known` with a null or empty `conclusion`, a non-`completed` `status`, or
+(with `--turbo-cache`) an omitted `turbo` field (or an export marked
+`turboCache: false`) are still fetched; an explicit `turbo: null` counts as
+already checked so expired logs are not retried on every refresh. Pass `--jsonl`
+with `--json` to stream one `{"type":"run","run":...}` JSON line per fetched run
+followed by a final `{"type":"summary",...}` line containing the top-level
+metadata and `summary`, so callers can save progress incrementally without
+losing work if interrupted. When GitHub reports a rate limit, the export waits
+for the core limit's reset time from `gh api rate_limit` (at most about an
+hour), or a minute per attempt when the core limit is not exhausted (a secondary
+limit), and reads again, up to three times per read. A `--gate` that names no
+job that ran in any run exits 1 when no runs were skipped via `--known` (without
+reading job logs, and in `--jsonl` mode runs are buffered until `--gate` is
+confirmed so nothing is streamed on a mistyped gate); when runs were skipped via
+`--known`, it warns on stderr instead of failing. With `--turbo-cache`, plain
+`--json` reads job logs after all jobs reads and the gate check, while `--jsonl`
+reads each run's logs as it streams (after `--gate` is confirmed): one read per
+executed job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
 no longer serves (HTTP 404 or 410) counts as `null`, and any other failure
 exits 1.
 
