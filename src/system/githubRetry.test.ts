@@ -117,7 +117,7 @@ test("the current branch's PR lookup retries a transient failure but not a missi
 }, 15_000);
 
 test("transient failures are network and server errors, never client errors", () => {
-  for (const text of [TIMEOUT, "read: connection reset by peer", "write: broken pipe", 'Post "https://api.github.com/graphql": EOF', "unexpected EOF", "net/http: TLS handshake timeout", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "gh: Bad Gateway (HTTP 502)", "HTTP 504: Gateway Timeout", "GraphQL: Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug."]) {
+  for (const text of [TIMEOUT, "read: connection reset by peer", "write: broken pipe", 'Post "https://api.github.com/graphql": EOF', "unexpected EOF", "unexpected end of JSON input", "net/http: TLS handshake timeout", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)", "gh: Bad Gateway (HTTP 502)", "HTTP 504: Gateway Timeout", "GraphQL: Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug."]) {
     expect([text, transientGitHubFailure(text)]).toEqual([text, true]);
   }
   for (const text of ["gh: Server Error (HTTP 500)", "HTTP 403: Resource not accessible by integration", "gh: Reference does not exist (HTTP 422)", "fatal: not a git repository", "spawnSync gh ENOENT", "gh pr view did not finish within 15 seconds; stopped it."]) {

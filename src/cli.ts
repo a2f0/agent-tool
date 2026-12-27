@@ -159,7 +159,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
   if (command === "run") return runCommand(args);
   if (command === "ci") {
     const action = args.shift();
-    if (action === "timings") return ciTimingsCommand(args);
+    if (action === "timings") return ciTimingsCommand(args, invoked);
     usage(action === "gate", "Usage: ci gate <needs.json|-> [--policy policy.json] | ci timings [options]");
     return gateCommand(args, invoked);
   }
