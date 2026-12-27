@@ -58,7 +58,7 @@ export interface TimingSummary {
   jobs: JobStats[];
 }
 
-type ExecutedJob = TimedJob & { startedAt: string; completedAt: string };
+export type ExecutedJob = TimedJob & { startedAt: string; completedAt: string };
 
 /** One run's critical path, or why it has none: no job executed, or the named gate job is missing. */
 export type RunMeasure =

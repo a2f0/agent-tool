@@ -461,10 +461,16 @@ test("parseKnownRuns accepts arrays, store objects, and JSONL, ignores unfinishe
   expect([...parseKnownRuns(nonTurboExport, "export.json", true).keys]).toEqual([]);
   expect([...parseKnownRuns(nonTurboExport, "export.json", false).keys]).toEqual(["10:1"]);
 
-  // JSONL input (including a single line or a truncated final line from an interrupted stream) parses cleanly.
-  const singleJsonl = `${JSON.stringify({ type: "run", run: { id: 21, attempt: 1, conclusion: "success" } })}\n`;
-  expect([...parseKnownRuns(singleJsonl, "one.jsonl", false).keys]).toEqual(["21:1"]);
-  const truncatedJsonl = `${JSON.stringify({ type: "run", run: { id: 21, attempt: 1, conclusion: "success", turbo: null } })}\n${JSON.stringify({ type: "summary", repo: "o/r", workflow: "ci.yml", gate: "CI gate" })}\n{"type":"run","run":{"id":22`;
+  // Empty file yields zero known runs so resuming an early interrupted stream works cleanly.
+  expect(parseKnownRuns("", "empty.jsonl", false)).toEqual({ repo: null, workflow: null, gate: undefined, keys: new Set() });
+  expect(parseKnownRuns("   \n", "blank.jsonl", true)).toEqual({ repo: null, workflow: null, gate: undefined, keys: new Set() });
+
+  // JSONL input (including a single line, per-run metadata, or a truncated final line from an interrupted stream) parses cleanly.
+  const singleJsonl = `${JSON.stringify({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: { id: 21, attempt: 1, conclusion: "success" } })}\n`;
+  const parsedSingle = parseKnownRuns(singleJsonl, "one.jsonl", false);
+  expect(parsedSingle).toMatchObject({ repo: "o/r", workflow: "ci.yml", gate: "CI gate" });
+  expect([...parsedSingle.keys]).toEqual(["21:1"]);
+  const truncatedJsonl = `${JSON.stringify({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: { id: 21, attempt: 1, conclusion: "success", turbo: null } })}\n{"type":"run","run":{"id":22`;
   const parsedJsonl = parseKnownRuns(truncatedJsonl, "partial.jsonl", true);
   expect(parsedJsonl.repo).toBe("o/r");
   expect(parsedJsonl.workflow).toBe("ci.yml");
@@ -574,11 +580,12 @@ test("--json --known rejects missing, symlinked, or mismatched files cleanly", (
 
 test("--json --jsonl streams each fetched run followed by a matching summary line, including --turbo-cache and gate buffering", () => {
   const listed = (id: number, attempt = 1, conclusion = "success") => ({ id, status: "completed", event: "pull_request", attempt, conclusion, createdAt: at(0), startedAt: at(0), updatedAt: at(10) });
+  // Ordering by id desc puts gate-less run 14 first, exercising buffering until run 13 confirms `CI gate`.
   const state = {
-    exportPages: { 1: { total: 3, runs: [listed(11), listed(12, 2, "failure"), listed(13)] } },
+    exportPages: { 1: { total: 3, runs: [listed(11), listed(14, 2, "failure"), listed(13)] } },
     attempts: {
       "11/attempts/1": [{ ...job(1, "Lint", 1, 4), createdAt: at(0) }, job(2, "CI gate", 4, 5)],
-      "12/attempts/2": [job(3, "Lint", 1, 2, "failure")],
+      "14/attempts/2": [job(3, "Lint", 1, 2, "failure")],
       "13/attempts/1": [job(4, "Lint", 1, 3), job(5, "CI gate", 3, 4)],
     },
     log,
@@ -593,12 +600,12 @@ test("--json --jsonl streams each fetched run followed by a matching summary lin
   const expected = JSON.parse(jsonResult.stdout);
   const lines = jsonlResult.stdout.trim().split("\n").map(line => JSON.parse(line));
   expect(lines).toHaveLength(3);
-  expect(lines[0]).toEqual({ type: "run", run: expected.runs[0] });
-  expect(lines[1]).toEqual({ type: "run", run: expected.runs[1] });
+  expect(lines[0]).toEqual({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: expected.runs[0] });
+  expect(lines[1]).toEqual({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: expected.runs[1] });
   const { runs: _runs, ...expectedHeaderAndSummary } = expected;
   expect(lines[2]).toEqual({ type: "summary", ...expectedHeaderAndSummary });
 
-  // Combining --jsonl with --turbo-cache matches plain --json --turbo-cache (including buffering a leading gate-less run before flushing).
+  // Combining --jsonl with --turbo-cache buffers leading gate-less run 14 until run 13 confirms `CI gate`, preserves order [14, 13, 11], and matches plain --json --turbo-cache.
   const fTurbo = githubFixture(state);
   const jsonTurbo = fTurbo.timings(["--json", "--workflow", "ci.yml", "--gate", "CI gate", "--turbo-cache"]);
   const jsonlTurbo = fTurbo.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI gate", "--turbo-cache"]);
@@ -607,9 +614,29 @@ test("--json --jsonl streams each fetched run followed by a matching summary lin
   const expectedTurbo = JSON.parse(jsonTurbo.stdout);
   const turboLines = jsonlTurbo.stdout.trim().split("\n").map(line => JSON.parse(line));
   expect(turboLines).toHaveLength(4);
-  expect(turboLines.slice(0, 3)).toEqual(expectedTurbo.runs.map((item: unknown) => ({ type: "run", run: item })));
+  expect(turboLines.slice(0, 3)).toEqual(expectedTurbo.runs.map((item: unknown) => ({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: item })));
+  expect(turboLines.slice(0, 3).map((item: { run: { id: number } }) => item.run.id)).toEqual([14, 13, 11]);
   const { runs: _turboRuns, ...expectedTurboSummary } = expectedTurbo;
   expect(turboLines[3]).toEqual({ type: "summary", ...expectedTurboSummary });
+
+  // Resuming from an interrupted --jsonl stream (run lines only, no summary) still enforces --gate consistency.
+  const partialJsonl = path.join(f.root, "partial.jsonl");
+  writeFileSync(partialJsonl, `${JSON.stringify(turboLines[0])}\n`);
+  const mismatchedResume = f.timings(["--json", "--workflow", "ci.yml", "--gate", "Other gate", "--known", partialJsonl]);
+  expect(mismatchedResume.status).toBe(1);
+  expect(mismatchedResume.stderr).toContain('used gate "CI gate", not "Other gate"');
+
+  // When --gate is set and no run executed any job, buffered runs flush at EOF cleanly.
+  const noJobsFixture = githubFixture({
+    exportPages: { 1: { total: 1, runs: [listed(20, 1, "skipped")] } },
+    attempts: { "20/attempts/1": [job(9, "Docs", 0, 0, "skipped")] },
+  });
+  const noJobsRes = noJobsFixture.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI gate"]);
+  expect(noJobsRes.status).toBe(0);
+  const noJobsLines = noJobsRes.stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(noJobsLines).toHaveLength(2);
+  expect(noJobsLines[0]).toMatchObject({ type: "run", repo: "o/r", workflow: "ci.yml", gate: "CI gate", run: { id: 20, wallMs: null } });
+  expect(noJobsLines[1]).toMatchObject({ type: "summary", listed: 1, skipped: 0, complete: true });
 
   // A bad --gate with skipped === 0 fails with nothing written to stdout and zero job logs read.
   const badFixture = githubFixture(state);

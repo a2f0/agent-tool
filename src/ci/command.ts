@@ -4,7 +4,7 @@ import path from "node:path";
 import { runRead } from "../git/prContext";
 import { readRegularFile } from "../system/files";
 import { assert, flag, json, option, output, repository } from "../workflows/core";
-import { type ExportedRunEntry, type ExportJobInput, type ExportRunInput, executedJobs, exportRun, exportRuns, parseJobLog, runSteps, summarizeExportedRuns, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
+import { type ExecutedJob, type ExportedRunEntry, type ExportJobInput, type ExportRunInput, executedJobs, exportRun, exportRuns, parseJobLog, runSteps, summarizeExportedRuns, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
 
 export const CI_TIMINGS_USAGE = `Usage: agent-tool ci timings [--workflow <file|id>] [--branch <name>] [--event <event>] [--limit <n>] [--gate <job>] [--threshold <minutes>]
        agent-tool ci timings --run <run-id> [--min-seconds <n>]
@@ -262,6 +262,21 @@ function parseKnownJsonl(text: string, source: string, turboCache: boolean): Kno
   let workflow: string | null = null;
   let gate: string | null | undefined = undefined;
   let validRecords = 0;
+  const mergeMeta = (record: Record<string, unknown>) => {
+    const meta = readKnownMetadata(record, source);
+    if (meta.repo !== null) {
+      assert(repo === null || repo === meta.repo, `--known file '${source}' mixes repositories '${repo}' and '${meta.repo}'.`);
+      repo = meta.repo;
+    }
+    if (meta.workflow !== null) {
+      assert(workflow === null || workflow === meta.workflow, `--known file '${source}' mixes workflows '${workflow}' and '${meta.workflow}'.`);
+      workflow = meta.workflow;
+    }
+    if (meta.gate !== undefined) {
+      assert(gate === undefined || gate === meta.gate, `--known file '${source}' mixes gates ${JSON.stringify(gate)} and ${JSON.stringify(meta.gate)}.`);
+      gate = meta.gate;
+    }
+  };
   for (let index = 0; index < rawLines.length; index++) {
     const line = rawLines[index]!;
     if (!line.trim()) continue;
@@ -275,37 +290,24 @@ function parseKnownJsonl(text: string, source: string, turboCache: boolean): Kno
     }
     assert(isRecord(record) && (record.type === "run" || record.type === "summary"), `--known file '${source}' is not valid JSON or ci timings JSONL.`);
     validRecords++;
-    if (record.type === "run") {
-      addKnownRunItem(record.run, source, turboCache, keys);
-    } else {
-      const meta = readKnownMetadata(record, source);
-      if (meta.repo !== null) {
-        assert(repo === null || repo === meta.repo, `--known file '${source}' mixes repositories '${repo}' and '${meta.repo}'.`);
-        repo = meta.repo;
-      }
-      if (meta.workflow !== null) {
-        assert(workflow === null || workflow === meta.workflow, `--known file '${source}' mixes workflows '${workflow}' and '${meta.workflow}'.`);
-        workflow = meta.workflow;
-      }
-      if (meta.gate !== undefined) {
-        assert(gate === undefined || gate === meta.gate, `--known file '${source}' mixes gates ${JSON.stringify(gate)} and ${JSON.stringify(meta.gate)}.`);
-        gate = meta.gate;
-      }
-    }
+    mergeMeta(record);
+    if (record.type === "run") addKnownRunItem(record.run, source, turboCache, keys);
   }
   assert(validRecords > 0, `--known file '${source}' is not valid JSON.`);
   return { repo, workflow, gate, keys };
 }
 
 /**
- * Parse a `--known` file: a JSON array of `{id, attempt}` records, an object
- * with a `runs` array (such as a previous `ci timings --json` export or caller
- * run store), or `--jsonl` output (tolerating a truncated final line from an
- * interrupted run). Runs without a conclusion (or with a non-completed status)
- * are not skipped; under `--turbo-cache`, only runs with a `turbo` property
- * (including `null` for runs whose logs were already checked) are skipped.
+ * Parse a `--known` file: empty (zero known runs), a JSON array of `{id, attempt}`
+ * records, an object with a `runs` array (such as a previous `ci timings --json`
+ * export or caller run store), or `--jsonl` output (tolerating a truncated final
+ * line from an interrupted run). Runs without a conclusion (or with a
+ * non-completed status) are not skipped; under `--turbo-cache`, only runs with a
+ * `turbo` property (including `null` for runs whose logs were already checked)
+ * are skipped.
  */
 export function parseKnownRuns(text: string, source: string, turboCache: boolean): KnownRuns {
+  if (!text.trim()) return { repo: null, workflow: null, gate: undefined, keys: new Set<string>() };
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -352,6 +354,60 @@ function readKnownRuns(filePath: string, turboCache: boolean): KnownRuns {
   return parseKnownRuns(read.contents, filePath, turboCache);
 }
 
+interface BufferedRunItem {
+  readonly run: ListedRun;
+  readonly jobs: ExportJobInput[];
+  readonly executed: ExecutedJob[];
+}
+
+export type JsonlStreamState =
+  | { readonly status: "buffering"; readonly pending: readonly BufferedRunItem[]; readonly sawExecutedJobs: boolean }
+  | { readonly status: "streaming"; readonly sawExecutedJobs: boolean; readonly sawGateJob: boolean };
+
+export type JsonlStreamEvent =
+  | { readonly type: "fetched"; readonly item: BufferedRunItem; readonly hasGate: boolean }
+  | { readonly type: "eof" };
+
+/**
+ * Pure state machine for `--jsonl` streaming: while `--gate` has not yet been
+ * confirmed (and no known runs were skipped), fetched runs buffer so a mistyped
+ * gate fails before emitting stdout or reading job logs; once confirmed (or at
+ * EOF when no job ran), buffered runs flush in order and subsequent runs stream.
+ */
+export function jsonlStreamTransition(
+  state: JsonlStreamState,
+  event: JsonlStreamEvent,
+): { readonly state: JsonlStreamState; readonly flush: readonly BufferedRunItem[]; readonly gateMissing: boolean } {
+  if (event.type === "fetched") {
+    const hasExecuted = event.item.executed.length > 0;
+    if (state.status === "streaming") {
+      return {
+        state: { status: "streaming", sawExecutedJobs: state.sawExecutedJobs || hasExecuted, sawGateJob: state.sawGateJob || event.hasGate },
+        flush: [event.item],
+        gateMissing: false,
+      };
+    }
+    const sawExecutedJobs = state.sawExecutedJobs || hasExecuted;
+    if (event.hasGate) {
+      return {
+        state: { status: "streaming", sawExecutedJobs, sawGateJob: true },
+        flush: [...state.pending, event.item],
+        gateMissing: false,
+      };
+    }
+    return {
+      state: { status: "buffering", pending: [...state.pending, event.item], sawExecutedJobs },
+      flush: [],
+      gateMissing: false,
+    };
+  }
+  if (state.status === "buffering") {
+    if (state.sawExecutedJobs) return { state, flush: [], gateMissing: true };
+    return { state: { status: "streaming", sawExecutedJobs: false, sawGateJob: false }, flush: state.pending, gateMissing: false };
+  }
+  return { state, flush: [], gateMissing: state.sawExecutedJobs && !state.sawGateJob };
+}
+
 function ciTimingsExport(args: { workflow?: string; branch?: string; event?: string; gate?: string; since?: string; limit?: string; turboCache: boolean; knownFile?: string; jsonl: boolean }): number {
   assert(args.workflow !== undefined, "--json needs --workflow: the export describes one workflow.");
   const since = args.since === undefined ? undefined : parseSinceDate(args.since);
@@ -381,8 +437,8 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
     skipped,
     complete: listed.complete,
   };
-  const checkGate = (sawExecutedJobs: boolean, sawGateJob: boolean) => {
-    if (args.gate === undefined || !sawExecutedJobs || sawGateJob) return;
+  const reportMissingGate = () => {
+    if (args.gate === undefined) return;
     if (skipped > 0) {
       writeSync(2, `ci timings: none of the ${toFetch.length} fetched run(s) had a job named '${args.gate}' (${skipped} known run(s) skipped).\n`);
       return;
@@ -391,45 +447,42 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   };
   if (args.jsonl) {
     const entries: ExportedRunEntry[] = [];
-    let sawExecutedJobs = false, sawGateJob = false;
-    let gateVerified = args.gate === undefined || skipped > 0;
-    const pending: { run: ListedRun; jobs: ExportJobInput[]; executed: (TimedJob & { startedAt: string; completedAt: string })[] }[] = [];
-    const emitRun = (item: { run: ListedRun; jobs: ExportJobInput[]; executed: (TimedJob & { startedAt: string; completedAt: string })[] }) => {
+    const emitRun = (item: BufferedRunItem) => {
       const input: ExportRunInput = args.turboCache
         ? { ...item.run, jobs: item.jobs, turbo: Object.fromEntries(item.executed.map(job => [job.id, jobTurbo(repo, job.id)])) }
         : { ...item.run, jobs: item.jobs };
       const entry = exportRun(input, { gate: args.gate, turboCache: args.turboCache });
       entries.push(entry);
-      writeSync(1, `${JSON.stringify({ type: "run", run: entry.record })}\n`);
+      writeSync(1, `${JSON.stringify({ type: "run", repo, workflow: args.workflow, gate: args.gate ?? null, run: entry.record })}\n`);
     };
+    let state: JsonlStreamState =
+      args.gate === undefined || skipped > 0
+        ? { status: "streaming", sawExecutedJobs: false, sawGateJob: false }
+        : { status: "buffering", pending: [], sawExecutedJobs: false };
     for (const run of toFetch) {
       const runJobs = attemptJobs(repo, run);
       const executed = executedJobs(runJobs);
-      if (executed.length) sawExecutedJobs = true;
-      if (args.gate !== undefined && executed.some(job => job.name === args.gate)) {
-        sawGateJob = true;
-        gateVerified = true;
-      }
-      const item = { run, jobs: runJobs, executed };
-      if (!gateVerified) {
-        pending.push(item);
-      } else {
-        while (pending.length) emitRun(pending.shift()!);
-        emitRun(item);
-      }
+      const hasGate = args.gate !== undefined && executed.some(job => job.name === args.gate);
+      const step = jsonlStreamTransition(state, { type: "fetched", item: { run, jobs: runJobs, executed }, hasGate });
+      state = step.state;
+      for (const item of step.flush) emitRun(item);
     }
-    checkGate(sawExecutedJobs, sawGateJob);
-    while (pending.length) emitRun(pending.shift()!);
+    const end = jsonlStreamTransition(state, { type: "eof" });
+    if (end.gateMissing) reportMissingGate();
+    for (const item of end.flush) emitRun(item);
     const summary = summarizeExportedRuns(entries, { turboCache: args.turboCache });
     writeSync(1, `${JSON.stringify({ type: "summary", ...header, summary })}\n`);
     return 0;
   }
   const withJobs = toFetch.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
   // Checked before any log read, the slow part of a backfill.
-  checkGate(
-    withJobs.some(run => executedJobs(run.jobs).length > 0),
-    args.gate !== undefined && withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate)),
-  );
+  if (
+    args.gate !== undefined &&
+    withJobs.some(run => executedJobs(run.jobs).length > 0) &&
+    !withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate))
+  ) {
+    reportMissingGate();
+  }
   const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
     // The same rule `exportRuns` reports Turbo counts by, so no log is read only to be dropped.
     return { ...run, turbo: Object.fromEntries(executedJobs(run.jobs).map(job => [job.id, jobTurbo(repo, job.id)])) };

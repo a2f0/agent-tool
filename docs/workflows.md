@@ -1085,18 +1085,21 @@ runs that start or finish while it pages cannot shift a page. Reads are
 serial: one listing read per 100 runs (plus a few per crowded window), then one
 jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
 about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. Pass
-`--known <file>` (a JSON array of `{id, attempt}` objects, an object with a
-`runs` array such as an earlier export or caller run store, or `--jsonl`
-output—tolerating a truncated final line from an interrupted stream; optional
-`repo`, `workflow`, and `gate` fields must match when present) to skip the
+`--known <file>` (an empty file, a JSON array of `{id, attempt}` objects, an
+object with a `runs` array such as an earlier export or caller run store, or
+`--jsonl` output—tolerating a truncated final line after a complete record from
+an interrupted stream; optional `repo`, `workflow`, and `gate` fields must match
+when present) to skip the
 per-run jobs and log reads for finished attempts the caller already holds, so
 incremental refreshes scale with new runs rather than window size. Runs in
 `--known` with a null or empty `conclusion`, a non-`completed` `status`, or
 (with `--turbo-cache`) an omitted `turbo` field (or an export marked
 `turboCache: false`) are still fetched; an explicit `turbo: null` counts as
 already checked so expired logs are not retried on every refresh. Pass `--jsonl`
-with `--json` to stream one `{"type":"run","run":...}` JSON line per fetched run
-followed by a final `{"type":"summary",...}` line containing the top-level
+with `--json` to stream one
+`{"type":"run","repo":...,"workflow":...,"gate":...,"run":...}` JSON line per
+fetched run followed by a final
+`{"type":"summary",...}` line containing the top-level
 metadata and `summary`, so callers can save progress incrementally without
 losing work if interrupted. When GitHub reports a rate limit, the export waits
 for the core limit's reset time from `gh api rate_limit` (at most about an
