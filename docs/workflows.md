@@ -1297,10 +1297,10 @@ unpaired `started` event is derived as `abandoned` once
 `timeoutMs * maxAttempts + 60s` has elapsed, and `in-progress` before that.
 Malformed, oversized, duplicate, orphan, or symlinked files are reported under
 `skipped` rather than failing the command. When `--since` is given, date
-directories strictly before its UTC date are skipped without reading or
-parsing, so malformed files in older directories do not appear under `skipped`
-(and a cross-midnight `finished` event whose `started` event predates `--since`
-is not reported as an orphan).
+directories more than one calendar day before its UTC date are skipped without
+reading or parsing (keeping a one-day margin for events stored under a local
+negative-offset date or crossing UTC midnight), so malformed files in older
+directories do not appear under `skipped`.
 
 `reviews stats` groups runs by `(reviewer, actualModel, effort)` (keeping
 unverified or unknown `actualModel` values separate as `null` / `unknown`),

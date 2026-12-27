@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1257,6 +1258,26 @@ test("syncReviews skips parsing already-synced files, drops deleted synced files
     "v1/2026-12-18/run-1.started.json",
     "v1/2026-12-19/carry-2.carried.json",
   ]);
+
+  // Unreadable date directory preserves its synced.json entries instead of treating them as deleted.
+  if (process.getuid?.() !== 0) {
+    const lockedDateDir = path.join(ledgerDir, "v1", "2026-12-19");
+    chmodSync(lockedDateDir, 0o000);
+    try {
+      const unreadable = await syncReviews({ ledgerDir, configPath, env: TEST_CREDS_ENV });
+      expect(unreadable.status).toBe("synced");
+      if (unreadable.status === "synced") {
+        expect(unreadable.skipped.map((item) => item.file)).toContain("v1/2026-12-19");
+      }
+      const indexWhileUnreadable = JSON.parse(readFileSync(path.join(ledgerDir, "synced.json"), "utf8"));
+      expect(Object.keys(indexWhileUnreadable.keys).sort()).toEqual([
+        "v1/2026-12-18/run-1.started.json",
+        "v1/2026-12-19/carry-2.carried.json",
+      ]);
+    } finally {
+      chmodSync(lockedDateDir, 0o700);
+    }
+  }
 
   // --full scans and parses every local file without skipRelPaths, catching the corrupted file.
   const full = await syncReviews({ full: true, ledgerDir, configPath, env: TEST_CREDS_ENV });

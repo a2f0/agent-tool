@@ -137,7 +137,13 @@ function parseSince(raw: string | undefined): string | undefined {
 
 function sinceDateFromTimestamp(since: string | undefined): string | undefined {
   if (since === undefined) return undefined;
-  const date = new Date(Date.parse(since)).toISOString().slice(0, 10);
+  // Allow one calendar day of margin so events filed under a local negative-offset
+  // date directory (e.g. `2026-12-17T23:30:00-05:00` == `2026-12-18T04:30:00Z`)
+  // and cross-midnight started/finished pairs are never dropped; filterReviews and
+  // filterCarried still enforce the exact --since timestamp.
+  const dt = new Date(Date.parse(since) - 86_400_000);
+  if (Number.isNaN(dt.getTime())) return undefined;
+  const date = dt.toISOString().slice(0, 10);
   return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined;
 }
 

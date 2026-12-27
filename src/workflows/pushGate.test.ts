@@ -726,8 +726,8 @@ test("listDestination retries transient SSH/network failures at most once within
     { status: 128, stdout: "", stderr: "ssh_exchange_identification: read: Connection reset by peer\n" },
     { status: 128, stdout: "", stderr: "client_loop: send disconnect: Broken pipe\n" },
     { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n" },
-    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': TLS handshake timeout\n" },
-    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: HTTP 503\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': OpenSSL SSL_connect: Connection reset by peer\n" },
   ];
   for (const failure of transientCases) {
     expect(isTransientLsRemoteFailure(failure)).toBe(true);

@@ -603,6 +603,10 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
     }),
   );
 
+  // Negative-offset event filed under 2026-12-17 whose UTC instant is 2026-12-18T04:30:00Z.
+  writeEvent(ledgerDir, makeStarted({ id: "neg-offset", at: "2026-12-17T23:30:00-05:00" }));
+  writeEvent(ledgerDir, makeFinished({ id: "neg-offset", at: "2026-12-17T23:31:00-05:00" }));
+
   // Current review and carried event on 2026-12-18.
   writeEvent(ledgerDir, makeStarted({ id: "cur-1", at: "2026-12-18T10:00:00.000Z" }));
   writeEvent(ledgerDir, makeFinished({ id: "cur-1", at: "2026-12-18T10:01:00.000Z" }));
@@ -634,13 +638,15 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
   expect(pruned.skipped).toEqual(expectedOrphans);
 
   const full = readReviewLedger(ledgerDir, baseMs);
-  expect(full.reviews.map((r) => r.id)).toEqual(["cur-1", "mid-1", "old-1"]);
+  expect(full.reviews.map((r) => r.id)).toEqual(["cur-1", "neg-offset", "mid-1", "old-1"]);
   expect(full.skipped.map((s) => path.basename(s.file)).sort()).toEqual([
     "broken.started.json",
     "huge-dur-orphan.finished.json",
     "true-orphan.finished.json",
   ]);
 
+  // CLI --since keeps one calendar day of margin so negative-offset events filed under
+  // the prior local date (2026-12-17) are never dropped while older dates (2026-12-10) stay pruned.
   const env = { ...process.env, AGENT_TOOL_REVIEWS_DIR: ledgerDir };
   const listJson = spawnSync(
     process.execPath,
@@ -649,7 +655,7 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
   );
   expect(listJson.status).toBe(0);
   const parsedList = JSON.parse(listJson.stdout);
-  expect(parsedList.reviews.map((r: { id: string }) => r.id)).toEqual(["cur-1"]);
+  expect(parsedList.reviews.map((r: { id: string }) => r.id)).toEqual(["cur-1", "neg-offset"]);
   expect(parsedList.carried.map((c: { id: string }) => c.id)).toEqual(["carry-1"]);
   expect(parsedList.skipped).toEqual(expectedOrphans);
 
@@ -660,7 +666,7 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
   );
   expect(statsJson.status).toBe(0);
   const parsedStats = JSON.parse(statsJson.stdout);
-  expect(parsedStats.totals.runs).toBe(1);
+  expect(parsedStats.totals.runs).toBe(2);
   expect(parsedStats.totals.carried).toBe(1);
   expect(parsedStats.skipped).toEqual(parsedList.skipped);
 

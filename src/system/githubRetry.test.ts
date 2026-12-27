@@ -305,6 +305,7 @@ test("OpenSSH's connection failures are transient, and its authentication and ab
     SSH_RESET,
     "Connection to ssh.github.com closed by remote host.",
     "ssh: Could not resolve hostname ssh.github.com: Temporary failure in name resolution",
+    "fatal: unable to access 'https://github.com/a2f0/app.git/': The requested URL returned error: 503",
   ]) expect([line, transientGitHubFailure(viaGit(line))]).toEqual([line, true]);
   for (const line of [
     "git@github.com: Permission denied (publickey).",

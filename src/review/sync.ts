@@ -411,6 +411,22 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   for (const rel of alreadySyncedKeys) {
     nextKeys[rel] = index.keys[rel] ?? nowIso;
   }
+  if (!full) {
+    const unreadablePrefixes = skipped
+      .filter((entry) => !entry.file.endsWith(".json"))
+      .map((entry) => `${entry.file}${path.sep}`);
+    if (unreadablePrefixes.length > 0) {
+      for (const [rel, syncedAt] of Object.entries(index.keys)) {
+        if (
+          !(rel in nextKeys) &&
+          unreadablePrefixes.some((prefix) => rel.startsWith(prefix))
+        ) {
+          nextKeys[rel] = syncedAt;
+        }
+      }
+    }
+  }
+  const prunedKeys = !full && Object.keys(nextKeys).length < Object.keys(index.keys).length;
 
   const persistIndex = () =>
     writeSyncIndex(ledgerDir, {
@@ -475,7 +491,6 @@ export async function syncReviews(options: SyncReviewsOptions = {}): Promise<Syn
   const workerCount = Math.min(UPLOAD_CONCURRENCY, pendingFiles.length);
   await Promise.all(Array.from({ length: workerCount }, () => uploadWorker()));
 
-  const prunedKeys = !full && Object.keys(index.keys).length !== alreadySyncedKeys.size;
   if (uploaded > 0 || alreadyRemote > 0 || full || prunedKeys) {
     try {
       persistIndex();
