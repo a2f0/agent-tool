@@ -1,6 +1,6 @@
 /** `agent-tool ci timings`: read-only GitHub Actions timing reports; CI_TIMINGS_USAGE lists the modes. */
-import { writeSync } from "node:fs";
 import path from "node:path";
+import { writeAllSync } from "../commands/output";
 import { runRead } from "../git/prContext";
 import { readRegularFile } from "../system/files";
 import { assert, flag, json, option, output, repository } from "../workflows/core";
@@ -175,7 +175,7 @@ export function readWaitingOnRateLimit(args: string[]): string {
       const core = JSON.parse(runRead("gh", ["api", "rate_limit", "--jq", "{remaining: .resources.core.remaining, reset: .resources.core.reset}"])) as { remaining?: unknown; reset?: unknown };
       const untilReset = typeof core.reset === "number" ? core.reset * 1000 - Date.now() + 1000 : 0;
       const waitMs = core.remaining === 0 && untilReset > 0 ? Math.min(RATE_LIMIT_WAIT.maxWaitMs, untilReset) : RATE_LIMIT_WAIT.secondaryWaitMs * attempt;
-      writeSync(2, `ci timings: GitHub rate limit reached; waiting ${Math.ceil(waitMs / 1000)}s for it to reset.\n`);
+      writeAllSync(2, `ci timings: GitHub rate limit reached; waiting ${Math.ceil(waitMs / 1000)}s for it to reset.\n`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
     }
   }
@@ -354,7 +354,7 @@ function readKnownRuns(filePath: string, turboCache: boolean): KnownRuns {
   return parseKnownRuns(read.contents, filePath, turboCache);
 }
 
-interface BufferedRunItem {
+export interface BufferedRunItem {
   readonly run: ListedRun;
   readonly jobs: ExportJobInput[];
   readonly executed: ExecutedJob[];
@@ -362,7 +362,7 @@ interface BufferedRunItem {
 
 export type JsonlStreamState =
   | { readonly status: "buffering"; readonly pending: readonly BufferedRunItem[]; readonly sawExecutedJobs: boolean }
-  | { readonly status: "streaming"; readonly sawExecutedJobs: boolean; readonly sawGateJob: boolean };
+  | { readonly status: "streaming"; readonly gate: "notRequired" | "awaiting" | "confirmed"; readonly sawExecutedJobs: boolean };
 
 export type JsonlStreamEvent =
   | { readonly type: "fetched"; readonly item: BufferedRunItem; readonly hasGate: boolean }
@@ -381,8 +381,9 @@ export function jsonlStreamTransition(
   if (event.type === "fetched") {
     const hasExecuted = event.item.executed.length > 0;
     if (state.status === "streaming") {
+      const gate = state.gate === "awaiting" && event.hasGate ? "confirmed" : state.gate;
       return {
-        state: { status: "streaming", sawExecutedJobs: state.sawExecutedJobs || hasExecuted, sawGateJob: state.sawGateJob || event.hasGate },
+        state: { status: "streaming", gate, sawExecutedJobs: state.sawExecutedJobs || hasExecuted },
         flush: [event.item],
         gateMissing: false,
       };
@@ -390,7 +391,7 @@ export function jsonlStreamTransition(
     const sawExecutedJobs = state.sawExecutedJobs || hasExecuted;
     if (event.hasGate) {
       return {
-        state: { status: "streaming", sawExecutedJobs, sawGateJob: true },
+        state: { status: "streaming", gate: "confirmed", sawExecutedJobs },
         flush: [...state.pending, event.item],
         gateMissing: false,
       };
@@ -403,9 +404,9 @@ export function jsonlStreamTransition(
   }
   if (state.status === "buffering") {
     if (state.sawExecutedJobs) return { state, flush: [], gateMissing: true };
-    return { state: { status: "streaming", sawExecutedJobs: false, sawGateJob: false }, flush: state.pending, gateMissing: false };
+    return { state: { status: "streaming", gate: "notRequired", sawExecutedJobs: false }, flush: state.pending, gateMissing: false };
   }
-  return { state, flush: [], gateMissing: state.sawExecutedJobs && !state.sawGateJob };
+  return { state, flush: [], gateMissing: state.gate === "awaiting" && state.sawExecutedJobs };
 }
 
 function ciTimingsExport(args: { workflow?: string; branch?: string; event?: string; gate?: string; since?: string; limit?: string; turboCache: boolean; knownFile?: string; jsonl: boolean }): number {
@@ -440,7 +441,7 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
   const reportMissingGate = () => {
     if (args.gate === undefined) return;
     if (skipped > 0) {
-      writeSync(2, `ci timings: none of the ${toFetch.length} fetched run(s) had a job named '${args.gate}' (${skipped} known run(s) skipped).\n`);
+      writeAllSync(2, `ci timings: none of the ${toFetch.length} fetched run(s) had a job named '${args.gate}' (${skipped} known run(s) skipped).\n`);
       return;
     }
     throw new Error(`No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
@@ -453,12 +454,14 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
         : { ...item.run, jobs: item.jobs };
       const entry = exportRun(input, { gate: args.gate, turboCache: args.turboCache });
       entries.push(entry);
-      writeSync(1, `${JSON.stringify({ type: "run", repo, workflow: args.workflow, gate: args.gate ?? null, run: entry.record })}\n`);
+      writeAllSync(1, `${JSON.stringify({ type: "run", repo, workflow: args.workflow, gate: args.gate ?? null, run: entry.record })}\n`);
     };
     let state: JsonlStreamState =
-      args.gate === undefined || skipped > 0
-        ? { status: "streaming", sawExecutedJobs: false, sawGateJob: false }
-        : { status: "buffering", pending: [], sawExecutedJobs: false };
+      args.gate === undefined
+        ? { status: "streaming", gate: "notRequired", sawExecutedJobs: false }
+        : skipped > 0
+          ? { status: "streaming", gate: "awaiting", sawExecutedJobs: false }
+          : { status: "buffering", pending: [], sawExecutedJobs: false };
     for (const run of toFetch) {
       const runJobs = attemptJobs(repo, run);
       const executed = executedJobs(runJobs);
@@ -471,7 +474,7 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
     if (end.gateMissing) reportMissingGate();
     for (const item of end.flush) emitRun(item);
     const summary = summarizeExportedRuns(entries, { turboCache: args.turboCache });
-    writeSync(1, `${JSON.stringify({ type: "summary", ...header, summary })}\n`);
+    writeAllSync(1, `${JSON.stringify({ type: "summary", ...header, summary })}\n`);
     return 0;
   }
   const withJobs = toFetch.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
@@ -495,7 +498,7 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
 /** Run one `ci timings` mode and print its JSON report. */
 export function ciTimingsCommand(argv: string[], invoked = process.cwd()): number {
   const args = [...argv];
-  if (args.includes("--help") || args.includes("-h")) { writeSync(1, `${CI_TIMINGS_USAGE}\n`); return 0; }
+  if (args.includes("--help") || args.includes("-h")) { writeAllSync(1, `${CI_TIMINGS_USAGE}\n`); return 0; }
   const exportJson = flag(args, "--json"), turboCache = flag(args, "--turbo-cache"), jsonl = flag(args, "--jsonl");
   const run = option(args, "--run"), job = option(args, "--job");
   const workflow = option(args, "--workflow"), branch = option(args, "--branch"), event = option(args, "--event"), gate = option(args, "--gate");

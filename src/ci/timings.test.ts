@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { goneFromGitHub, listCompletedRuns, listRuns, parseKnownRuns, parseSinceDate } from "./command";
+import { type BufferedRunItem, goneFromGitHub, type JsonlStreamState, jsonlStreamTransition, listCompletedRuns, listRuns, parseKnownRuns, parseSinceDate } from "./command";
 import { executedJobs, type ExportRunInput, exportRuns, lane, measureRun, parseJobLog, quantile, runSteps, summarizeRuns, type TimedJob, type TimedRun, turboCounts } from "./timings";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
@@ -645,4 +645,79 @@ test("--json --jsonl streams each fetched run followed by a matching summary lin
   expect(badGate.stderr).toContain("No run had a job named 'CI Gate'");
   expect(badGate.stdout).toBe("");
   expect(badFixture.calls().flat().some(arg => arg.endsWith("/logs"))).toBe(false);
+
+  // Streaming without --gate emits every run and summary cleanly with no gate warning.
+  const noGateRes = githubFixture(state).timings(["--json", "--jsonl", "--workflow", "ci.yml"]);
+  expect(noGateRes.status).toBe(0);
+  expect(noGateRes.stderr).toBe("");
+  const noGateLines = noGateRes.stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(noGateLines).toHaveLength(4);
+  expect(noGateLines[0]).toMatchObject({ type: "run", gate: null, run: { id: 14 } });
+  expect(noGateLines[3]).toMatchObject({ type: "summary", gate: null, listed: 3, skipped: 0, complete: true });
+
+  // With --known skipping runs and no fetched run matching --gate, --jsonl warns on stderr, exits 0, and emits summary.
+  const skippedNoGate = githubFixture({
+    exportPages: { 1: { total: 2, runs: [listed(11), listed(14, 2, "failure")] } },
+    attempts: { "14/attempts/2": [job(3, "Lint", 1, 2, "failure")] },
+  });
+  const knownOne = path.join(skippedNoGate.root, "known-one.json");
+  writeFileSync(knownOne, JSON.stringify([{ id: 11, attempt: 1 }]));
+  const warnRes = skippedNoGate.timings(["--json", "--jsonl", "--workflow", "ci.yml", "--gate", "CI gate", "--known", knownOne]);
+  expect(warnRes.status).toBe(0);
+  expect(warnRes.stderr).toContain("none of the 1 fetched run(s) had a job named 'CI gate' (1 known run(s) skipped)");
+  const warnLines = warnRes.stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(warnLines).toHaveLength(2);
+  expect(warnLines[0]).toMatchObject({ type: "run", gate: "CI gate", run: { id: 14, wallMs: null } });
+  expect(warnLines[1]).toMatchObject({ type: "summary", listed: 2, skipped: 1, complete: true });
 }, 20_000);
+
+test("jsonlStreamTransition covers buffering, streaming, gate confirmation, and EOF outcomes", () => {
+  const mkItem = (id: number, hasExecuted: boolean): BufferedRunItem => {
+    const itemJobs = hasExecuted ? [job(id * 10, "Lint", 1, 2)] : [job(id * 10, "Docs", 0, 0, "skipped")];
+    return {
+      run: { id, event: "push", attempt: 1, conclusion: "success", createdAt: at(0), startedAt: at(0), updatedAt: at(2) },
+      jobs: itemJobs,
+      executed: executedJobs(itemJobs),
+    };
+  };
+  const emptyItem = mkItem(1, false);
+  const execNoGate = mkItem(2, true);
+  const execGate = mkItem(3, true);
+
+  // Buffering: gate-less runs accumulate; first gate run flushes all buffered + current and enters streaming/confirmed.
+  let state: JsonlStreamState = { status: "buffering", pending: [], sawExecutedJobs: false };
+  let step = jsonlStreamTransition(state, { type: "fetched", item: emptyItem, hasGate: false });
+  expect(step).toEqual({ state: { status: "buffering", pending: [emptyItem], sawExecutedJobs: false }, flush: [], gateMissing: false });
+  step = jsonlStreamTransition(step.state, { type: "fetched", item: execNoGate, hasGate: false });
+  expect(step).toEqual({ state: { status: "buffering", pending: [emptyItem, execNoGate], sawExecutedJobs: true }, flush: [], gateMissing: false });
+  // EOF while buffering after seeing executed jobs flags gateMissing without flushing.
+  expect(jsonlStreamTransition(step.state, { type: "eof" })).toEqual({ state: step.state, flush: [], gateMissing: true });
+  // Confirming the gate flushes buffered items in order plus the confirming run.
+  step = jsonlStreamTransition(step.state, { type: "fetched", item: execGate, hasGate: true });
+  expect(step).toEqual({ state: { status: "streaming", gate: "confirmed", sawExecutedJobs: true }, flush: [emptyItem, execNoGate, execGate], gateMissing: false });
+  expect(jsonlStreamTransition(step.state, { type: "eof" })).toEqual({ state: step.state, flush: [], gateMissing: false });
+
+  // Buffering EOF with zero executed jobs flushes pending runs without flagging gateMissing.
+  const onlyEmpty = jsonlStreamTransition({ status: "buffering", pending: [], sawExecutedJobs: false }, { type: "fetched", item: emptyItem, hasGate: false }).state;
+  expect(jsonlStreamTransition(onlyEmpty, { type: "eof" })).toEqual({
+    state: { status: "streaming", gate: "notRequired", sawExecutedJobs: false },
+    flush: [emptyItem],
+    gateMissing: false,
+  });
+
+  // Streaming without gate requirement never flags gateMissing.
+  state = { status: "streaming", gate: "notRequired", sawExecutedJobs: false };
+  step = jsonlStreamTransition(state, { type: "fetched", item: execNoGate, hasGate: false });
+  expect(step).toEqual({ state: { status: "streaming", gate: "notRequired", sawExecutedJobs: true }, flush: [execNoGate], gateMissing: false });
+  expect(jsonlStreamTransition(step.state, { type: "eof" })).toEqual({ state: step.state, flush: [], gateMissing: false });
+
+  // Streaming awaiting gate (when --known skipped runs): flags gateMissing at EOF iff executed jobs ran without the gate.
+  state = { status: "streaming", gate: "awaiting", sawExecutedJobs: false };
+  const awaitingEmpty = jsonlStreamTransition(state, { type: "fetched", item: emptyItem, hasGate: false });
+  expect(jsonlStreamTransition(awaitingEmpty.state, { type: "eof" }).gateMissing).toBe(false);
+  const awaitingExec = jsonlStreamTransition(awaitingEmpty.state, { type: "fetched", item: execNoGate, hasGate: false });
+  expect(jsonlStreamTransition(awaitingExec.state, { type: "eof" }).gateMissing).toBe(true);
+  const confirmed = jsonlStreamTransition(awaitingExec.state, { type: "fetched", item: execGate, hasGate: true });
+  expect(confirmed.state).toEqual({ status: "streaming", gate: "confirmed", sawExecutedJobs: true });
+  expect(jsonlStreamTransition(confirmed.state, { type: "eof" }).gateMissing).toBe(false);
+});

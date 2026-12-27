@@ -1088,7 +1088,9 @@ about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. Pass
 `--known <file>` (an empty file, a JSON array of `{id, attempt}` objects, an
 object with a `runs` array such as an earlier export or caller run store, or
 `--jsonl` output—tolerating a truncated final line after a complete record from
-an interrupted stream; optional `repo`, `workflow`, and `gate` fields must match
+an interrupted stream; write a resumed stream to a new file or remove any
+partial trailing line rather than appending directly to an interrupted file;
+optional `repo`, `workflow`, and `gate` fields must match
 when present) to skip the
 per-run jobs and log reads for finished attempts the caller already holds, so
 incremental refreshes scale with new runs rather than window size. Runs in
@@ -1190,14 +1192,14 @@ An example, from a real run with its job list cut to one job:
 - `jobs` are in start order. `durationMs` is `null` for a job that did not run
   (skipped, or missing a timestamp); `queueMs` is the time from the job's
   creation to its start, `null` when either is missing.
-- `summary.conclusions` counts every listed run by its latest attempt's
+- `summary.conclusions` counts every reported run by its latest attempt's
   conclusion (`unknown` when GitHub gives none) and `reruns` counts runs whose
   latest attempt is above 1. `wallMs`,
   `startLagMs` (nearest-rank `p50` and `p90`; 0 when `summary.runs` is 0, so
   check it first), and
   `lastToFinish` cover only `summary.runs`: successful first attempts in which
   a job ran and the gate job, when named, exists; `excluded` counts the rest
-  by the first reason that applies. `summary.turbo` sums every listed run.
+  by the first reason that applies. `summary.turbo` sums every reported run.
 - `turbo` keys appear on runs and jobs only with `--turbo-cache`;
   `summary.turbo` is `null` without it.
 - New fields may be added; existing ones keep their names, types, and meaning
