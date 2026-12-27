@@ -149,7 +149,7 @@ For repository workflow commands added alongside these interfaces, see
 | `branch abandon <branch> <head> [--body-file file] [--apply]` | Preview by default; retire a branch that will not ship: close its open PR with the file as comment, delete it on GitHub and locally at that head, and return to the default branch |
 | `repo base-health [--branch name] [--limit N] [--wait] [--timeout seconds] [--interval seconds] [--expect-tip oid]` | Read the default branch's CI from GitHub: `green`, `red`, `pending`, or `no-ci`, with failing jobs, the breaking range, and open repairs; `--wait` polls until settled or timeout |
 | `toolchain check` / `toolchain env [--json]` | Check simple `.mise.toml` pins on `PATH`, or resolve local mise install directories and `rust-toolchain.toml` into shell-safe `export` lines or JSON without running `mise trust` |
-| `ci timings [--workflow file] [--gate job] [--limit N]` / `--run <id>` / `--job <id>` / `--json --workflow file [--since YYYY-MM-DD] [--limit N] [--branch name] [--event event] [--gate job] [--turbo-cache]` | Read-only: which jobs hold a workflow's wall clock, one run's steps, or one job log's Turbo tasks and test files; `--json` exports every completed run with per-job durations and queue times, p50/p90 wall clock, `lastToFinish` counts, re-run counts, and optional Turbo cache totals as `schemaVersion: 1` JSON ([CI timings export](workflows.md#ci-timings-export)) |
+| `ci timings [--workflow file] [--gate job] [--limit N]` / `--run <id>` / `--job <id>` / `--json --workflow file [--since YYYY-MM-DD] [--limit N] [--branch name] [--event event] [--gate job] [--turbo-cache] [--known file] [--jsonl]` | Read-only: which jobs hold a workflow's wall clock, one run's steps, or one job log's Turbo tasks and test files; `--json` exports every completed run with per-job durations and queue times, p50/p90 wall clock, `lastToFinish` counts, re-run counts, and optional Turbo cache totals as `schemaVersion: 1` JSON; `--known` skips jobs/log reads for already-stored finished attempts and `--jsonl` streams each run before the summary ([CI timings export](workflows.md#ci-timings-export)) |
 | `versions plan\|bump\|check <base-oid>` | Plan, rewrite, or check package versions against an exact base |
 | `versions prepare <base-oid>` | Bump, refresh `bun.lock`, validate, and commit versions; print a JSON receipt |
 | `versions resolve-conflicts` | Resolve only version-field conflicts in configured manifests |
@@ -186,7 +186,7 @@ For repository workflow commands added alongside these interfaces, see
 
 Global options are `--repo <directory>` and `--config <file>`. User-supplied
 relative file arguments (`--config`, `--body-file`, `--context-file`, `--message-file`, `ci gate`
-files, `dependencies check-terraform-plan`, `logs`) resolve against the
+files, `ci timings --known`, `dependencies check-terraform-plan`, `logs`) resolve against the
 directory where `agent-tool` was invoked before `--repo` or repository-root
 changes (`run-group` plans, `release plan` manifests, and `images`/`screenshots`
 `--out` directories stay repository-relative). Effort accepts

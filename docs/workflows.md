@@ -1038,7 +1038,7 @@ nothing. It finds the jobs that hold a workflow's wall clock, for the
 agent-tool ci timings --workflow ci.yml --gate "CI gate" --event pull_request --limit 80
 agent-tool ci timings --run <run-id> [--min-seconds 10]
 agent-tool ci timings --job <job-id> [--top 25]
-agent-tool ci timings --json --workflow ci.yml [--since 2026-09-22] [--limit 100] [--gate "CI gate"] [--turbo-cache]
+agent-tool ci timings --json --workflow ci.yml [--since 2026-09-22] [--limit 100] [--gate "CI gate"] [--turbo-cache] [--known store.json] [--jsonl]
 ```
 
 - The summary reads the latest successful runs of `--workflow` (a file name
@@ -1083,12 +1083,22 @@ creation time (up to the second it starts) and keeps only completed runs, so
 runs that start or finish while it pages cannot shift a page. Reads are
 serial: one listing read per 100 runs (plus a few per crowded window), then one
 jobs read per run, so 4,500 runs of `a2f0/tearleads` `ci.yml` over 90 days cost
-about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. When
-GitHub reports a rate limit, the export waits for the core limit's reset time
+about 4,600 reads and most of an hour, near GitHub's 5,000 an hour. Pass
+`--known <file>` (a JSON array of `{id, attempt}` objects, or an object with a
+`runs` array such as an earlier export or caller run store; optional `repo` and
+`workflow` fields must match when present) to skip the per-run jobs and log
+reads for finished attempts the caller already holds, so incremental refreshes
+scale with new runs rather than window size. Runs in `--known` with a null or
+empty `conclusion`, a non-`completed` `status`, or (with `--turbo-cache`) no
+`turbo` counts are still fetched. Pass `--jsonl` with `--json` to stream one
+`{"type":"run","run":...}` JSON line per fetched run followed by a final
+`{"type":"summary",...}` line containing the top-level metadata and `summary`,
+so callers can save progress incrementally without losing work if interrupted.
+When GitHub reports a rate limit, the export waits for the core limit's reset time
 from `gh api rate_limit` (at most about an hour), or a minute per attempt when
 the core limit is not exhausted (a secondary limit), and reads again, up to
 three times per read. A `--gate` that names no job that ran in any run exits 1 after the
-jobs reads. `--turbo-cache` then reads the log of every job that ran, one more
+jobs reads when no runs were skipped via `--known`. `--turbo-cache` then reads the log of every job that ran, one more
 read per job (about 30 per `ci.yml` run, so a few days per hour); a log GitHub
 no longer serves (HTTP 404 or 410) counts as `null`, and any other failure
 exits 1.
@@ -1107,6 +1117,7 @@ An example, from a real run with its job list cut to one job:
   "limit": 20000,
   "turboCache": true,
   "listed": 1,
+  "skipped": 0,
   "complete": true,
   "summary": {
     "runs": 1,
@@ -1150,9 +1161,12 @@ An example, from a real run with its job list cut to one job:
 ```
 
 - Top level: the filters as given (`null` when absent), the effective `limit`,
-  `listed` (runs reported), and `complete`, false when `--limit` or GitHub's
-  cap stopped the listing before the last matching run (a single second
-  holding more than 1000 runs, which GitHub cannot list in full).
+  `listed` (completed runs matched in the window), `skipped` (listed runs
+  omitted because `--known` already held that finished attempt), and `complete`,
+  false when `--limit` or GitHub's cap stopped the listing before the last
+  matching run (a single second holding more than 1000 runs, which GitHub cannot
+  list in full). When `--known` skips runs, `runs` and `summary` cover only the
+  newly fetched runs.
 - `runs` are newest first. Times are GitHub's ISO strings; durations are
   integer milliseconds. `startedAt` is the attempt's start. `wallMs` runs from
   the attempt's start (`createdAt` for attempt 1, `startedAt` for a re-run) to

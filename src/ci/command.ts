@@ -1,13 +1,15 @@
 /** `agent-tool ci timings`: read-only GitHub Actions timing reports; CI_TIMINGS_USAGE lists the modes. */
 import { writeSync } from "node:fs";
+import path from "node:path";
 import { runRead } from "../git/prContext";
+import { readRegularFile } from "../system/files";
 import { assert, flag, json, option, output, repository } from "../workflows/core";
-import { type ExportJobInput, type ExportRunInput, executedJobs, exportRuns, parseJobLog, runSteps, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
+import { type ExportedRunEntry, type ExportJobInput, type ExportRunInput, executedJobs, exportRun, exportRuns, parseJobLog, runSteps, summarizeExportedRuns, summarizeRuns, type TimedJob, type TimedRun, type TurboCounts, turboCounts } from "./timings";
 
 export const CI_TIMINGS_USAGE = `Usage: agent-tool ci timings [--workflow <file|id>] [--branch <name>] [--event <event>] [--limit <n>] [--gate <job>] [--threshold <minutes>]
        agent-tool ci timings --run <run-id> [--min-seconds <n>]
        agent-tool ci timings --job <job-id> [--top <n>]
-       agent-tool ci timings --json --workflow <file|id> [--since <YYYY-MM-DD>] [--limit <n>] [--branch <name>] [--event <event>] [--gate <job>] [--turbo-cache]
+       agent-tool ci timings --json --workflow <file|id> [--since <YYYY-MM-DD>] [--limit <n>] [--branch <name>] [--event <event>] [--gate <job>] [--turbo-cache] [--known <file>] [--jsonl]
 
 Without --run or --job, summarizes the latest successful first-attempt runs
 (default 50, at most 200): wall clock, the lane that finished last, and each
@@ -21,6 +23,12 @@ successful first attempts (schemaVersion 1; docs/workflows.md lists the
 fields). --since reads every run created on or after a UTC date (--limit,
 default 20000); without it the latest --limit runs (default 100, at most 1000).
 --turbo-cache also reads every executed job's log for Turbo cache counts (slow).
+--known <file> reads a JSON array of {id, attempt} objects or an object with a
+runs array (such as a previous export or run store) and skips per-run jobs and
+log reads for finished runs already present there (with --turbo-cache, only runs
+that already have Turbo counts are skipped). --jsonl streams one {"type":"run"}
+line per fetched run followed by a final {"type":"summary"} line so callers can
+save progress incrementally.
 Prints JSON; reads GitHub through gh and changes nothing.`;
 
 const JOB_FIELDS = "id, name, conclusion, startedAt: .started_at, completedAt: .completed_at";
@@ -199,21 +207,82 @@ function attemptJobs(repo: string, run: ListedRun): ExportJobInput[] {
     .split("\n").filter(Boolean).map(line => JSON.parse(line) as ExportJobInput);
 }
 
-function ciTimingsExport(args: { workflow?: string; branch?: string; event?: string; gate?: string; since?: string; limit?: string; turboCache: boolean }): number {
+/** Already-stored finished attempts read from `--known <file>`, keyed by `<id>:<attempt>`. */
+export interface KnownRuns {
+  readonly repo: string | null;
+  readonly workflow: string | null;
+  readonly keys: ReadonlySet<string>;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isNonNegInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const hasTurboCounts = (value: unknown): boolean => isRecord(value) && isNonNegInt(value.hit) && isNonNegInt(value.miss) && isNonNegInt(value.bypass);
+
+/**
+ * Parse a `--known` file: either a JSON array of `{id, attempt}` records or an
+ * object with a `runs` array (such as a previous `ci timings --json` export or
+ * a caller's run store). Runs without a conclusion (or with a non-completed
+ * status) are not skipped, and with `--turbo-cache` only runs that already have
+ * Turbo counts are skipped.
+ */
+export function parseKnownRuns(text: string, source: string, turboCache: boolean): KnownRuns {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new Error(`--known file '${source}' is not valid JSON.`); }
+  let repo: string | null = null;
+  let workflow: string | null = null;
+  let items: unknown[];
+  if (Array.isArray(parsed)) {
+    items = parsed;
+  } else if (isRecord(parsed) && Array.isArray(parsed.runs)) {
+    assert(parsed.repo === undefined || parsed.repo === null || typeof parsed.repo === "string", `--known file '${source}' has a non-string repo field.`);
+    assert(parsed.workflow === undefined || parsed.workflow === null || typeof parsed.workflow === "string", `--known file '${source}' has a non-string workflow field.`);
+    repo = typeof parsed.repo === "string" ? parsed.repo : null;
+    workflow = typeof parsed.workflow === "string" ? parsed.workflow : null;
+    items = parsed.runs;
+  } else {
+    throw new Error(`--known file '${source}' must be a JSON array of runs or an object with a 'runs' array.`);
+  }
+  const keys = new Set<string>();
+  for (const item of items) {
+    assert(
+      isRecord(item) && Number.isSafeInteger(item.id) && (item.id as number) > 0 && Number.isSafeInteger(item.attempt) && (item.attempt as number) >= 1,
+      `--known file '${source}' contains a run without positive numeric id and attempt.`,
+    );
+    if ("status" in item && item.status !== undefined) {
+      assert(typeof item.status === "string", `--known file '${source}' contains a run with a non-string status.`);
+      if (item.status !== "completed") continue;
+    }
+    if ("conclusion" in item && item.conclusion !== undefined) {
+      assert(item.conclusion === null || typeof item.conclusion === "string", `--known file '${source}' contains a run with an invalid conclusion.`);
+      if (item.conclusion === null || item.conclusion === "") continue;
+    }
+    if (turboCache && !hasTurboCounts(item.turbo)) continue;
+    keys.add(`${item.id}:${item.attempt}`);
+  }
+  return { repo, workflow, keys };
+}
+
+function readKnownRuns(filePath: string, turboCache: boolean): KnownRuns {
+  const read = readRegularFile(filePath);
+  if (read.status === "missing") throw new Error(`--known file not found: '${filePath}'.`);
+  if (read.status === "irregular") throw new Error(`--known path is not a regular file: '${filePath}'.`);
+  return parseKnownRuns(read.contents, filePath, turboCache);
+}
+
+function ciTimingsExport(args: { workflow?: string; branch?: string; event?: string; gate?: string; since?: string; limit?: string; turboCache: boolean; knownFile?: string; jsonl: boolean }): number {
   assert(args.workflow !== undefined, "--json needs --workflow: the export describes one workflow.");
   const since = args.since === undefined ? undefined : parseSinceDate(args.since);
   const count = since === undefined ? integer(args.limit, "--limit", 100, 1, GITHUB_FILTERED_RESULT_CAP) : integer(args.limit, "--limit", 20_000, 1, 20_000);
+  const known = args.knownFile === undefined ? undefined : readKnownRuns(args.knownFile, args.turboCache);
   const repo = repository().nameWithOwner;
+  if (known) {
+    assert(known.repo === null || known.repo === repo, `--known file describes '${known.repo}', not '${repo}'.`);
+    assert(known.workflow === null || known.workflow === args.workflow, `--known file describes workflow '${known.workflow}', not '${args.workflow}'.`);
+  }
   const listed = listCompletedRuns(repo, { workflow: args.workflow, branch: args.branch, event: args.event }, { since, limit: count }, <T,>(readArgs: string[]) => JSON.parse(readWaitingOnRateLimit(readArgs)) as T);
-  const withJobs = listed.runs.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
-  // Checked before any log read, the slow part of a backfill.
-  assert(args.gate === undefined || withJobs.every(run => !executedJobs(run.jobs).length) || withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate)), `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`);
-  const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
-    // The same rule `exportRuns` reports Turbo counts by, so no log is read only to be dropped.
-    return { ...run, turbo: Object.fromEntries(executedJobs(run.jobs).map(job => [job.id, jobTurbo(repo, job.id)])) };
-  });
-  const report = exportRuns(runs, { gate: args.gate, turboCache: args.turboCache });
-  output({
+  const toFetch = known ? listed.runs.filter(run => !known.keys.has(`${run.id}:${run.attempt}`)) : listed.runs;
+  const skipped = listed.runs.length - toFetch.length;
+  const header = {
     schemaVersion: 1,
     repo,
     workflow: args.workflow,
@@ -224,26 +293,66 @@ function ciTimingsExport(args: { workflow?: string; branch?: string; event?: str
     limit: count,
     turboCache: args.turboCache,
     listed: listed.runs.length,
+    skipped,
     complete: listed.complete,
-    ...report,
+  };
+  const assertGatePresent = (sawExecutedJobs: boolean, sawGateJob: boolean) => {
+    // Only assert against fetched runs when nothing was skipped; otherwise the unfetched delta may legitimately hold only cancelled or gate-less runs.
+    assert(
+      args.gate === undefined || skipped > 0 || !sawExecutedJobs || sawGateJob,
+      `No run had a job named '${args.gate}'; --gate takes the gate job's name exactly as the run lists it (ci timings --run <id>).`,
+    );
+  };
+  if (args.jsonl) {
+    const entries: ExportedRunEntry[] = [];
+    let sawExecutedJobs = false, sawGateJob = false;
+    for (const run of toFetch) {
+      const runJobs = attemptJobs(repo, run);
+      const executed = executedJobs(runJobs);
+      if (executed.length) sawExecutedJobs = true;
+      if (args.gate !== undefined && executed.some(job => job.name === args.gate)) sawGateJob = true;
+      const input: ExportRunInput = args.turboCache
+        ? { ...run, jobs: runJobs, turbo: Object.fromEntries(executed.map(job => [job.id, jobTurbo(repo, job.id)])) }
+        : { ...run, jobs: runJobs };
+      const entry = exportRun(input, { gate: args.gate, turboCache: args.turboCache });
+      entries.push(entry);
+      writeSync(1, `${JSON.stringify({ type: "run", run: entry.record })}\n`);
+    }
+    assertGatePresent(sawExecutedJobs, sawGateJob);
+    const summary = summarizeExportedRuns(entries, { turboCache: args.turboCache });
+    writeSync(1, `${JSON.stringify({ type: "summary", ...header, summary })}\n`);
+    return 0;
+  }
+  const withJobs = toFetch.map((run): ExportRunInput => ({ ...run, jobs: attemptJobs(repo, run) }));
+  // Checked before any log read, the slow part of a backfill.
+  assertGatePresent(
+    withJobs.some(run => executedJobs(run.jobs).length > 0),
+    args.gate !== undefined && withJobs.some(run => executedJobs(run.jobs).some(job => job.name === args.gate)),
+  );
+  const runs = !args.turboCache ? withJobs : withJobs.map((run): ExportRunInput => {
+    // The same rule `exportRuns` reports Turbo counts by, so no log is read only to be dropped.
+    return { ...run, turbo: Object.fromEntries(executedJobs(run.jobs).map(job => [job.id, jobTurbo(repo, job.id)])) };
   });
+  const report = exportRuns(runs, { gate: args.gate, turboCache: args.turboCache });
+  output({ ...header, ...report });
   return 0;
 }
 
 /** Run one `ci timings` mode and print its JSON report. */
-export function ciTimingsCommand(argv: string[]): number {
+export function ciTimingsCommand(argv: string[], invoked = process.cwd()): number {
   const args = [...argv];
   if (args.includes("--help") || args.includes("-h")) { writeSync(1, `${CI_TIMINGS_USAGE}\n`); return 0; }
-  const exportJson = flag(args, "--json"), turboCache = flag(args, "--turbo-cache");
+  const exportJson = flag(args, "--json"), turboCache = flag(args, "--turbo-cache"), jsonl = flag(args, "--jsonl");
   const run = option(args, "--run"), job = option(args, "--job");
   const workflow = option(args, "--workflow"), branch = option(args, "--branch"), event = option(args, "--event"), gate = option(args, "--gate");
-  const limit = option(args, "--limit"), threshold = option(args, "--threshold"), minSeconds = option(args, "--min-seconds"), top = option(args, "--top"), since = option(args, "--since");
+  const limit = option(args, "--limit"), threshold = option(args, "--threshold"), minSeconds = option(args, "--min-seconds"), top = option(args, "--top"), since = option(args, "--since"), known = option(args, "--known");
   assert(!args.length, `Unexpected ci timings argument '${args[0]}'.\n\n${CI_TIMINGS_USAGE}`);
   assert(!(run && job), "Pass --run or --job, not both.");
-  assert(exportJson || (since === undefined && !turboCache), "--since and --turbo-cache belong to --json.");
+  assert(exportJson || (since === undefined && !turboCache && known === undefined && !jsonl), "--since, --turbo-cache, --known, and --jsonl belong to --json.");
   if (exportJson) {
-    assert(run === undefined && job === undefined && threshold === undefined && minSeconds === undefined && top === undefined, "--json takes only --workflow, --since, --limit, --branch, --event, --gate, and --turbo-cache.");
-    return ciTimingsExport({ workflow, branch, event, gate, since, limit, turboCache });
+    assert(run === undefined && job === undefined && threshold === undefined && minSeconds === undefined && top === undefined, "--json takes only --workflow, --since, --limit, --branch, --event, --gate, --turbo-cache, --known, and --jsonl.");
+    const knownFile = known === undefined ? undefined : path.resolve(invoked, known);
+    return ciTimingsExport({ workflow, branch, event, gate, since, limit, turboCache, knownFile, jsonl });
   }
   const summaryOnly = [workflow, branch, event, gate, limit, threshold];
   // Every argument is checked before the first GitHub read.

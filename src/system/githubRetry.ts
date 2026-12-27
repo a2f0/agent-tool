@@ -22,6 +22,8 @@ const TRANSIENT = [
   /connection reset/i,
   /broken pipe/i,
   /\bEOF\b/,
+  // Go's encoding/json when GitHub truncates a response body before `gh` finishes decoding it.
+  /unexpected end of JSON input/i,
   /TLS handshake timeout/i,
   /context deadline exceeded|Client\.Timeout exceeded/i,
   /\bHTTP 50[234]\b/,

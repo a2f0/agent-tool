@@ -273,70 +273,85 @@ export interface CiTimingsExportSummary {
 const ms = (from: string, to: string) => Date.parse(to) - Date.parse(from);
 const percentiles = (values: number[]): Percentiles => ({ p50: quantile(values, 0.5), p90: quantile(values, 0.9) });
 
+export interface ExportedRunEntry {
+  readonly record: CiTimingsRun;
+  readonly measureStatus: RunMeasure["status"];
+}
+
+/** Shape one listed run and its attempt's jobs into its `ci timings --json` record. */
+export function exportRun(run: ExportRunInput, options: { gate?: string; turboCache: boolean }): ExportedRunEntry {
+  const start = run.attempt > 1 ? run.startedAt ?? run.createdAt : run.createdAt;
+  const measured = measureRun(run, options.gate);
+  const executed = new Set<TimedJob>(executedJobs(run.jobs));
+  const jobs = [...run.jobs]
+    .sort((a, b) => (a.startedAt ?? "\uffff").localeCompare(b.startedAt ?? "\uffff") || a.name.localeCompare(b.name) || a.id - b.id)
+    .map((job): CiTimingsJob => ({
+      id: job.id,
+      name: job.name,
+      lane: lane(job.name),
+      conclusion: job.conclusion,
+      startedAt: job.startedAt,
+      completedAt: job.completedAt,
+      durationMs: executed.has(job) ? ms(job.startedAt!, job.completedAt!) : null,
+      queueMs: job.createdAt && job.startedAt ? Math.max(0, ms(job.createdAt, job.startedAt)) : null,
+      ...(options.turboCache ? { turbo: executed.has(job) ? run.turbo?.[job.id] ?? null : null } : {}),
+    }));
+  const runTurbo = options.turboCache ? jobs.reduce<TurboCounts | null>((total, job) => addTurbo(total, job.turbo), null) : null;
+  const isMeasured = measured.status === "measured";
+  const wallMs = isMeasured ? Math.max(0, ms(start, measured.end)) : null;
+  const startLagMs = isMeasured ? Math.max(0, ms(start, measured.firstStart)) : null;
+  const finisher = isMeasured && measured.finisher ? lane(measured.finisher.name) : null;
+  return {
+    measureStatus: measured.status,
+    record: {
+      id: run.id, attempt: run.attempt, event: run.event, conclusion: run.conclusion,
+      createdAt: run.createdAt, startedAt: run.startedAt, updatedAt: run.updatedAt,
+      wallMs, startLagMs, lastToFinish: finisher,
+      ...(options.turboCache ? { turbo: runTurbo } : {}),
+      jobs,
+    },
+  };
+}
+
+/** Summarize exported runs using the same rules as `summarizeRuns` (successful first attempts). */
+export function summarizeExportedRuns(entries: readonly ExportedRunEntry[], options: { turboCache: boolean }): CiTimingsExportSummary {
+  const excluded = { reruns: 0, notSuccess: 0, noJobs: 0, missingGate: 0 };
+  const conclusions: Record<string, number> = {};
+  const walls: number[] = [], lags: number[] = [];
+  const last = new Map<string, number>();
+  let reruns = 0, turboTotal: TurboCounts | null = null;
+  for (const { record, measureStatus } of entries) {
+    const conclusion = record.conclusion ?? "unknown";
+    conclusions[conclusion] = (conclusions[conclusion] ?? 0) + 1;
+    if (record.attempt > 1) reruns++;
+    turboTotal = addTurbo(turboTotal, record.turbo);
+    if (record.attempt > 1) excluded.reruns++;
+    else if (record.conclusion !== "success") excluded.notSuccess++;
+    else if (measureStatus !== "measured") excluded[measureStatus]++;
+    else {
+      walls.push(record.wallMs!);
+      lags.push(record.startLagMs!);
+      if (record.lastToFinish) last.set(record.lastToFinish, (last.get(record.lastToFinish) ?? 0) + 1);
+    }
+  }
+  return {
+    runs: walls.length,
+    reruns,
+    conclusions: Object.fromEntries(Object.entries(conclusions).sort(([a], [b]) => a.localeCompare(b))),
+    excluded,
+    wallMs: percentiles(walls),
+    startLagMs: percentiles(lags),
+    lastToFinish: [...last].map(([name, count]) => ({ lane: name, runs: count })).sort((a, b) => b.runs - a.runs || a.lane.localeCompare(b.lane)),
+    turbo: options.turboCache ? turboTotal ?? { hit: 0, miss: 0, bypass: 0 } : null,
+  };
+}
+
 /**
  * The per-run records and workflow summary behind `ci timings --json`. Every listed run is reported;
  * the percentiles and `lastToFinish` counts cover the same runs the summary mode measures (successful
  * first attempts), so a re-run's mixed attempts and a failed run's cut-short wall clock never skew them.
  */
 export function exportRuns(runs: ExportRunInput[], options: { gate?: string; turboCache: boolean }): { summary: CiTimingsExportSummary; runs: CiTimingsRun[] } {
-  const excluded = { reruns: 0, notSuccess: 0, noJobs: 0, missingGate: 0 };
-  const conclusions: Record<string, number> = {};
-  const walls: number[] = [], lags: number[] = [];
-  const last = new Map<string, number>();
-  let reruns = 0, turboTotal: TurboCounts | null = null;
-  const records = runs.map((run): CiTimingsRun => {
-    const conclusion = run.conclusion ?? "unknown";
-    conclusions[conclusion] = (conclusions[conclusion] ?? 0) + 1;
-    if (run.attempt > 1) reruns++;
-    const start = run.attempt > 1 ? run.startedAt ?? run.createdAt : run.createdAt;
-    const measured = measureRun(run, options.gate);
-    const executed = new Set<TimedJob>(executedJobs(run.jobs));
-    const jobs = [...run.jobs]
-      .sort((a, b) => (a.startedAt ?? "\uffff").localeCompare(b.startedAt ?? "\uffff") || a.name.localeCompare(b.name) || a.id - b.id)
-      .map((job): CiTimingsJob => ({
-        id: job.id,
-        name: job.name,
-        lane: lane(job.name),
-        conclusion: job.conclusion,
-        startedAt: job.startedAt,
-        completedAt: job.completedAt,
-        durationMs: executed.has(job) ? ms(job.startedAt!, job.completedAt!) : null,
-        queueMs: job.createdAt && job.startedAt ? Math.max(0, ms(job.createdAt, job.startedAt)) : null,
-        ...(options.turboCache ? { turbo: executed.has(job) ? run.turbo?.[job.id] ?? null : null } : {}),
-      }));
-    const runTurbo = options.turboCache ? jobs.reduce<TurboCounts | null>((total, job) => addTurbo(total, job.turbo), null) : null;
-    turboTotal = addTurbo(turboTotal, runTurbo);
-    const isMeasured = measured.status === "measured";
-    const wallMs = isMeasured ? Math.max(0, ms(start, measured.end)) : null;
-    const startLagMs = isMeasured ? Math.max(0, ms(start, measured.firstStart)) : null;
-    const finisher = isMeasured && measured.finisher ? lane(measured.finisher.name) : null;
-    if (run.attempt > 1) excluded.reruns++;
-    else if (run.conclusion !== "success") excluded.notSuccess++;
-    else if (!isMeasured) excluded[measured.status]++;
-    else {
-      walls.push(wallMs!);
-      lags.push(startLagMs!);
-      if (finisher) last.set(finisher, (last.get(finisher) ?? 0) + 1);
-    }
-    return {
-      id: run.id, attempt: run.attempt, event: run.event, conclusion: run.conclusion,
-      createdAt: run.createdAt, startedAt: run.startedAt, updatedAt: run.updatedAt,
-      wallMs, startLagMs, lastToFinish: finisher,
-      ...(options.turboCache ? { turbo: runTurbo } : {}),
-      jobs,
-    };
-  });
-  return {
-    summary: {
-      runs: walls.length,
-      reruns,
-      conclusions: Object.fromEntries(Object.entries(conclusions).sort(([a], [b]) => a.localeCompare(b))),
-      excluded,
-      wallMs: percentiles(walls),
-      startLagMs: percentiles(lags),
-      lastToFinish: [...last].map(([name, count]) => ({ lane: name, runs: count })).sort((a, b) => b.runs - a.runs || a.lane.localeCompare(b.lane)),
-      turbo: options.turboCache ? turboTotal ?? { hit: 0, miss: 0, bypass: 0 } : null,
-    },
-    runs: records,
-  };
+  const entries = runs.map(run => exportRun(run, options));
+  return { summary: summarizeExportedRuns(entries, options), runs: entries.map(entry => entry.record) };
 }
