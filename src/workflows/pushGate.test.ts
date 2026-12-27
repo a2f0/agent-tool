@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseConfig } from "../config";
-import { PUSH_GATE_HOOK, redactUrl } from "./pushGate";
+import { isTransientLsRemoteFailure, listDestination, type LsRemoteResult, PUSH_GATE_HOOK, redactUrl, runLsRemoteWithRetry } from "./pushGate";
 import { resolveStep, splitShell, type StepFinding } from "./pushGateSteps";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
@@ -714,6 +714,173 @@ test("deletion-only pushes skip the declared steps, and the gate refuses a termi
   expect(f.run(["push-gate", "run", "origin", f.remote]).stderr).toContain("Usage: push-gate run --pre-push");
   expect(f.gate([["refs/heads/main", "nothex", "refs/heads/main", zero]]).stderr).toContain("Malformed Git pre-push input");
 }, 60_000);
+
+test("listDestination retries transient SSH/network failures at most once within one total deadline", () => {
+  const timeoutError = Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" });
+  const transientCases: LsRemoteResult[] = [
+    { status: null, stdout: "", stderr: "", error: timeoutError },
+    { status: 128, stdout: "", stderr: "ssh: connect to host github.com port 22: Connection timed out\n" },
+    { status: 128, stdout: "", stderr: "ssh: connect to host github.com port 22: Operation timed out\n" },
+    { status: 128, stdout: "", stderr: "Connection to 140.82.114.4 port 22 timed out\n" },
+    { status: 128, stdout: "", stderr: "kex_exchange_identification: Connection closed by remote host\n" },
+    { status: 128, stdout: "", stderr: "ssh_exchange_identification: read: Connection reset by peer\n" },
+    { status: 128, stdout: "", stderr: "client_loop: send disconnect: Broken pipe\n" },
+    { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': OpenSSL SSL_connect: Connection reset by peer\n" },
+  ];
+  for (const failure of transientCases) {
+    expect(isTransientLsRemoteFailure(failure)).toBe(true);
+  }
+
+  const permanentCases: LsRemoteResult[] = [
+    { status: 0, stdout: "", stderr: "" },
+    { status: 128, stdout: "", stderr: "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n" },
+    { status: 128, stdout: "", stderr: "ERROR: Repository not found.\nfatal: Could not read from remote repository.\n" },
+    { status: 128, stdout: "", stderr: "fatal: Authentication failed for 'https://github.com/o/r.git/'\n" },
+    { status: 128, stdout: "", stderr: "fatal: '/tmp/missing.git' does not appear to be a git repository\n" },
+    { status: 128, stdout: "", stderr: "Host key verification failed.\nfatal: Could not read from remote repository.\n" },
+    { status: 128, stdout: "", stderr: "ERROR: Repository not found (connection reset test repo).\n" },
+    { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://127.0.0.1:9/o/r.git': Connection refused\n" },
+    { status: null, stdout: "", stderr: "git@github.com: Permission denied (publickey).\n", error: timeoutError },
+  ];
+  for (const failure of permanentCases) {
+    expect(isTransientLsRemoteFailure(failure)).toBe(false);
+  }
+
+  // Transient failure on attempt 1 retries once with remaining deadline budget and succeeds.
+  let clock = 10_000;
+  const timeouts: number[] = [];
+  const sleeps: number[] = [];
+  const dest = listDestination(
+    "ssh://git@example.test/o/r.git",
+    "ssh://git@example.test/o/r.git",
+    true,
+    {
+      now: () => clock,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      lsRemote: (_url, timeoutMs) => {
+        timeouts.push(timeoutMs);
+        if (timeouts.length === 1) {
+          clock += 2_000;
+          return { status: 128, stdout: "", stderr: "kex_exchange_identification: Connection closed by remote host\n" };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+  expect(dest).toEqual({
+    name: null,
+    url: "ssh://git@example.test/o/r.git",
+    advertised: 0,
+    error: null,
+    commits: [],
+    head: null,
+  });
+  expect(timeouts).toEqual([30_000, 57_000]);
+  expect(sleeps).toEqual([1_000]);
+
+  // A hung first attempt killed at its 30s cap retries once with the remaining 29s budget.
+  clock = 0;
+  const hangTimeouts: number[] = [];
+  const hangSleeps: number[] = [];
+  const hangRecovered = runLsRemoteWithRetry("git@github.com:o/r.git", {
+    now: () => clock,
+    sleep: (ms) => {
+      hangSleeps.push(ms);
+      clock += ms;
+    },
+    lsRemote: (_url, timeoutMs) => {
+      hangTimeouts.push(timeoutMs);
+      if (hangTimeouts.length === 1) {
+        clock += timeoutMs;
+        return { status: null, stdout: "", stderr: "", error: timeoutError };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  });
+  expect(hangRecovered.status).toBe(0);
+  expect(hangTimeouts).toEqual([30_000, 29_000]);
+  expect(hangSleeps).toEqual([1_000]);
+
+  // Persistent transient errors stop after 2 total attempts and still redact credentials in the error.
+  clock = 0;
+  let attempts = 0;
+  const secretUrl = "https://user:ghp_secret@example.test/o/r.git";
+  const failedTwice = listDestination(secretUrl, secretUrl, true, {
+    now: () => clock,
+    sleep: (ms) => {
+      clock += ms;
+    },
+    lsRemote: () => {
+      attempts += 1;
+      clock += 500;
+      return { status: 128, stdout: "", stderr: `fatal: Connection reset by peer for ${secretUrl}\n` };
+    },
+  });
+  expect(attempts).toBe(2);
+  expect(failedTwice.advertised).toBeNull();
+  expect(failedTwice.error).toContain("https://***@example.test/o/r.git");
+  expect(failedTwice.error).not.toContain("ghp_secret");
+
+  // Non-transient failures fail fast on attempt 1 without sleeping.
+  const nonTransientSleeps: number[] = [];
+  let nonTransientAttempts = 0;
+  const authDenied = runLsRemoteWithRetry("git@github.com:o/r.git", {
+    sleep: (ms) => nonTransientSleeps.push(ms),
+    lsRemote: () => {
+      nonTransientAttempts += 1;
+      return { status: 128, stdout: "", stderr: "git@github.com: Permission denied (publickey).\n" };
+    },
+  });
+  expect(nonTransientAttempts).toBe(1);
+  expect(nonTransientSleeps).toEqual([]);
+  expect(authDenied.status).toBe(128);
+
+  // Deadline exhaustion before backoff skips sleeping and skips attempt 2.
+  clock = 0;
+  const exhaustedSleeps: number[] = [];
+  let exhaustedAttempts = 0;
+  const exhausted = runLsRemoteWithRetry("git@github.com:o/r.git", {
+    now: () => clock,
+    sleep: (ms) => {
+      exhaustedSleeps.push(ms);
+      clock += ms;
+    },
+    lsRemote: () => {
+      exhaustedAttempts += 1;
+      clock += 56_000;
+      return { status: null, stdout: "", stderr: "", error: timeoutError };
+    },
+  });
+  expect(exhaustedAttempts).toBe(1);
+  expect(exhaustedSleeps).toEqual([]);
+  expect(exhausted.error).toBe(timeoutError);
+
+  // Backoff overshoot that leaves less than minRetryBudgetMs skips attempt 2 without doubling the deadline.
+  clock = 0;
+  let overshootAttempts = 0;
+  const overshootSleeps: number[] = [];
+  const overshoot = runLsRemoteWithRetry("git@github.com:o/r.git", {
+    now: () => clock,
+    sleep: (ms) => {
+      overshootSleeps.push(ms);
+      clock += ms + 500;
+    },
+    lsRemote: () => {
+      overshootAttempts += 1;
+      clock += 54_000;
+      return { status: 128, stdout: "", stderr: "ssh: connect to host github.com port 22: Operation timed out\n" };
+    },
+  });
+  expect(overshootAttempts).toBe(1);
+  expect(overshootSleeps).toEqual([1_000]);
+  expect(overshoot.stderr).toContain("Operation timed out");
+});
 
 test("git push runs the canonical hook end to end", () => {
   const hooks = { files: [{ source: "scripts/git/hooks/pre-push", target: "pre-push", executable: true }] };

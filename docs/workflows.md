@@ -581,9 +581,12 @@ GitHub reports it closed at the abandoned head; replies, thread resolution,
 run cancellation, and `pr open` are sent once and can be rerun.
 The REST deletion of a remote branch, by `repo cleanup`, `branch prune`, and
 `branch abandon`, is the one mutation retried, only after rechecking it, as
-described under [checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own
-`git ls-remote` is not retried: when it fails, the gate falls back to the old
-tip Git reported.
+described under [checkout cleanup](#checkout-cleanup). The [push gate](#push-gates)'s own `git ls-remote` retries at most once (two
+attempts total) on transient failures using the same classification (plus a
+spawn `ETIMEDOUT`), with a 1-second backoff inside one shared 60-second total
+deadline (the first attempt is capped at 30 seconds, and the retry runs only
+when at least 5 seconds remain after the backoff); if it still fails, the gate
+falls back to the old tip Git reported.
 
 The head is compared with the live tip of the PR's base branch through GitHub's
 Git references and compare APIs, asking compare again only after the base moves,
@@ -1293,7 +1296,11 @@ Reading pairs each `started` event with its matching `finished` event. An
 unpaired `started` event is derived as `abandoned` once
 `timeoutMs * maxAttempts + 60s` has elapsed, and `in-progress` before that.
 Malformed, oversized, duplicate, orphan, or symlinked files are reported under
-`skipped` rather than failing the command.
+`skipped` rather than failing the command. When `--since` is given, date
+directories more than one calendar day before its UTC date are skipped without
+reading or parsing (keeping a one-day margin for events stored under a local
+negative-offset date or crossing UTC midnight), so malformed files in older
+directories do not appear under `skipped`.
 
 `reviews stats` groups runs by `(reviewer, actualModel, effort)` (keeping
 unverified or unknown `actualModel` values separate as `null` / `unknown`),
@@ -1370,8 +1377,11 @@ without overwriting remote objects) using cancellable SigV4 `fetch` requests
 
 Incremental sync tracks uploaded event paths in `<ledgerDir>/synced.json`
 (`0600`), keyed to the active `(bucket, endpoint, prefix)`, so steady-state
-syncs upload only new events without listing remote keys. Pass `--full` to
-reconcile against the bucket's remote listing and rebuild `synced.json`,
+syncs skip reading or parsing files already recorded in `synced.json` (still
+checking for regular non-symlink files and pruning deleted local entries) and
+upload only new events without listing remote keys. Pass `--full` to scan and
+re-validate every local file, reconcile against the bucket's remote listing,
+and rebuild `synced.json`,
 `--dry-run` to preview pending uploads (`status: "preview"`) without writing,
 and `--timeout <ms>` (up to 3,600,000ms) to abort slow requests and exit 1 with
 `status: "partial"` while persisting keys uploaded before stopping. After `pr

@@ -3,6 +3,7 @@ import { plainText } from "../commands/output";
 import { assert, flag, oid, option, output } from "../workflows/core";
 import { parseRepoSlug } from "./ledger";
 import {
+  hasLedgerEventsBeforeDate,
   readReviewLedger,
   type ReviewRecord,
   type SkippedLedgerFile,
@@ -43,14 +44,14 @@ function formatUtcTimestamp(iso: string): string {
 function formatListText(
   dir: string,
   reviews: readonly ReviewRecord[],
-  totalRecorded: number,
+  hasRecordedReviews: boolean,
   carriedCount: number,
   skipped: readonly SkippedLedgerFile[],
 ): string {
   const lines: string[] = [];
   if (reviews.length === 0) {
     lines.push(
-      totalRecorded > 0
+      hasRecordedReviews
         ? `No matching reviews in ${safeInline(dir)}.`
         : `No reviews recorded in ${safeInline(dir)}.`,
     );
@@ -132,6 +133,18 @@ function parseSince(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   assert(Number.isFinite(Date.parse(raw)), `Invalid --since timestamp '${raw}'.`);
   return raw;
+}
+
+function sinceDateFromTimestamp(since: string | undefined): string | undefined {
+  if (since === undefined) return undefined;
+  // Allow one calendar day of margin so events filed under a local negative-offset
+  // date directory (e.g. `2026-12-17T23:30:00-05:00` == `2026-12-18T04:30:00Z`)
+  // and cross-midnight started/finished pairs are never dropped; filterReviews and
+  // filterCarried still enforce the exact --since timestamp.
+  const dt = new Date(Date.parse(since) - 86_400_000);
+  if (Number.isNaN(dt.getTime())) return undefined;
+  const date = dt.toISOString().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined;
 }
 
 function parseRepoFilter(raw: string | undefined): string | undefined {
@@ -221,18 +234,26 @@ export function reviewsCommand(args: string[], invokedDir: string = process.cwd(
       ...(head ? { head } : {}),
       ...(since ? { since } : {}),
     };
-    const snapshot = readReviewLedger();
+    const sinceDate = sinceDateFromTimestamp(since);
+    const snapshot = readReviewLedger(
+      undefined,
+      undefined,
+      sinceDate !== undefined ? { sinceDate } : undefined,
+    );
     const reviews = filterReviews(snapshot.reviews, filters);
     const carried = filterCarried(snapshot.carried, filters);
     if (json) {
       output({ dir: snapshot.dir, reviews, carried, skipped: snapshot.skipped });
     } else {
+      const hasRecordedReviews =
+        snapshot.reviews.length > 0 ||
+        (sinceDate !== undefined && hasLedgerEventsBeforeDate(snapshot.dir, sinceDate));
       writeSync(
         1,
         formatListText(
           snapshot.dir,
           reviews,
-          snapshot.reviews.length,
+          hasRecordedReviews,
           carried.length,
           snapshot.skipped,
         ),
@@ -251,7 +272,12 @@ export function reviewsCommand(args: string[], invokedDir: string = process.cwd(
       ...(repo ? { repo } : {}),
       ...(since ? { since } : {}),
     };
-    const snapshot = readReviewLedger();
+    const sinceDate = sinceDateFromTimestamp(since);
+    const snapshot = readReviewLedger(
+      undefined,
+      undefined,
+      sinceDate !== undefined ? { sinceDate } : undefined,
+    );
     const reviews = filterReviews(snapshot.reviews, filters);
     const carried = filterCarried(snapshot.carried, filters);
     const stats = computeReviewStats(reviews, carried, {

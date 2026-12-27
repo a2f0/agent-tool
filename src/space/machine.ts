@@ -29,6 +29,13 @@ export interface Host {
   output(command: string, args: string[]): string;
   /** Runs a cleaning command; throws when it fails. */
   run(command: string, args: string[]): string;
+  /** Optional directory-size probe override for tests; defaults to `measure`. */
+  measure?(paths: string[]): Map<string, number>;
+}
+
+export interface MachineItemsOptions {
+  /** Include report-only probes (`xcrun`, `tmutil`, `docker`, and report-only directories); defaults to `true`. */
+  readonly includeReportOnly?: boolean;
 }
 
 const HOST: Host = {
@@ -201,46 +208,80 @@ export function cargoCacheRemovals(cargoHome: string): string[] {
 }
 
 /** A directory sized as a whole, when it exists. */
-function dirItem(home: string, id: string, description: string, location: string, reportOnly: boolean, apply?: () => string, guard?: Guard): MachineItem[] {
+function dirItem(
+  host: Host,
+  id: string,
+  description: string,
+  location: string,
+  reportOnly: boolean,
+  apply?: () => string,
+  guard?: Guard,
+): MachineItem[] {
   if (!existsSync(location)) return [];
-  return [{ id, description: `${description} (${location.replace(home, "~")})`, reportOnly, bytes: measure([location]).get(location), apply, guard }];
+  const sizeOf = host.measure ?? measure;
+  return [
+    {
+      id,
+      description: `${description} (${location.replace(host.home, "~")})`,
+      reportOnly,
+      bytes: sizeOf([location]).get(location),
+      apply,
+      guard,
+    },
+  ];
 }
 
-/** Developer caches outside any repository, for `--machine`. */
-export function machineItems(procs: Proc[], host: Host = HOST): MachineItem[] {
+/** Developer caches outside any repository, for `--machine` and `--ensure`. */
+export function machineItems(
+  procs: Proc[],
+  host: Host = HOST,
+  options: MachineItemsOptions = {},
+): MachineItem[] {
   const { home } = host;
+  const includeReportOnly = options.includeReportOnly ?? true;
   const items: MachineItem[] = [
-    ...derivedDataItem(home),
-    ...simulatorsItem(host),
+    ...derivedDataItem(host),
+    ...(includeReportOnly ? simulatorsItem(host) : []),
     ...homebrewItem(host),
     ...packageCacheItems(host),
     ...cargoCacheItem(host),
-    ...dirItem(
-      home,
-      "gradle-caches",
-      "Gradle caches; delete with Gradle stopped if Android builds can wait for a re-download",
-      path.join(home, ".gradle/caches"),
-      true,
-    ),
-    ...dirItem(home, "playwright-browsers", "Playwright browsers; old versions no project pins can go", path.join(home, "Library/Caches/ms-playwright"), true),
-    ...dirItem(
-      home,
-      "ios-device-support",
-      "iOS DeviceSupport; versions for devices no longer used can go",
-      path.join(home, "Library/Developer/Xcode/iOS DeviceSupport"),
-      true,
-    ),
-    ...dirItem(
-      home,
-      "simulator-devices",
-      "Simulator devices; `xcrun simctl erase` or delete ones no project uses",
-      path.join(home, "Library/Developer/CoreSimulator/Devices"),
-      true,
-    ),
-    ...snapshotsItem(host),
-    ...dockerItem(host),
+    ...(includeReportOnly
+      ? [
+          ...dirItem(
+            host,
+            "gradle-caches",
+            "Gradle caches; delete with Gradle stopped if Android builds can wait for a re-download",
+            path.join(home, ".gradle/caches"),
+            true,
+          ),
+          ...dirItem(
+            host,
+            "playwright-browsers",
+            "Playwright browsers; old versions no project pins can go",
+            path.join(home, "Library/Caches/ms-playwright"),
+            true,
+          ),
+          ...dirItem(
+            host,
+            "ios-device-support",
+            "iOS DeviceSupport; versions for devices no longer used can go",
+            path.join(home, "Library/Developer/Xcode/iOS DeviceSupport"),
+            true,
+          ),
+          ...dirItem(
+            host,
+            "simulator-devices",
+            "Simulator devices; `xcrun simctl erase` or delete ones no project uses",
+            path.join(home, "Library/Developer/CoreSimulator/Devices"),
+            true,
+          ),
+          ...snapshotsItem(host),
+          ...dockerItem(host),
+        ]
+      : []),
   ];
-  for (const item of items) item.skipped = item.guard?.(others(procs));
+  const nonSelf = others(procs);
+  for (const item of items) item.skipped = item.guard?.(nonSelf);
   return items;
 }
 
@@ -258,7 +299,7 @@ function cargoCacheItem(host: Host): MachineItem[] {
     blocked = true;
   }
   if (!blocked && removable.length === 0) return [];
-  const sizes = measure(removable);
+  const sizes = removable.length ? (host.measure ?? measure)(removable) : new Map<string, number>();
   const display = registry.startsWith(`${home}${path.sep}`) ? `~${registry.slice(home.length)}` : registry;
   return [
     {
@@ -275,7 +316,8 @@ function cargoCacheItem(host: Host): MachineItem[] {
   ];
 }
 
-function derivedDataItem(home: string): MachineItem[] {
+function derivedDataItem(host: Host): MachineItem[] {
+  const { home } = host;
   const derived = path.join(home, "Library/Developer/Xcode/DerivedData");
   if (!existsSync(derived)) return [];
   // A DerivedData that must not be touched sizes as nothing; applying it reports why.
@@ -285,7 +327,7 @@ function derivedDataItem(home: string): MachineItem[] {
   } catch {
     /* reported by apply */
   }
-  const sizes = measure(removable);
+  const sizes = removable.length ? (host.measure ?? measure)(removable) : new Map<string, number>();
   return [
     {
       id: "xcode-derived-data",
@@ -345,12 +387,12 @@ function packageCacheItems(host: Host): MachineItem[] {
   const items: MachineItem[] = [];
   if (has("bun")) {
     const cache = host.output("bun", ["pm", "cache"]).trim().split("\n")[0];
-    if (cache) items.push(...dirItem(home, "bun-cache", "Bun install cache", cache, false, () => run("bun", ["pm", "cache", "rm"]) || "removed", installing));
+    if (cache) items.push(...dirItem(host, "bun-cache", "Bun install cache", cache, false, () => run("bun", ["pm", "cache", "rm"]) || "removed", installing));
   }
   if (has("npm")) {
     items.push(
       ...dirItem(
-        home,
+        host,
         "npm-cache",
         "npm cache",
         path.join(home, ".npm/_cacache"),

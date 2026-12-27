@@ -482,7 +482,9 @@ status, which says only whether the space is there. It combines with `--apply`
 and `--json` alone; `--json` prints `{ applied, workspace, ensure: { wanted,
 reached }, free: { before, after }, repos, machine, stopped? }` in bytes, with only
 the repositories it got to. `machine` is empty unless it reached the developer
-caches; then it lists all of them, and those it cleaned have a `result`. When it
+caches; then it probes and lists only the cleanable developer caches (skipping
+report-only host probes and directory measurements, which `space --machine`
+shows), and those it cleaned have a `result`. When it
 cannot list processes it exits 2 if nothing was removed yet; otherwise the run
 ends there, reports what it removed, and `stopped` says why.
 

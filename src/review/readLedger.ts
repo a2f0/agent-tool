@@ -346,31 +346,60 @@ export interface WalkedLedgerEvent {
   readonly event: ReviewLedgerEvent;
 }
 
+export interface WalkReviewLedgerOptions {
+  readonly skipRelPaths?: ReadonlySet<string>;
+  readonly sinceDate?: string;
+}
+
+export interface WalkReviewLedgerResult {
+  readonly entries: readonly WalkedLedgerEvent[];
+  readonly skippedKnown: readonly string[];
+  readonly skipped: readonly SkippedLedgerFile[];
+  readonly prunedDateDirs: readonly string[];
+}
+
+export interface ReadReviewLedgerOptions {
+  readonly sinceDate?: string;
+}
+
 /**
  * Walk every valid v1 event file under `dir/v1/<YYYY-MM-DD>/*.json` with
  * symlink, regular-file, size, and schema guards, returning parsed events and
  * skipped irregular/malformed entries.
  */
-export function walkReviewLedgerFiles(dir: string): {
-  readonly entries: readonly WalkedLedgerEvent[];
-  readonly skipped: readonly SkippedLedgerFile[];
-} {
+export function walkReviewLedgerFiles(
+  dir: string,
+  options: WalkReviewLedgerOptions = {},
+): WalkReviewLedgerResult {
+  const { skipRelPaths, sinceDate } = options;
+  if (sinceDate !== undefined && !DATE_DIR_PATTERN.test(sinceDate)) {
+    throw new Error(`Invalid sinceDate '${sinceDate}'; expected YYYY-MM-DD.`);
+  }
   const entries: WalkedLedgerEvent[] = [];
+  const skippedKnown: string[] = [];
   const skipped: SkippedLedgerFile[] = [];
+  const prunedDateDirs: string[] = [];
   const v1 = path.join(dir, "v1");
-  if (!existsSync(v1)) return { entries, skipped };
+  if (!existsSync(v1)) return { entries, skippedKnown, skipped, prunedDateDirs };
 
   let dateEntries: string[];
   try {
     assertNoLinks(dir, v1);
     if (!lstatSync(v1).isDirectory()) {
-      return { entries, skipped: [{ file: "v1", reason: "Not a directory." }] };
+      return {
+        entries,
+        skippedKnown,
+        skipped: [{ file: "v1", reason: "Not a directory." }],
+        prunedDateDirs,
+      };
     }
     dateEntries = readdirSync(v1).sort();
   } catch (error) {
     return {
       entries,
+      skippedKnown,
       skipped: [{ file: "v1", reason: error instanceof Error ? error.message : String(error) }],
+      prunedDateDirs,
     };
   }
 
@@ -378,6 +407,10 @@ export function walkReviewLedgerFiles(dir: string): {
     const dateRel = path.join("v1", dateName);
     const dateFull = path.join(v1, dateName);
     if (!DATE_DIR_PATTERN.test(dateName)) continue;
+    if (sinceDate !== undefined && dateName < sinceDate) {
+      prunedDateDirs.push(dateName);
+      continue;
+    }
     let files: string[];
     try {
       assertNoLinks(dir, dateFull);
@@ -402,6 +435,10 @@ export function walkReviewLedgerFiles(dir: string): {
           skipped.push({ file: rel, reason: "Not a regular file." });
           continue;
         }
+        if (skipRelPaths?.has(rel)) {
+          skippedKnown.push(rel);
+          continue;
+        }
         if (stat.size > MAX_EVENT_BYTES) {
           skipped.push({ file: rel, reason: `Exceeds ${MAX_EVENT_BYTES} byte limit.` });
           continue;
@@ -422,7 +459,73 @@ export function walkReviewLedgerFiles(dir: string): {
       }
     }
   }
-  return { entries, skipped };
+  return { entries, skippedKnown, skipped, prunedDateDirs };
+}
+
+function hasStartedEventInPrunedDates(
+  dir: string,
+  id: string,
+  finished: ReviewFinishedEvent,
+  prunedDateDirs: ReadonlySet<string>,
+): boolean {
+  if (prunedDateDirs.size === 0 || !/^[A-Za-z0-9_-]+$/.test(id)) return false;
+  const finishedMs = Date.parse(finished.at);
+  const estimatedStartMs = finishedMs - finished.durationMs;
+  const candidateDates = new Set<string>();
+  for (const ms of [estimatedStartMs, estimatedStartMs - 86_400_000, finishedMs - 86_400_000]) {
+    const dt = new Date(ms);
+    if (Number.isNaN(dt.getTime())) continue;
+    const date = dt.toISOString().slice(0, 10);
+    if (DATE_DIR_PATTERN.test(date) && prunedDateDirs.has(date)) {
+      candidateDates.add(date);
+    }
+  }
+  for (const date of candidateDates) {
+    const candidate = path.join(dir, "v1", date, `${id}.started.json`);
+    try {
+      assertNoLinks(dir, candidate);
+      const stat = lstatSync(candidate);
+      if (!stat.isFile() || stat.size > MAX_EVENT_BYTES) continue;
+      const read = readRegularFile(candidate);
+      if (read.status !== "file" || Buffer.byteLength(read.contents, "utf8") > MAX_EVENT_BYTES) {
+        continue;
+      }
+      const parsed = parseReviewEvent(read.contents);
+      if (parsed.event === "started" && parsed.id === id) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether any date directory strictly before `sinceDate` exists and contains at
+ * least one `.json` event file (used only to distinguish an empty ledger from a
+ * filter with zero matches without reading older files).
+ */
+export function hasLedgerEventsBeforeDate(dir: string, sinceDate: string): boolean {
+  if (!DATE_DIR_PATTERN.test(sinceDate)) return false;
+  const v1 = path.join(dir, "v1");
+  if (!existsSync(v1)) return false;
+  try {
+    assertNoLinks(dir, v1);
+    if (!lstatSync(v1).isDirectory()) return false;
+    for (const dateName of readdirSync(v1)) {
+      if (!DATE_DIR_PATTERN.test(dateName) || dateName >= sinceDate) continue;
+      const dateFull = path.join(v1, dateName);
+      try {
+        assertNoLinks(dir, dateFull);
+        if (!lstatSync(dateFull).isDirectory()) continue;
+        if (readdirSync(dateFull).some((name) => name.endsWith(".json"))) return true;
+      } catch {
+        continue;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
 }
 
 /**
@@ -433,8 +536,13 @@ export function walkReviewLedgerFiles(dir: string): {
 export function readReviewLedger(
   dir: string = reviewLedgerDir(),
   nowMs: number = Date.now(),
+  options: ReadReviewLedgerOptions = {},
 ): ReviewLedgerSnapshot {
-  const walked = walkReviewLedgerFiles(dir);
+  const walked = walkReviewLedgerFiles(
+    dir,
+    options.sinceDate !== undefined ? { sinceDate: options.sinceDate } : undefined,
+  );
+  const prunedDateSet = new Set(walked.prunedDateDirs);
   const skipped: SkippedLedgerFile[] = [...walked.skipped];
   const startedMap = new Map<string, { event: ReviewStartedEvent; file: string }>();
   const finishedMap = new Map<string, { event: ReviewFinishedEvent; file: string }>();
@@ -463,7 +571,7 @@ export function readReviewLedger(
   }
 
   for (const [id, entry] of finishedMap) {
-    if (!startedMap.has(id)) {
+    if (!startedMap.has(id) && !hasStartedEventInPrunedDates(dir, id, entry.event, prunedDateSet)) {
       skipped.push({ file: entry.file, reason: `Orphan finished event without started event '${id}'.` });
     }
   }

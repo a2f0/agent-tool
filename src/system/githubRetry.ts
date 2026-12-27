@@ -25,6 +25,7 @@ const TRANSIENT = [
   /TLS handshake timeout/i,
   /context deadline exceeded|Client\.Timeout exceeded/i,
   /\bHTTP 50[234]\b/,
+  /requested URL returned error: 50[234]\b/i,
   // GraphQL's own server-side timeout, reported with HTTP 200.
   /Something went wrong while executing your query/i,
   // OpenSSH (sshconnect.c, kex.c, packet.c, clientloop.c, ssh.c): a connect or
