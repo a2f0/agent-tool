@@ -44,14 +44,14 @@ function formatUtcTimestamp(iso: string): string {
 function formatListText(
   dir: string,
   reviews: readonly ReviewRecord[],
-  totalRecorded: number,
+  hasRecordedReviews: boolean,
   carriedCount: number,
   skipped: readonly SkippedLedgerFile[],
 ): string {
   const lines: string[] = [];
   if (reviews.length === 0) {
     lines.push(
-      totalRecorded > 0
+      hasRecordedReviews
         ? `No matching reviews in ${safeInline(dir)}.`
         : `No reviews recorded in ${safeInline(dir)}.`,
     );
@@ -239,18 +239,15 @@ export function reviewsCommand(args: string[], invokedDir: string = process.cwd(
     if (json) {
       output({ dir: snapshot.dir, reviews, carried, skipped: snapshot.skipped });
     } else {
-      const totalRecorded =
-        snapshot.reviews.length > 0
-          ? snapshot.reviews.length
-          : sinceDate !== undefined && hasLedgerEventsBeforeDate(snapshot.dir, sinceDate)
-            ? 1
-            : 0;
+      const hasRecordedReviews =
+        snapshot.reviews.length > 0 ||
+        (sinceDate !== undefined && hasLedgerEventsBeforeDate(snapshot.dir, sinceDate));
       writeSync(
         1,
         formatListText(
           snapshot.dir,
           reviews,
-          totalRecorded,
+          hasRecordedReviews,
           carried.length,
           snapshot.skipped,
         ),

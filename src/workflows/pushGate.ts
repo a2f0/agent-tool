@@ -9,6 +9,7 @@ import { gitEnvironment } from "../git/environment";
 import { checkInstalledPermissions, PERMISSIONS_MANIFEST } from "../permissions/install";
 import { checkInstalledSkills } from "../skills/install";
 import { SKILLS_MANIFEST } from "../skills/manifest";
+import { transientGitHubFailure } from "../system/githubRetry";
 import { branchErrors, parsePrePushInput, pushedBranches, zeroOid, type PushTuple } from "./branch";
 import { BINARY_HINT, binariesAddedByCommits, binaryPolicyAt, commitExists, commitFindings, mergeBase, rejectedBinaries } from "./checks";
 import { assert, checkoutRoot, git, output } from "./core";
@@ -117,6 +118,7 @@ export function redactUrl(value: string): string {
 
 const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const LIST_TIMEOUT_MS = 60_000;
+const LIST_FIRST_ATTEMPT_TIMEOUT_MS = 30_000;
 const LIST_RETRY_BACKOFF_MS = 1_000;
 const LIST_RETRY_MIN_BUDGET_MS = 5_000;
 
@@ -132,34 +134,21 @@ export interface ListDestinationDeps {
   readonly sleep?: (ms: number) => void;
   readonly now?: () => number;
   readonly timeoutMs?: number;
+  readonly firstAttemptTimeoutMs?: number;
   readonly backoffMs?: number;
   readonly minRetryBudgetMs?: number;
 }
 
-const PERMANENT_LS_REMOTE_ERROR =
-  /permission denied|repository not found|authentication failed|could not read username|host key verification failed|does not appear to be a git repository|\bHTTP 4\d\d\b|bad credentials/i;
-
-const TRANSIENT_LS_REMOTE_PATTERNS = [
-  /\bETIMEDOUT\b/i,
-  /\b(?:Operation|Connection) timed out\b/i,
-  /\bConnection to \S+ port \d+ timed out\b/i,
-  /\bConnection reset\b/i,
-  /\bConnection (?:to \S+ )?closed\b/i,
-  /\bBroken pipe\b/i,
-  /\bkex_exchange_identification\b/i,
-  /\bssh_exchange_identification\b/i,
-  /\bCould not resolve hostname\b/i,
-  /\bTemporary failure in name resolution\b/i,
-];
-
 /** Whether a failed `git ls-remote` looks like a transient SSH/network error worth retrying once. */
 export function isTransientLsRemoteFailure(result: LsRemoteResult): boolean {
   if (!result.error && result.status === 0) return false;
-  const text = `${result.stderr ?? ""}\n${result.error?.message ?? ""}`;
-  if (PERMANENT_LS_REMOTE_ERROR.test(text)) return false;
   const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ETIMEDOUT") return true;
-  return TRANSIENT_LS_REMOTE_PATTERNS.some((pattern) => pattern.test(text));
+  if (code === "ETIMEDOUT") {
+    return transientGitHubFailure(
+      result.stderr ? `${result.stderr}\nOperation timed out` : "Operation timed out",
+    );
+  }
+  return transientGitHubFailure(result.stderr || result.error || "");
 }
 
 function sleepSync(ms: number): void {
@@ -193,11 +182,15 @@ export function runLsRemoteWithRetry(pushUrl: string, deps: ListDestinationDeps 
   const sleep = deps.sleep ?? sleepSync;
   const now = deps.now ?? Date.now;
   const timeoutMs = deps.timeoutMs ?? LIST_TIMEOUT_MS;
+  const firstAttemptTimeoutMs = Math.min(
+    timeoutMs,
+    deps.firstAttemptTimeoutMs ?? LIST_FIRST_ATTEMPT_TIMEOUT_MS,
+  );
   const backoffMs = deps.backoffMs ?? LIST_RETRY_BACKOFF_MS;
   const minRetryBudgetMs = deps.minRetryBudgetMs ?? LIST_RETRY_MIN_BUDGET_MS;
 
   const deadlineMs = now() + timeoutMs;
-  const first = lsRemote(pushUrl, timeoutMs);
+  const first = lsRemote(pushUrl, firstAttemptTimeoutMs);
   if ((!first.error && first.status === 0) || !isTransientLsRemoteFailure(first)) {
     return first;
   }

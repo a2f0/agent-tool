@@ -591,8 +591,17 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
     makeFinished({ id: "mid-1", at: "2026-12-18T00:01:00.000Z", durationMs: 120_000 }),
   );
 
-  // Genuine orphan finished event on 2026-12-18 (still reported in skipped).
+  // Genuine orphan finished event on 2026-12-18 (still reported in skipped), plus one with a huge durationMs
+  // that would overflow JS Date range if not guarded.
   writeEvent(ledgerDir, makeFinished({ id: "true-orphan", at: "2026-12-18T09:00:00.000Z" }));
+  writeEvent(
+    ledgerDir,
+    makeFinished({
+      id: "huge-dur-orphan",
+      at: "2026-12-18T09:05:00.000Z",
+      durationMs: Number.MAX_SAFE_INTEGER,
+    }),
+  );
 
   // Current review and carried event on 2026-12-18.
   writeEvent(ledgerDir, makeStarted({ id: "cur-1", at: "2026-12-18T10:00:00.000Z" }));
@@ -608,21 +617,27 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
   expect(walked.skipped).toEqual([]);
   expect(walked.entries.every((entry) => entry.dateName >= "2026-12-18")).toBe(true);
 
-  const pruned = readReviewLedger(ledgerDir, baseMs, { sinceDate: "2026-12-18" });
-  expect(pruned.reviews.map((r) => r.id)).toEqual(["cur-1"]);
-  expect(pruned.carried.map((c) => c.id)).toEqual(["carry-1"]);
-  // Pruned read skips 2026-12-10/broken.started.json and does not misclassify mid-1.finished.json as an orphan.
-  expect(pruned.skipped).toEqual([
+  const expectedOrphans = [
+    {
+      file: path.join("v1", "2026-12-18", "huge-dur-orphan.finished.json"),
+      reason: "Orphan finished event without started event 'huge-dur-orphan'.",
+    },
     {
       file: path.join("v1", "2026-12-18", "true-orphan.finished.json"),
       reason: "Orphan finished event without started event 'true-orphan'.",
     },
-  ]);
+  ];
+  const pruned = readReviewLedger(ledgerDir, baseMs, { sinceDate: "2026-12-18" });
+  expect(pruned.reviews.map((r) => r.id)).toEqual(["cur-1"]);
+  expect(pruned.carried.map((c) => c.id)).toEqual(["carry-1"]);
+  // Pruned read skips 2026-12-10/broken.started.json and does not misclassify mid-1.finished.json as an orphan.
+  expect(pruned.skipped).toEqual(expectedOrphans);
 
   const full = readReviewLedger(ledgerDir, baseMs);
   expect(full.reviews.map((r) => r.id)).toEqual(["cur-1", "mid-1", "old-1"]);
   expect(full.skipped.map((s) => path.basename(s.file)).sort()).toEqual([
     "broken.started.json",
+    "huge-dur-orphan.finished.json",
     "true-orphan.finished.json",
   ]);
 
@@ -636,12 +651,7 @@ test("walkReviewLedgerFiles, readReviewLedger, and CLI --since prune older date 
   const parsedList = JSON.parse(listJson.stdout);
   expect(parsedList.reviews.map((r: { id: string }) => r.id)).toEqual(["cur-1"]);
   expect(parsedList.carried.map((c: { id: string }) => c.id)).toEqual(["carry-1"]);
-  expect(parsedList.skipped).toEqual([
-    {
-      file: path.join("v1", "2026-12-18", "true-orphan.finished.json"),
-      reason: "Orphan finished event without started event 'true-orphan'.",
-    },
-  ]);
+  expect(parsedList.skipped).toEqual(expectedOrphans);
 
   const statsJson = spawnSync(
     process.execPath,

@@ -725,8 +725,9 @@ test("listDestination retries transient SSH/network failures at most once within
     { status: 128, stdout: "", stderr: "kex_exchange_identification: Connection closed by remote host\n" },
     { status: 128, stdout: "", stderr: "ssh_exchange_identification: read: Connection reset by peer\n" },
     { status: 128, stdout: "", stderr: "client_loop: send disconnect: Broken pipe\n" },
-    { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: nodename nor servname provided\n" },
     { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: Temporary failure in name resolution\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': TLS handshake timeout\n" },
+    { status: 128, stdout: "", stderr: "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: HTTP 503\n" },
   ];
   for (const failure of transientCases) {
     expect(isTransientLsRemoteFailure(failure)).toBe(true);
@@ -740,7 +741,9 @@ test("listDestination retries transient SSH/network failures at most once within
     { status: 128, stdout: "", stderr: "fatal: '/tmp/missing.git' does not appear to be a git repository\n" },
     { status: 128, stdout: "", stderr: "Host key verification failed.\nfatal: Could not read from remote repository.\n" },
     { status: 128, stdout: "", stderr: "ERROR: Repository not found (connection reset test repo).\n" },
+    { status: 128, stdout: "", stderr: "ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known\n" },
     { status: 128, stdout: "", stderr: "fatal: unable to access 'https://127.0.0.1:9/o/r.git': Connection refused\n" },
+    { status: null, stdout: "", stderr: "git@github.com: Permission denied (publickey).\n", error: timeoutError },
   ];
   for (const failure of permanentCases) {
     expect(isTransientLsRemoteFailure(failure)).toBe(false);
@@ -778,8 +781,31 @@ test("listDestination retries transient SSH/network failures at most once within
     commits: [],
     head: null,
   });
-  expect(timeouts).toEqual([60_000, 57_000]);
+  expect(timeouts).toEqual([30_000, 57_000]);
   expect(sleeps).toEqual([1_000]);
+
+  // A hung first attempt killed at its 30s cap retries once with the remaining 29s budget.
+  clock = 0;
+  const hangTimeouts: number[] = [];
+  const hangSleeps: number[] = [];
+  const hangRecovered = runLsRemoteWithRetry("git@github.com:o/r.git", {
+    now: () => clock,
+    sleep: (ms) => {
+      hangSleeps.push(ms);
+      clock += ms;
+    },
+    lsRemote: (_url, timeoutMs) => {
+      hangTimeouts.push(timeoutMs);
+      if (hangTimeouts.length === 1) {
+        clock += timeoutMs;
+        return { status: null, stdout: "", stderr: "", error: timeoutError };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  });
+  expect(hangRecovered.status).toBe(0);
+  expect(hangTimeouts).toEqual([30_000, 29_000]);
+  expect(hangSleeps).toEqual([1_000]);
 
   // Persistent transient errors stop after 2 total attempts and still redact credentials in the error.
   clock = 0;

@@ -473,8 +473,9 @@ function hasStartedEventInPrunedDates(
   const estimatedStartMs = finishedMs - finished.durationMs;
   const candidateDates = new Set<string>();
   for (const ms of [estimatedStartMs, estimatedStartMs - 86_400_000, finishedMs - 86_400_000]) {
-    if (!Number.isFinite(ms)) continue;
-    const date = new Date(ms).toISOString().slice(0, 10);
+    const dt = new Date(ms);
+    if (Number.isNaN(dt.getTime())) continue;
+    const date = dt.toISOString().slice(0, 10);
     if (DATE_DIR_PATTERN.test(date) && prunedDateDirs.has(date)) {
       candidateDates.add(date);
     }
