@@ -7,7 +7,7 @@ import path from "node:path";
 import { isMatrixWorkspace, toplevel } from "../../system/checkouts";
 import { type LinkResult, link, linkState } from "./link";
 import { claimNamespace, existingCase, knownNamespace, linkedNamespace, OWNER, targetFor } from "./namespace";
-import { LINK, lexists, storeDir, type Target } from "./store";
+import { lexists, SCREENSHOTS_STORE, type StoreKind, storeDir, type Target } from "./store";
 import { artifactsRoot, captures } from "./targets";
 
 /** The store --all works on: the one the repository holding cwd resolves, else MATRIX_ARTIFACTS_DIR. */
@@ -75,19 +75,19 @@ function checkoutsOf(workspace: string): string[] {
 const OFFLINE = () => undefined;
 
 /**
- * Every clone beside the store that captures screenshots into a namespace the
- * store already holds, named by its path from the store's parent directory. A
- * repository joins the store when one of its clones runs `link` or `capture`;
- * after that, --all finds the rest. Identities come from origin's URL, so a
- * renamed repository's clones are found once one clone has recorded the rename
- * online. A clone of another repository is left out unless it is linked into
- * the store, where status reports it as foreign.
+ * Every clone beside the store that captures this artifact kind into a
+ * namespace the store already holds, named by its path from the store's parent
+ * directory. A repository joins the store when one of its clones runs `link`
+ * or `capture`; after that, --all finds the rest. Identities come from
+ * origin's URL, so a renamed repository's clones are found once one clone has
+ * recorded the rename online. A clone of another repository is left out unless
+ * it is linked into the store, where status reports it as foreign.
  */
-export function clonesSharing(artifacts: string): Target[] {
+export function clonesSharing(artifacts: string, kind: StoreKind = SCREENSHOTS_STORE): Target[] {
   const store = realStore(artifacts);
   return candidateRoots(store).flatMap(root => {
     try {
-      return sharingClone(root, artifacts, path.dirname(store));
+      return sharingClone(root, artifacts, path.dirname(store), kind);
     } catch {
       // A clone that cannot be read, such as one without a GitHub origin, which names its namespace with
       // --project one clone at a time, is left out rather than stopping the others or a capture.
@@ -96,11 +96,11 @@ export function clonesSharing(artifacts: string): Target[] {
   });
 }
 
-function sharingClone(root: string, artifacts: string, parent: string): Target[] {
-  if (!captures(root)) return [];
-  const target = existingCase(knownNamespace(targetFor(root, undefined, OFFLINE), artifacts), artifacts);
+function sharingClone(root: string, artifacts: string, parent: string, kind: StoreKind): Target[] {
+  if (!captures(root, kind)) return [];
+  const target = existingCase(knownNamespace(targetFor(root, undefined, OFFLINE), artifacts, kind), artifacts);
   if (!lexists(path.join(artifacts, target.project, OWNER))) return [];
-  if (claimNamespace(target, artifacts, false) && linkedNamespace(target, artifacts) === undefined) return [];
+  if (claimNamespace(target, artifacts, false, kind) && linkedNamespace(target, artifacts, kind) === undefined) return [];
   return [{ ...target, name: path.relative(parent, root) }];
 }
 
@@ -113,19 +113,19 @@ const AUTOMATIC = new Set<LinkResult["action"]>(["link", "replace-empty-director
  * automatic actions, and `blocked` with the reason for the rest, such as a
  * clone that holds its own capture, which `link` in that clone decides.
  */
-export function linkAutomatically(targets: Target[], artifacts: string, apply: boolean): LinkResult[] {
+export function linkAutomatically(targets: Target[], artifacts: string, apply: boolean, kind: StoreKind = SCREENSHOTS_STORE): LinkResult[] {
   return targets.flatMap(target => {
     let before: LinkResult["before"] = "other";
     try {
-      before = linkState(target, artifacts).state;
-      return linkOne(target, artifacts, apply);
+      before = linkState(target, artifacts, kind).state;
+      return linkOne(target, artifacts, apply, kind);
     } catch (error) {
       // One clone that cannot be linked never stops the others, or the capture that asked.
       return [
         {
           name: target.name,
           project: target.project,
-          store: storeDir(target, artifacts),
+          store: storeDir(target, artifacts, kind),
           before,
           blocked: error instanceof Error ? error.message : String(error),
         },
@@ -135,11 +135,11 @@ export function linkAutomatically(targets: Target[], artifacts: string, apply: b
 }
 
 /** One target's result: none once linked, the link when it needs no decision, else why it waits. */
-function linkOne(target: Target, artifacts: string, apply: boolean): LinkResult[] {
-  const plan = link(target, artifacts, false);
+function linkOne(target: Target, artifacts: string, apply: boolean, kind: StoreKind): LinkResult[] {
+  const plan = link(target, artifacts, false, false, new Date(), kind);
   if (plan.blocked) return [plan];
   if (plan.before === "linked") return [];
-  if (AUTOMATIC.has(plan.action)) return [apply ? link(target, artifacts, true) : plan];
+  if (AUTOMATIC.has(plan.action)) return [apply ? link(target, artifacts, true, false, new Date(), kind) : plan];
   const { name, project, store, before } = plan;
-  return [{ name, project, store, before, blocked: `${LINK} holds this clone's own capture; run \`link\` there to decide` }];
+  return [{ name, project, store, before, blocked: `${kind.link} holds this clone's own capture; run \`link\` there to decide` }];
 }

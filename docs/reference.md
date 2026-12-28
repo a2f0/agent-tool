@@ -173,6 +173,9 @@ For repository workflow commands added alongside these interfaces, see
 | `screenshots status [repo...] [--all] [--json]` | Read-only: each clone's link to the shared screenshot store and its newest capture relative to HEAD; exit 1 while one is not linked ([shared store](screenshots.md#shared-store)) |
 | `screenshots link [repo...] [--all] [--apply] [--supersede] [--json]` | Preview by default; point each clone's `.screenshots` at the shared store; exit 1 when one is blocked |
 | `screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]` | Preview by default; link the store's unlinked clones, then run the repository's `screenshots` script under the store's lock and record `capture.json`; exit 1 when it does not finish `complete` |
+| `videos status [repo...] [--all] [--json]` | Read-only: each clone's link to the shared video store and its newest capture relative to HEAD; exit 1 while one is not linked ([shared video store](videos.md#shared-store)) |
+| `videos link [repo...] [--all] [--apply] [--supersede] [--json]` | Preview by default; point each clone's `.videos` at the shared store; exit 1 when one is blocked |
+| `videos capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]` | Preview by default; link the store's unlinked clones, then run the repository's `videos` script under the store's video lock and record `capture.json`; exit 1 when it does not finish `complete` |
 | `graph check` | Fail on import cycles and layer violations among the TypeScript sources the `graph` section names; print a JSON report |
 | `space [checkout-or-path...] [--siblings] [--min-age <dur>] [--builds] [--deps] [--machine] [--include-busy] [--apply] [--json]` | Preview by default; remove regenerable, git-ignored output from the repository, a matrix workspace, or matching sibling clones and worktrees, and with `--machine` developer caches ([disk space](#disk-space)) |
 | `space --ensure <GiB> [--apply] [--json]` | Exit 0 when that much is free, else 1; with `--apply`, clean caches and build output in stages until it is ([disk space](#disk-space)) |
@@ -1065,8 +1068,9 @@ The bundle provides `cross-agent-review`, `open-issue`, `open-pr`,
 `app-store-readiness`, `audit-trails`, `space-cleanup`, which runs
 [`space`](#disk-space), `performance-pass`, which runs
 [`perf`](#page-performance), `optimize-ci`, which runs
-[`ci timings`](workflows.md#ci-timings), and `take-screenshots`, which runs the
-[screenshot store](screenshots.md#shared-store) commands. A skill may ship
+[`ci timings`](workflows.md#ci-timings), `take-screenshots`, which runs the
+[screenshot store](screenshots.md#shared-store) commands, and `take-videos`,
+which runs the [video store](videos.md#shared-store) commands. A skill may ship
 Markdown files under `references/` beside its `SKILL.md`, and the
 `agents/openai.yaml` that Codex reads for its display name, description, and
 default prompt; they
@@ -1251,6 +1255,8 @@ and Debian packaging. Artifact workflows do not create a hosted tap or APT repo.
 - [Images](images.md): brand image sources, targets, and output settings.
 - [Screenshots](screenshots.md): the shared capture store, screenshot
   staging, its capture guard, and the gallery and carousel elements.
+- [Videos](videos.md): the shared marketing video store, capture lock,
+  provenance record, and repository contract.
 - [Permissions](permissions.md): command classes and the harness rules
   generated from them.
 - [Development](development.md): reproducible validation and release procedures.

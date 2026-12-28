@@ -5,7 +5,7 @@ import path from "node:path";
 import { githubRepo } from "../../system/checkouts";
 import { gitValue } from "./git";
 import { readRecord } from "./record";
-import { LINK, lexists, type Target, writeAtomic } from "./store";
+import { lexists, SCREENSHOTS_STORE, type StoreKind, type Target, VIDEOS_STORE, writeAtomic } from "./store";
 
 export { githubRepo };
 
@@ -147,15 +147,15 @@ function linkWhenFree(mine: string, lock: string, waitMs: number): void {
 }
 
 /** Reserve the namespace for this repository, or explain whose it is. */
-export function claimNamespace(target: Target, artifacts: string, apply: boolean): string | undefined {
+export function claimNamespace(target: Target, artifacts: string, apply: boolean, kind: StoreKind = SCREENSHOTS_STORE): string | undefined {
   const file = path.join(artifacts, target.project, OWNER);
   const damaged = () => lexists(file) && readOwner(file) === undefined;
-  if (!apply) return decideClaim(target, artifacts, readOwner(file), damaged()).error;
+  if (!apply) return decideClaim(target, artifacts, readOwner(file), damaged(), kind).error;
   // Decide and write under the owner lock, so a concurrent claim sees this one's result.
   mkdirSync(path.dirname(file), { recursive: true });
   let error: string | undefined;
   updateOwner(file, owner => {
-    const result = decideClaim(target, artifacts, owner, damaged());
+    const result = decideClaim(target, artifacts, owner, damaged(), kind);
     error = result.error;
     return result.error ? undefined : result.next;
   });
@@ -174,16 +174,17 @@ function foreignClaim(holder: string, identity: string): Claim {
   return { error: `the store holds captures of ${holder}, not ${identity}; pass --project to use another namespace` };
 }
 
-function decideClaim(target: Target, artifacts: string, owner: Owner | undefined, damaged: boolean): Claim {
+function decideClaim(target: Target, artifacts: string, owner: Owner | undefined, damaged: boolean, kind: StoreKind): Claim {
   const identity = target.repo ?? `local:${target.project}`;
   if (damaged) return foreignClaim("(unreadable repository.json)", identity);
-  if (!owner) return firstClaim(target, artifacts, identity);
+  if (!owner) return firstClaim(target, artifacts, identity, kind);
   return ownedClaim(target, owner, identity);
 }
 
 /** A namespace with no owner file yet: refuse it only when its capture record names another repository. */
-function firstClaim(target: Target, artifacts: string, identity: string): Claim {
-  const recorded = readRecord(path.join(artifacts, target.project, "screenshots"))?.repo;
+function firstClaim(target: Target, artifacts: string, identity: string, kind: StoreKind): Claim {
+  const subdirs = [...new Set([kind.subdir, SCREENSHOTS_STORE.subdir, VIDEOS_STORE.subdir])];
+  const recorded = subdirs.map(subdir => readRecord(path.join(artifacts, target.project, subdir))?.repo).find(Boolean);
   const renamed = target.alias !== undefined && recorded !== undefined && lower(recorded) === lower(target.alias);
   if (recorded !== undefined && lower(recorded) !== lower(identity) && !renamed) return foreignClaim(recorded, identity);
   return {
@@ -252,7 +253,7 @@ export function existingCase(target: Target, artifacts: string): Target {
  * remote uses the old or the new name, online or offline. --project is never
  * overridden.
  */
-export function knownNamespace(target: Target, artifacts: string): Target {
+export function knownNamespace(target: Target, artifacts: string, kind: StoreKind = SCREENSHOTS_STORE): Target {
   if (!target.repo) return target;
   if (target.explicit) {
     // The chosen namespace stays; offline, a confirmed old name of its owner still counts as that owner.
@@ -278,9 +279,11 @@ export function knownNamespace(target: Target, artifacts: string): Target {
       const verifiedAlias = target.verified && target.alias !== undefined && owner.repo.toLowerCase() === target.alias.toLowerCase();
       return canonical || confirmed || verifiedAlias ? [{ entry, owner, canonical }] : [];
     });
-  // Prefer the namespace this clone already links to, then the one its current name owns (its own
-  // directory first), then this project's directory, so an extra --project namespace never takes over.
-  const linked = linkedNamespace(target, artifacts);
+  // Prefer the namespace this clone already links to (for this store or the sibling artifact store), then the
+  // one its current name owns (its own directory first), then this project's directory, so an extra --project
+  // namespace stays shared across screenshots and videos without taking over other clones.
+  const sibling = kind.subdir === VIDEOS_STORE.subdir ? SCREENSHOTS_STORE : VIDEOS_STORE;
+  const linked = linkedNamespace(target, artifacts, kind) ?? linkedNamespace(target, artifacts, sibling);
   // Namespaces made with --project are extras: used implicitly only by a clone already linked to one.
   const primary = matches.filter(match => !match.owner.explicit);
   const chosen =
@@ -293,11 +296,11 @@ export function knownNamespace(target: Target, artifacts: string): Target {
   return { ...target, project: chosen.entry, repo: target.verified ? target.repo : chosen.owner.repo };
 }
 
-/** The namespace this clone's link points into, when it links to a namespace's screenshots in this store. */
-export function linkedNamespace(target: Target, artifacts: string): string | undefined {
+/** The namespace this clone's link points into, when it links to a namespace's store directory in this store. */
+export function linkedNamespace(target: Target, artifacts: string, kind: StoreKind = SCREENSHOTS_STORE): string | undefined {
   try {
-    const relative = path.relative(artifacts, path.resolve(target.root, readlinkSync(path.join(target.root, LINK)))).split(path.sep);
-    if (relative.length === 2 && relative[1] === "screenshots") return relative[0];
+    const relative = path.relative(artifacts, path.resolve(target.root, readlinkSync(path.join(target.root, kind.link)))).split(path.sep);
+    if (relative.length === 2 && relative[1] === kind.subdir) return relative[0];
   } catch {
     /* not linked */
   }

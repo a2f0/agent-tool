@@ -3,7 +3,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { isMatrixWorkspace, namedRoot, workspaceAt, workspaceCheckouts } from "../../system/checkouts";
 import { targetFor } from "./namespace";
-import { LINK, lexists, type Target } from "./store";
+import { lexists, SCREENSHOTS_STORE, type StoreKind, type Target } from "./store";
 
 /** The matrix workspace a repository is, or is a checkout of. */
 function workspaceOf(root: string): string | undefined {
@@ -39,26 +39,37 @@ export function packageScripts(root: string): Record<string, unknown> {
   }
 }
 
-/** Whether a repository captures screenshots: a `screenshots` script, or a capture left in .screenshots. */
-export function captures(root: string): boolean {
-  return typeof packageScripts(root).screenshots === "string" || lexists(path.join(root, LINK));
+/** Whether a repository captures this artifact kind: its package script, or a capture left in its link path. */
+export function captures(root: string, kind: StoreKind = SCREENSHOTS_STORE): boolean {
+  return typeof packageScripts(root)[kind.script] === "string" || lexists(path.join(root, kind.link));
 }
 
 /** Repositories to act on: named checkouts or paths, else every checkout that captures, else the current repository. */
-export function resolveTargets(cwd: string, names: string[], project?: string): { workspace?: string; targets: Target[] } {
+export function resolveTargets(
+  cwd: string,
+  names: string[],
+  project?: string,
+  kind: StoreKind = SCREENSHOTS_STORE,
+): { workspace?: string; targets: Target[] } {
   const { here, workspace } = workspaceAt(cwd);
   if (project && names.length > 1) throw new Error("--project names one repository's namespace; select one repository");
-  if (names.length === 0) return unnamedTargets(cwd, here, workspace, project);
+  if (names.length === 0) return unnamedTargets(cwd, here, workspace, project, kind);
   const roots = names.map(name => namedRoot(cwd, workspace, name));
   return { workspace, targets: [...new Set(roots)].map(root => targetFor(root, project)) };
 }
 
 /** With no names: every workspace checkout that captures, else the repository holding cwd. */
-function unnamedTargets(cwd: string, here: string | undefined, workspace: string | undefined, project?: string): { workspace?: string; targets: Target[] } {
+function unnamedTargets(
+  cwd: string,
+  here: string | undefined,
+  workspace: string | undefined,
+  project: string | undefined,
+  kind: StoreKind,
+): { workspace?: string; targets: Target[] } {
   if (workspace) {
     const roots = workspaceCheckouts(workspace)
       .map(checkout => checkout.root)
-      .filter(captures)
+      .filter(root => captures(root, kind))
       .sort();
     if (project) throw new Error("--project needs one named repository");
     return { workspace, targets: roots.map(root => targetFor(root)) };

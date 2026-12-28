@@ -12,7 +12,7 @@ import { applyLink, link, linkState } from "./link";
 import { acquireLock } from "./lock";
 import { claimNamespace, existingCase, githubRepo, targetFor, updateOwner } from "./namespace";
 import { type CaptureRecord, type RecordEvent, type RecordFields, readRecord, relation, transition, validRecord } from "./record";
-import { LINK, LOCK, storeDir } from "./store";
+import { LINK, LOCK, storeDir, VIDEOS_STORE } from "./store";
 import { artifactsRoot, resolveTargets } from "./targets";
 
 useCheckoutFixtures();
@@ -1274,5 +1274,109 @@ describe("agent-tool screenshots status|link|capture", () => {
     expect(run(["status", "--bogus"], app)).toMatchObject({ code: 2, stderr: expect.stringContaining("unknown option --bogus\n\nUsage: agent-tool screenshots") });
     expect(run(["status", "--help"], app)).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Usage: agent-tool screenshots <status\|link\|capture>/) });
     expect(run([], app)).toMatchObject({ code: 1, stderr: expect.stringContaining("Usage: agent-tool screenshots build") });
+  }, 30_000);
+});
+
+describe("agent-tool videos status|link|capture", () => {
+  const cli = path.resolve(import.meta.dir, "../../index.ts");
+  const cliEnv = () => ({ ...process.env, MATRIX_ARTIFACTS_NO_GH: "1", PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH}` });
+  const run = (command: "screenshots" | "videos", args: string[], cwd: string) => {
+    const result = Bun.spawnSync([process.execPath, cli, command, ...args], { cwd, env: cliEnv(), stdout: "pipe", stderr: "pipe" });
+    return { code: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+  };
+
+  test("shares repository.json with screenshots, uses a separate store and lock, and skips screenshot-only repos", async () => {
+    const home = realpathSync(tempDir("take-videos"));
+    const root = path.join(home, "matrix");
+    const artifacts = path.join(home, "matrix-artifacts");
+    write(root, { "matrix.json": "{}" });
+    const app = repo(path.join(root, "checkouts", "app"), ".screenshots\n.videos\n", {
+      screenshots: 'mkdir -p "$SCREENSHOT_OUTPUT_DIR" && echo shot > "$SCREENSHOT_OUTPUT_DIR/s.txt"',
+      videos: 'mkdir -p "$VIDEO_OUTPUT_DIR/hero" && echo video > "$VIDEO_OUTPUT_DIR/hero/out.txt"',
+    });
+    const shotsOnly = repo(path.join(root, "checkouts", "shots-only"), ".screenshots\n", {
+      screenshots: "echo shot",
+    });
+    gitIn(shotsOnly, "remote", "set-url", "origin", "git@github.com:a2f0/shots-only.git");
+    gitInit(root);
+
+    // Screenshot capture reserves the namespace in repository.json for both repos.
+    expect(run("screenshots", ["link", "--apply"], root).code).toBe(0);
+    // Videos selects only checkouts that declare a videos script or have .videos.
+    const statusBefore = run("videos", ["status", "--json"], root);
+    expect(statusBefore.code).toBe(1);
+    expect(JSON.parse(statusBefore.stdout).entries.map((entry: { name: string }) => entry.name)).toEqual(["app"]);
+
+    // Video capture auto-links .videos, honors VIDEO_OUTPUT_DIR, and records capture.json under videos/.
+    const child = Bun.spawn([process.execPath, cli, "videos", "capture", "--apply", "--json"], { cwd: app, env: cliEnv(), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect(code, stderr).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({ applied: true, store: path.join(artifacts, "app/videos"), record: { status: "complete", exitCode: 0 } });
+    expect(lstatSync(path.join(app, VIDEOS_STORE.link)).isSymbolicLink()).toBe(true);
+    expect(readFileSync(path.join(artifacts, "app/videos/hero/out.txt"), "utf8")).toBe("video\n");
+    expect(readRecord(path.join(artifacts, "app/videos"))?.status).toBe("complete");
+    expect(readRecord(path.join(artifacts, "app/screenshots"))).toBeUndefined();
+
+    // --all finds video-capturing clones and omits screenshot-only repositories whose namespace already exists.
+    const allStatus = run("videos", ["status", "--all", "--json"], root);
+    expect(allStatus.code).toBe(0);
+    expect(JSON.parse(allStatus.stdout).entries.map((entry: { name: string; project: string }) => [entry.name, entry.project])).toEqual([
+      ["matrix/checkouts/app", "app"],
+    ]);
+
+    // A held screenshot lock does not block a video capture (separate lock files).
+    const releaseShotsLock = acquireLock(path.join(artifacts, "app", LOCK), {
+      pid: process.pid,
+      host: os.hostname(),
+      checkout: app,
+      startedAt: new Date().toISOString(),
+    });
+    try {
+      const concurrent = run("videos", ["capture", "--apply", "--json"], app);
+      expect(concurrent.code, concurrent.stderr).toBe(0);
+      expect(JSON.parse(concurrent.stdout)).toMatchObject({ applied: true, record: { status: "complete", exitCode: 0 } });
+    } finally {
+      releaseShotsLock();
+    }
+
+    // A clone with a local .videos directory and trailing slash in .gitignore is refused until fixed; with plain .videos, --supersede moves it aside under videos-.
+    const sibling = repo(path.join(home, "app2"), ".videos/\n", { videos: "echo ok" });
+    write(sibling, { ".videos/old.mp4": "old" });
+    const slashed = run("videos", ["link", "--json"], sibling);
+    expect(slashed.code).toBe(1);
+    expect(JSON.parse(slashed.stdout).results[0].blocked).toContain("without a trailing slash");
+
+    write(sibling, { ".gitignore": ".videos\n" });
+    const blocked = run("videos", ["link", "--json"], sibling);
+    expect(blocked.code).toBe(1);
+    expect(JSON.parse(blocked.stdout).results[0].blocked).toContain("--supersede");
+
+    const superseded = run("videos", ["link", "--supersede", "--apply", "--json"], sibling);
+    expect(superseded.code, superseded.stderr).toBe(0);
+    const result = JSON.parse(superseded.stdout).results[0];
+    expect(result.action).toBe("supersede-and-link");
+    expect(path.basename(result.superseded)).toStartWith("videos-app2-");
+    expect(readFileSync(path.join(result.superseded, "old.mp4"), "utf8")).toBe("old");
+    expect(readFileSync(path.join(sibling, ".videos/hero/out.txt"), "utf8")).toBe("video\n");
+
+    // Help, empty args, and missing script exit codes match the CLI contract.
+    expect(run("videos", ["--help"], app)).toMatchObject({ code: 0, stdout: expect.stringMatching(/^Usage: agent-tool videos <status\|link\|capture>/) });
+    expect(run("videos", [], app)).toMatchObject({ code: 2, stdout: expect.stringMatching(/^Usage: agent-tool videos <status\|link\|capture>/) });
+    expect(run("videos", ["capture", "--apply"], shotsOnly)).toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining("has no `videos` package script; see the take-videos skill's repository contract"),
+    });
+
+    // A clone whose .screenshots already links to a --project namespace shares that same namespace for .videos.
+    const isolated = repo(path.join(home, "isolated"), ".screenshots\n.videos\n", { screenshots: "echo shot", videos: "echo video" });
+    expect(run("screenshots", ["link", "--project", "custom-ns", "--apply"], isolated).code).toBe(0);
+    const linkedVideo = run("videos", ["link", "--apply", "--json"], isolated);
+    expect(linkedVideo.code, linkedVideo.stderr).toBe(0);
+    expect(JSON.parse(linkedVideo.stdout).results[0]).toMatchObject({
+      project: "custom-ns",
+      store: path.join(artifacts, "custom-ns/videos"),
+      action: "link",
+      applied: true,
+    });
   }, 30_000);
 });

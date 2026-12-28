@@ -9,7 +9,7 @@ import { deslopCommand } from "./deslop/command";
 import { stateMachinesCommand } from "./stateMachines/command";
 import { seoCommand } from "./seo/probe";
 import { buildScreenshots, describeScreenshots } from "./screenshots/build";
-import { screenshotsStoreCommand } from "./screenshots/store/command";
+import { screenshotsStoreCommand, videosStoreCommand } from "./screenshots/store/command";
 import { spaceCommand } from "./space/command";
 import { perfCommand } from "./perf/command";
 import { ciTimingsCommand } from "./ci/command";
@@ -108,6 +108,9 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   screenshots status [repo...] [--all] [--json]  Each clone's link to the shared store and its newest capture
   screenshots link [repo...] [--all] [--apply] [--supersede] [--json]  Point .screenshots at the shared store
   screenshots capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]  Run the screenshots script under the store lock and record it
+  videos status [repo...] [--all] [--json]  Each clone's link to the shared video store and its newest capture
+  videos link [repo...] [--all] [--apply] [--supersede] [--json]  Point .videos at the shared store
+  videos capture [repo] [--apply] [--allow-dirty] [--json] [-- args...]  Run the videos script under the store lock and record it
   graph check                           Import cycles and layer violations per agent-tool.json
   deslop [path...] [--limit N] [--min-score N] [--include-tests] [--by-dir] [--json]
                                         Rank files and directories by simplification leads (duplicates, parametric clones, size, wrappers, micro-files, suppressions)
@@ -222,6 +225,7 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
     if (json) output(receipt); else writeSync(1, describeScreenshots(receipt));
     return 0;
   }
+  if (command === "videos") return videosStoreCommand(args);
   if (command === "graph") {
     usage(args.length === 1 && args[0] === "check", "Usage: agent-tool graph check");
     const report = checkGraph(process.cwd(), loadConfig().graph);
