@@ -1,8 +1,8 @@
-/** Each clone's `.screenshots` link into the shared store. */
+/** Each clone's `.screenshots` or `.videos` link into the shared store. */
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, type Stats, symlinkSync } from "node:fs";
 import path from "node:path";
 import { claimNamespace } from "./namespace";
-import { LINK, lexists, storeDir, type Target } from "./store";
+import { lexists, SCREENSHOTS_STORE, type StoreKind, storeDir, type Target } from "./store";
 
 export type LinkState =
   | { readonly state: "linked" }
@@ -19,8 +19,8 @@ function sameFile(left: string, right: string): boolean {
   }
 }
 
-export function linkState(target: Target, artifacts: string): LinkState {
-  const link = path.join(target.root, LINK);
+export function linkState(target: Target, artifacts: string, kind: StoreKind = SCREENSHOTS_STORE): LinkState {
+  const link = path.join(target.root, kind.link);
   let stats: Stats;
   try {
     stats = lstatSync(link);
@@ -29,21 +29,20 @@ export function linkState(target: Target, artifacts: string): LinkState {
   }
   if (stats.isSymbolicLink()) {
     const destination = path.resolve(target.root, readlinkSync(link));
+    const store = storeDir(target, artifacts, kind);
     // A link to the store's path counts even before the first capture creates the directory.
-    return destination === storeDir(target, artifacts) || sameFile(destination, storeDir(target, artifacts))
-      ? { state: "linked" }
-      : { state: "elsewhere", target: destination };
+    return destination === store || sameFile(destination, store) ? { state: "linked" } : { state: "elsewhere", target: destination };
   }
   if (stats.isDirectory()) return { state: "directory", entries: readdirSync(link).length };
   return { state: "other" };
 }
 
 /**
- * Whether the root .gitignore ignores `.screenshots` whatever its type. A
- * trailing slash (`.screenshots/`) matches only a directory, so the link would
- * show up as untracked and hold back `matrix sync`.
+ * Whether the root .gitignore ignores the link whatever its type. A
+ * trailing slash (`.screenshots/` or `.videos/`) matches only a directory, so
+ * the link would show up as untracked and hold back `matrix sync`.
  */
-function ignorePatternMatchesFile(root: string): boolean {
+function ignorePatternMatchesFile(root: string, kind: StoreKind): boolean {
   let text = "";
   try {
     text = readFileSync(path.join(root, ".gitignore"), "utf8");
@@ -53,7 +52,7 @@ function ignorePatternMatchesFile(root: string): boolean {
   return text
     .split("\n")
     .map(line => line.trim())
-    .some(line => [LINK, `/${LINK}`, `**/${LINK}`].includes(line));
+    .some(line => [kind.link, `/${kind.link}`, `**/${kind.link}`].includes(line));
 }
 
 function emptyOrMissing(directory: string): boolean {
@@ -81,25 +80,32 @@ export interface LinkResult {
 export type Action = NonNullable<LinkResult["action"]>;
 
 /** Plan, and with apply perform, the link for one repository. */
-export function link(target: Target, artifacts: string, apply: boolean, supersede = false, now = new Date()): LinkResult {
-  const store = storeDir(target, artifacts);
+export function link(
+  target: Target,
+  artifacts: string,
+  apply: boolean,
+  supersede = false,
+  now = new Date(),
+  kind: StoreKind = SCREENSHOTS_STORE,
+): LinkResult {
+  const store = storeDir(target, artifacts, kind);
   const base = { name: target.name, project: target.project, store };
-  const state = linkState(target, artifacts);
+  const state = linkState(target, artifacts, kind);
   const blocked = (reason: string): LinkResult => ({ ...base, before: state.state, blocked: reason });
   // A linked clone whose origin now names another repository must not keep reading this namespace.
   if (state.state === "linked") {
     // With --apply this also records a GitHub-confirmed rename in the owner file.
-    const foreign = claimNamespace(target, artifacts, apply);
-    return foreign ? blocked(`${foreign}; remove ${LINK} from this clone`) : { ...base, before: "linked" };
+    const foreign = claimNamespace(target, artifacts, apply, kind);
+    return foreign ? blocked(`${foreign}; remove ${kind.link} from this clone`) : { ...base, before: "linked" };
   }
-  const refusal = linkRefusal(target, artifacts, state);
+  const refusal = linkRefusal(target, artifacts, state, kind);
   if (refusal) return blocked(refusal);
   const action = linkAction(state, store, supersede);
   if (!action)
-    return blocked(`${LINK} holds a capture and the store already holds another; compare them, then rerun with --supersede to move this clone's aside`);
-  const superseded = supersededPath(target, artifacts, action, now);
+    return blocked(`${kind.link} holds a capture and the store already holds another; compare them, then rerun with --supersede to move this clone's aside`);
+  const superseded = supersededPath(target, artifacts, action, now, kind);
   if (!apply) return { ...base, before: state.state, action, ...(superseded ? { superseded } : {}) };
-  const failure = applyLink(target, artifacts, store, state, action, superseded);
+  const failure = applyLink(target, artifacts, store, state, action, superseded, symlinkSync, kind);
   if (failure) return blocked(failure);
   return { ...base, before: state.state, action, applied: true, ...(superseded ? { superseded } : {}) };
 }
@@ -109,23 +115,23 @@ export function link(target: Target, artifacts: string, apply: boolean, supersed
  * actions. Kept, never deleted: a person removes superseded captures once
  * nothing needs them.
  */
-function supersededPath(target: Target, artifacts: string, action: Action, now: Date): string | undefined {
+function supersededPath(target: Target, artifacts: string, action: Action, now: Date, kind: StoreKind): string | undefined {
   if (action !== "supersede-and-link") return undefined;
-  return path.join(artifacts, target.project, "superseded", `${target.name}-${now.toISOString().replace(/[:.]/g, "-")}`);
+  return path.join(artifacts, target.project, "superseded", `${kind.supersededPrefix}${target.name}-${now.toISOString().replace(/[:.]/g, "-")}`);
 }
 
 /** Why an unlinked clone cannot be linked automatically, checked in this order. */
-function linkRefusal(target: Target, artifacts: string, state: LinkState): string | undefined {
+function linkRefusal(target: Target, artifacts: string, state: LinkState, kind: StoreKind): string | undefined {
   if (isInside(artifacts, target.root)) return `the store ${artifacts} is inside the repository`;
-  if (!ignorePatternMatchesFile(target.root)) return `the root .gitignore must list ${LINK} without a trailing slash, so the link is ignored`;
-  const foreign = claimNamespace(target, artifacts, false);
+  if (!ignorePatternMatchesFile(target.root, kind)) return `the root .gitignore must list ${kind.link} without a trailing slash, so the link is ignored`;
+  const foreign = claimNamespace(target, artifacts, false, kind);
   if (foreign) return foreign;
-  if (state.state === "elsewhere") return `${LINK} already links to ${state.target}; remove it by hand if that is stale`;
-  if (state.state === "other") return `${LINK} is neither a directory nor a link`;
+  if (state.state === "elsewhere") return `${kind.link} already links to ${state.target}; remove it by hand if that is stale`;
+  if (state.state === "other") return `${kind.link} is neither a directory nor a link`;
   return undefined;
 }
 
-/** What linking does with the clone's current `.screenshots`; undefined when both it and the store hold captures. */
+/** What linking does with the clone's current link path; undefined when both it and the store hold captures. */
 function linkAction(state: LinkState, store: string, supersede: boolean): Action | undefined {
   if (state.state !== "directory") return "link";
   if (state.entries === 0) return "replace-empty-directory";
@@ -146,18 +152,19 @@ export function applyLink(
   action: Action,
   superseded: string | undefined,
   makeLink: (target: string, file: string) => void = symlinkSync,
+  kind: StoreKind = SCREENSHOTS_STORE,
 ): string | undefined {
   // Recheck at apply time: another process may have linked or written since the plan.
-  const current = linkState(target, artifacts);
+  const current = linkState(target, artifacts, kind);
   if (current.state !== state.state || (current.state === "directory" && state.state === "directory" && current.entries !== state.entries)) {
-    return `${LINK} changed while planning; run link again`;
+    return `${kind.link} changed while planning; run link again`;
   }
-  const claimed = claimNamespace(target, artifacts, true);
+  const claimed = claimNamespace(target, artifacts, true, kind);
   if (claimed) return claimed;
   mkdirSync(path.dirname(store), { recursive: true });
-  const linkPath = path.join(target.root, LINK);
+  const linkPath = path.join(target.root, kind.link);
   const relative = path.relative(realpathSync(target.root), path.join(realpathSync(path.dirname(store)), path.basename(store)));
-  const vacated = vacateLink(action, linkPath, store, superseded);
+  const vacated = vacateLink(action, linkPath, store, superseded, kind);
   if (vacated) return vacated;
   try {
     makeLink(relative, linkPath);
@@ -169,15 +176,15 @@ export function applyLink(
   return undefined;
 }
 
-/** Moves the clone's `.screenshots` out of the way of the link, as the action says; returns why it could not. */
-function vacateLink(action: Action, linkPath: string, store: string, superseded: string | undefined): string | undefined {
+/** Moves the clone's directory out of the way of the link, as the action says; returns why it could not. */
+function vacateLink(action: Action, linkPath: string, store: string, superseded: string | undefined, kind: StoreKind): string | undefined {
   switch (action) {
     case "move-and-link":
       if (lexists(store)) rmdirSync(store); // empty, checked above; rename cannot replace it across all platforms
       try {
         renameSync(linkPath, store);
       } catch (error) {
-        return `could not move ${LINK} into the store (${(error as NodeJS.ErrnoException).code ?? String(error)}); move it by hand`;
+        return `could not move ${kind.link} into the store (${(error as NodeJS.ErrnoException).code ?? String(error)}); move it by hand`;
       }
       break;
     case "supersede-and-link":

@@ -1,46 +1,47 @@
 /**
- * `agent-tool screenshots status|link|capture`: the shared screenshot store for
- * every clone of a repository.
+ * `agent-tool screenshots|videos status|link|capture`: the shared capture store
+ * for every clone of a repository.
  *
- * Captured screenshots live outside the clones, in
- * `<artifacts>/<project>/screenshots`, and each clone's gitignored
- * `.screenshots` is a symlink to it. A capture in any clone therefore updates
- * every clone, and a build or deploy in any clone publishes the newest capture
- * instead of whatever that clone last took.
+ * Captured screenshots and videos live outside the clones, in
+ * `<artifacts>/<project>/<subdir>`, and each clone's gitignored `.screenshots`
+ * or `.videos` is a symlink to it. A capture in any clone therefore updates
+ * every clone, and a build, deploy, or review in any clone sees the newest
+ * capture instead of whatever that clone last took.
  *
- * `capture` runs the repository's own `bun run screenshots` under a per-project
- * lock and records its provenance in `.screenshots/capture.json`, which
- * `screenshots build` reads before it publishes. It first links every clone of
- * the store's projects that has no `.screenshots`, itself included, so clones
- * never drift apart. `link` and `capture` are dry runs until `--apply`.
+ * `capture` runs the repository's own `bun run screenshots` or `bun run videos`
+ * under a per-project lock and records its provenance in `<link>/capture.json`.
+ * It first links every clone of the store's projects that has no link, itself
+ * included, so clones never drift apart. `link` and `capture` are dry runs
+ * until `--apply`.
  */
 import { writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { type CapturePlan, capture, planCapture, RUNNER, type Runner, type Timing } from "./capture";
+import { type CapturePlan, capture, planCapture, RUNNER, type Runner, runnerFor, type Timing } from "./capture";
 import { clonesSharing, linkAutomatically, sharedStore } from "./clones";
 import { type LinkResult, type LinkState, link, linkState } from "./link";
 import { heldLockError, type LockInfo, readLock } from "./lock";
 import { claimNamespace, existingCase, knownNamespace } from "./namespace";
 import { RECORD, readRecord, relation, type StoredRecord } from "./record";
-import { LOCK, lexists, storeDir, type Target } from "./store";
+import { lexists, lockPath, SCREENSHOTS_STORE, type StoreKind, storeDir, type Target, VIDEOS_STORE } from "./store";
 import { artifactsRoot, resolveTargets } from "./targets";
 
-export const STORE_USAGE = `Usage: agent-tool screenshots <status|link|capture> [repo...] [options]
+export function storeUsage(kind: StoreKind): string {
+  return `Usage: agent-tool ${kind.command} <status|link|capture> [repo...] [options]
 
   status [repo...] [--all]  Link state and newest capture of each repository
   link [repo...] [--all] [--apply] [--supersede]
-                            Point each repository's .screenshots at the shared store,
+                            Point each repository's ${kind.link} at the shared store,
                             moving an existing capture there when the store is empty;
                             --supersede moves it to <project>/superseded/ instead
   capture [repo] [--apply] [--allow-dirty] [-- capture args...]
-                            Run the repository's \`bun run screenshots\` under a lock
-                            and record the capture's commit in .screenshots/capture.json,
+                            Run the repository's \`bun run ${kind.script}\` under a lock
+                            and record the capture's commit in ${kind.link}/capture.json,
                             first linking every clone of the store's projects that has
-                            no .screenshots
+                            no ${kind.link}
 
 Repos are checkout names or paths; none selects the current repository, or in a
-matrix workspace every checkout that captures screenshots. --all selects every
+matrix workspace every checkout that captures ${kind.plural}. --all selects every
 clone on this machine that captures into a project the store holds: clones
 beside the store and the checkouts of matrix workspaces beside it.
 --project <name> names one repository's namespace in the store, which a
@@ -48,6 +49,9 @@ repository without a GitHub origin needs. MATRIX_ARTIFACTS_DIR overrides the
 store, which defaults to matrix-artifacts beside the workspace (or beside the
 repository outside one). --json prints the report as JSON.
 `;
+}
+
+export const STORE_USAGE = storeUsage(SCREENSHOTS_STORE);
 
 interface StatusEntry {
   readonly name: string;
@@ -61,17 +65,17 @@ interface StatusEntry {
   readonly lock?: LockInfo;
 }
 
-function status(target: Target, artifacts: string): StatusEntry {
-  const store = storeDir(target, artifacts);
+function status(target: Target, artifacts: string, kind: StoreKind): StatusEntry {
+  const store = storeDir(target, artifacts, kind);
   const capture = readRecord(store);
-  const lock = readLock(path.join(artifacts, target.project, LOCK));
-  const foreign = claimNamespace(target, artifacts, false);
+  const lock = readLock(lockPath(target, artifacts, kind));
+  const foreign = claimNamespace(target, artifacts, false, kind);
   return {
     name: target.name,
     ...(foreign ? { foreign } : {}),
     project: target.project,
     store,
-    link: linkState(target, artifacts),
+    link: linkState(target, artifacts, kind),
     ...(capture ? { capture, sinceCapture: relation(target.root, capture.commit) } : {}),
     ...(lock ? { lock } : {}),
   };
@@ -101,14 +105,15 @@ const SWITCHES = new Map<string, keyof Switches>([
   ["--supersede", "supersede"],
 ]);
 
-export function parseOptions(argv: string[]): Options {
+export function parseOptions(argv: string[], kind: StoreKind = SCREENSHOTS_STORE): Options {
+  const usage = storeUsage(kind);
   const [command, ...rest] = argv;
-  if (command !== "status" && command !== "link" && command !== "capture") throw new Error(`unknown command '${command ?? ""}'\n\n${STORE_USAGE}`);
+  if (command !== "status" && command !== "link" && command !== "capture") throw new Error(`unknown command '${command ?? ""}'\n\n${usage}`);
   const split = rest.indexOf("--");
   const own = split === -1 ? rest : rest.slice(0, split);
   const captureArgs = split === -1 ? [] : rest.slice(split + 1);
   if (captureArgs.length > 0 && command !== "capture") throw new Error("only capture forwards arguments after --");
-  const { names, switches, project } = parseOwn(own);
+  const { names, switches, project } = parseOwn(own, usage);
   checkApplies(command, switches);
   checkSelection(switches, names, project);
   const { all, apply, json, allowDirty, supersede } = switches;
@@ -121,7 +126,7 @@ function checkSelection({ all }: Switches, names: string[], project: string | un
 }
 
 /** The repositories, switches and project named before `--`. */
-function parseOwn(own: string[]): { names: string[]; switches: Switches; project: string | undefined } {
+function parseOwn(own: string[], usage: string): { names: string[]; switches: Switches; project: string | undefined } {
   const names: string[] = [];
   const switches: Switches = { all: false, apply: false, json: false, allowDirty: false, supersede: false };
   let project: string | undefined;
@@ -134,7 +139,7 @@ function parseOwn(own: string[]): { names: string[]; switches: Switches; project
       // A flag in its place is a missing name, not a namespace called `--apply`.
       if (project === undefined || project.startsWith("-")) throw new Error("--project needs a name");
     }
-    else if (arg.startsWith("-")) throw new Error(`unknown option ${arg}\n\n${STORE_USAGE}`);
+    else if (arg.startsWith("-")) throw new Error(`unknown option ${arg}\n\n${usage}`);
     else names.push(arg);
   }
   return { names, switches, project };
@@ -179,6 +184,23 @@ const PRINT = (text: string) => {
  * capture 1 when an applied capture did not finish complete. Throws when the
  * command cannot run.
  */
+export async function artifactStore(
+  argv: string[],
+  kind: StoreKind,
+  cwd = process.cwd(),
+  runner: Runner = runnerFor(kind),
+  print: (text: string) => void = PRINT,
+  timing: Timing = {},
+): Promise<number> {
+  const own = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
+  if (own.includes("--help") || own.includes("-h") || argv.length === 0) {
+    print(storeUsage(kind));
+    return argv.length === 0 ? 2 : 0;
+  }
+  const options = parseOptions(argv, kind);
+  return options.all ? allCommand(cwd, options, print, kind) : selectedCommand(cwd, options, runner, print, timing, kind);
+}
+
 export async function screenshotsStore(
   argv: string[],
   cwd = process.cwd(),
@@ -186,50 +208,61 @@ export async function screenshotsStore(
   print: (text: string) => void = PRINT,
   timing: Timing = {},
 ): Promise<number> {
-  const own = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
-  if (own.includes("--help") || own.includes("-h") || argv.length === 0) {
-    print(STORE_USAGE);
-    return argv.length === 0 ? 2 : 0;
-  }
-  const options = parseOptions(argv);
-  return options.all ? allCommand(cwd, options, print) : selectedCommand(cwd, options, runner, print, timing);
+  return artifactStore(argv, SCREENSHOTS_STORE, cwd, runner, print, timing);
+}
+
+export async function videosStore(
+  argv: string[],
+  cwd = process.cwd(),
+  runner: Runner = runnerFor(VIDEOS_STORE),
+  print: (text: string) => void = PRINT,
+  timing: Timing = {},
+): Promise<number> {
+  return artifactStore(argv, VIDEOS_STORE, cwd, runner, print, timing);
 }
 
 /** A command over the named repositories, or the current one (every capturing checkout in a workspace). */
-async function selectedCommand(cwd: string, options: Options, runner: Runner, print: (text: string) => void, timing: Timing): Promise<number> {
-  const { targets: found } = resolveTargets(cwd, options.names, options.project);
+async function selectedCommand(
+  cwd: string,
+  options: Options,
+  runner: Runner,
+  print: (text: string) => void,
+  timing: Timing,
+  kind: StoreKind,
+): Promise<number> {
+  const { targets: found } = resolveTargets(cwd, options.names, options.project, kind);
   if (found.length === 0) {
-    print(options.json ? "[]" : "No repository here captures screenshots.");
+    print(options.json ? "[]" : `No repository here captures ${kind.plural}.`);
     return 0;
   }
-  const { artifacts, targets } = inSharedStore(found);
-  if (options.command === "status") return statusCommand(targets, artifacts, options, print);
-  if (options.command === "link") return linkCommand(targets, artifacts, options, print);
+  const { artifacts, targets } = inSharedStore(found, kind);
+  if (options.command === "status") return statusCommand(targets, artifacts, options, print, kind);
+  if (options.command === "link") return linkCommand(targets, artifacts, options, print, kind);
   if (targets.length !== 1) throw new Error("capture runs one repository at a time; name it");
-  return captureCommand(targets[0]!, artifacts, options, runner, print, timing);
+  return captureCommand(targets[0]!, artifacts, options, runner, print, timing, kind);
 }
 
 /** status or link over every clone that shares the store this repository resolves. */
-function allCommand(cwd: string, options: Options, print: (text: string) => void): number {
+function allCommand(cwd: string, options: Options, print: (text: string) => void, kind: StoreKind): number {
   const artifacts = sharedStore(cwd);
-  const targets = clonesSharing(artifacts);
+  const targets = clonesSharing(artifacts, kind);
   if (targets.length === 0) {
     print(options.json ? "[]" : `No clone on this machine captures into ${artifacts}.`);
     return 0;
   }
-  return options.command === "status" ? statusCommand(targets, artifacts, options, print) : linkCommand(targets, artifacts, options, print);
+  return options.command === "status" ? statusCommand(targets, artifacts, options, print, kind) : linkCommand(targets, artifacts, options, print, kind);
 }
 
 /** The store every selected repository resolves, and each one's namespace in it. */
-function inSharedStore(found: Target[]): { artifacts: string; targets: Target[] } {
+function inSharedStore(found: Target[], kind: StoreKind): { artifacts: string; targets: Target[] } {
   const artifacts = artifactsRoot(found[0]!.root);
   if (found.some(target => artifactsRoot(target.root) !== artifacts))
     throw new Error("the selected repositories resolve different stores; set MATRIX_ARTIFACTS_DIR");
-  return { artifacts, targets: found.map(target => existingCase(knownNamespace(target, artifacts), artifacts)) };
+  return { artifacts, targets: found.map(target => existingCase(knownNamespace(target, artifacts, kind), artifacts)) };
 }
 
-function statusCommand(targets: Target[], artifacts: string, options: Options, print: (text: string) => void): number {
-  const entries = targets.map(target => status(target, artifacts));
+function statusCommand(targets: Target[], artifacts: string, options: Options, print: (text: string) => void, kind: StoreKind): number {
+  const entries = targets.map(target => status(target, artifacts, kind));
   if (options.json) print(JSON.stringify({ artifacts, entries }, null, 2));
   else for (const entry of entries) print(statusLine(entry));
   return entries.every(entry => entry.link.state === "linked" && !entry.foreign) ? 0 : 1;
@@ -240,13 +273,19 @@ function statusLine(entry: StatusEntry): string {
   return `${entry.name} [${entry.project}] ${entry.link.state}: ${entry.foreign ? `NOT THIS REPOSITORY'S: ${entry.foreign}` : describeCapture(entry)}${lock}`;
 }
 
-function linkCommand(targets: Target[], artifacts: string, options: Options, print: (text: string) => void): number {
+function linkCommand(targets: Target[], artifacts: string, options: Options, print: (text: string) => void, kind: StoreKind): number {
   // One clone that fails to link never stops the others, and is reported blocked with the reason.
   const results = targets.map(target => {
     try {
-      return link(target, artifacts, options.apply, options.supersede);
+      return link(target, artifacts, options.apply, options.supersede, new Date(), kind);
     } catch (error) {
-      return { name: target.name, project: target.project, store: storeDir(target, artifacts), before: linkState(target, artifacts).state, blocked: (error as Error).message };
+      return {
+        name: target.name,
+        project: target.project,
+        store: storeDir(target, artifacts, kind),
+        before: linkState(target, artifacts, kind).state,
+        blocked: (error as Error).message,
+      };
     }
   });
   if (options.json) print(JSON.stringify({ artifacts, apply: options.apply, results }, null, 2));
@@ -262,12 +301,12 @@ function linkOutcome(result: LinkResult): string {
 }
 
 /**
- * Links the capturing clone first, so a clone with no .screenshots can capture,
+ * Links the capturing clone first, so a clone with no link can capture,
  * then every other clone of the store's projects, so all of them see it.
  */
-function linkBeforeCapture(target: Target, artifacts: string, options: Options, print: (text: string) => void): LinkResult[] {
-  const others = clonesSharing(artifacts).filter(clone => clone.root !== target.root);
-  const links = linkAutomatically([target, ...others], artifacts, options.apply);
+function linkBeforeCapture(target: Target, artifacts: string, options: Options, print: (text: string) => void, kind: StoreKind): LinkResult[] {
+  const others = clonesSharing(artifacts, kind).filter(clone => clone.root !== target.root);
+  const links = linkAutomatically([target, ...others], artifacts, options.apply, kind);
   if (!options.json) for (const result of links) print(`${result.name} [${result.project}] ${linkOutcome(result)}`);
   return links;
 }
@@ -279,16 +318,18 @@ async function captureCommand(
   runner: Runner,
   print: (text: string) => void,
   timing: Timing,
+  kind: StoreKind,
 ): Promise<number> {
   const captureOptions = { allowDirty: options.allowDirty, args: options.captureArgs };
   // Every refusal comes before any link is made, so a capture that will not run changes nothing.
-  const willLink = linkAutomatically([target], artifacts, false).some(result => !result.blocked);
-  const planned = planCapture(target, artifacts, captureOptions, willLink);
+  const willLink = linkAutomatically([target], artifacts, false, kind).some(result => !result.blocked);
+  const planned = planCapture(target, artifacts, captureOptions, willLink, kind);
   // A held lock refuses the capture too; acquiring it again under the lock below still settles a race.
-  const lockFile = path.join(artifacts, target.project, LOCK);
-  if (options.apply && lexists(lockFile)) throw heldLockError(lockFile, { pid: process.pid, host: os.hostname(), checkout: target.root, startedAt: "" });
-  const links = linkBeforeCapture(target, artifacts, options, print);
-  const plan = options.apply ? await capture(target, artifacts, { ...captureOptions, apply: true }, runner, timing) : planned;
+  const lockFile = lockPath(target, artifacts, kind);
+  if (options.apply && lexists(lockFile))
+    throw heldLockError(lockFile, { pid: process.pid, host: os.hostname(), checkout: target.root, startedAt: "" }, kind.plural);
+  const links = linkBeforeCapture(target, artifacts, options, print, kind);
+  const plan = options.apply ? await capture(target, artifacts, { ...captureOptions, apply: true }, runner, timing, kind) : planned;
   if (options.json) print(JSON.stringify(links.length > 0 ? { ...plan, links } : plan, null, 2));
   else printCapture(target, plan, print);
   return plan.applied && plan.record.status !== "complete" ? 1 : 0;
@@ -306,12 +347,21 @@ function printCapture(target: Target, plan: CapturePlan, print: (text: string) =
   print("Dry run; rerun with --apply.");
 }
 
-/** The CLI entry: a command's exit status, or 2 with the message on stderr when it cannot run. */
-export async function screenshotsStoreCommand(argv: string[]): Promise<number> {
+async function runStoreCommand(argv: string[], kind: StoreKind): Promise<number> {
   try {
-    return await screenshotsStore(argv);
+    return await artifactStore(argv, kind);
   } catch (error) {
     writeSync(2, `${(error as Error).message}\n`);
     return 2;
   }
+}
+
+/** The CLI entry: a command's exit status, or 2 with the message on stderr when it cannot run. */
+export async function screenshotsStoreCommand(argv: string[]): Promise<number> {
+  return runStoreCommand(argv, SCREENSHOTS_STORE);
+}
+
+/** The CLI entry for `agent-tool videos`: exit status, or 2 with the message on stderr when it cannot run. */
+export async function videosStoreCommand(argv: string[]): Promise<number> {
+  return runStoreCommand(argv, VIDEOS_STORE);
 }

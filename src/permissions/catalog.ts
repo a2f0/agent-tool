@@ -20,7 +20,7 @@ export type Decision = "allow" | "ask";
 export interface CatalogEntry { command: string; class: PermissionClass; applyClass?: PermissionClass }
 
 export const CATALOG: CatalogEntry[] = [
-  ...["--help", "--version", "logs", "runs list", "doctor", "config show", "branch check", "branch status", "commits check", "checks binaries", "repo context", "policy check", "toolchain check", "toolchain env", "ci gate", "ci timings", "release plan", "release verify", "pr context", "pr checks", "pr logs", "pr preflight", "pr reviews check", "pr threads list", "versions plan", "versions check", "dependencies check-terraform-plan", "dependencies diff", "skills list", "skills check", "hooks check", "push-gate hook", "push-gate check", "repo base-health", "review carry", "reviews list", "reviews stats", "images list", "graph check", "state-machines", "permissions show", "permissions check", "proc list", "perf diff", "screenshots status"]
+  ...["--help", "--version", "logs", "runs list", "doctor", "config show", "branch check", "branch status", "commits check", "checks binaries", "repo context", "policy check", "toolchain check", "toolchain env", "ci gate", "ci timings", "release plan", "release verify", "pr context", "pr checks", "pr logs", "pr preflight", "pr reviews check", "pr threads list", "versions plan", "versions check", "dependencies check-terraform-plan", "dependencies diff", "skills list", "skills check", "hooks check", "push-gate hook", "push-gate check", "repo base-health", "review carry", "reviews list", "reviews stats", "images list", "graph check", "state-machines", "permissions show", "permissions check", "proc list", "perf diff", "screenshots status", "videos status"]
     .map(command => ({ command, class: "read" as const })),
   ...["bun install", "bun update", "bun remove", "bun test", "branch create", "versions bump", "versions prepare", "versions resolve-conflicts", "images build", "screenshots build", "review", "init", "proc stop"]
     .map(command => ({ command, class: "local" as const })),
@@ -55,8 +55,8 @@ export const CATALOG: CatalogEntry[] = [
 // So do `perf measure` and `perf shot`, which open any URL in Chrome and evaluate the JavaScript their arguments give,
 // `perf serve`, which serves a directory to every local user, `perf graph`, whose --out overwrites any file, and the rest of `space`, whose --apply removes output in other
 // checkouts and developer caches across the machine, with --include-busy even where other sessions work.
-// `screenshots link` and `screenshots capture` keep it as well: --apply links every clone on the machine with
-// --all and writes the shared store outside the checkout, and capture runs the repository's `screenshots` script.
+// `screenshots link`, `screenshots capture`, `videos link`, and `videos capture` keep it as well: --apply links every clone
+// on the machine with --all and writes the shared store outside the checkout, and capture runs the repository's script.
 // `reviews sync` stays unclassified too: even with Git checkout paths refused, Bun still loads `.env` from
 // non-Git directories or can point `AGENT_TOOL_TELEMETRY_CONFIG` at a file outside the checkout, so an allow
 // rule would still let an untrusted directory trigger outbound uploads without a prompt.

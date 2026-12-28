@@ -25,7 +25,7 @@ out of agent sessions where that matters.
 
 | Class | Decision | Commands |
 | --- | --- | --- |
-| `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, and `screenshots status` |
+| `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, `screenshots status`, and `videos status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
 | `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
 | `regenerable` | allow | `space --ensure`, with or without `--apply` |
@@ -54,11 +54,11 @@ allowed: it refuses `--deps`, `--include-busy`, and every other option that
 would widen it, removes only caches and build output where no other process is
 working, and stops once enough space is free, so an agent on a full disk can
 make room without waiting for approval. The rule matches that spelling, with
-`--ensure` first. `screenshots link` and
-`screenshots capture` keep it too: with `--apply`, `link --all` links every
+`--ensure` first. `screenshots link`, `screenshots capture`, `videos link`, and
+`videos capture` keep it too: with `--apply`, `link --all` links every
 clone on the machine and both write the shared store outside the checkout,
-and `capture` runs the repository's `screenshots` package script, as `bun run`
-would. `reviews sync` keeps the default too: even though configs, env files, and
+and `capture` runs the repository's `screenshots` or `videos` package script,
+as `bun run` would. `reviews sync` keeps the default too: even though configs, env files, and
 ledgers inside a Git checkout are refused, Bun still loads `.env` from a
 non-Git directory or lets `.env` point `AGENT_TOOL_TELEMETRY_CONFIG` at another
 file outside the checkout, so an allow rule would still let an untrusted

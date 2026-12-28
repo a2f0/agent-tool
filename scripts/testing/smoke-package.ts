@@ -60,7 +60,7 @@ try {
     assert.match(run("logs", compact.log), /installed harness output/);
   } finally { rmSync(path.dirname(compact.log), { recursive: true, force: true }); }
   const skills = JSON.parse(run("skills", "list"));
-  for (const name of ["ship-pr", "update-dependencies", "open-issue", "deslopify-refactor", "seo-optimization", "space-cleanup", "performance-pass", "take-screenshots", "optimize-ci"]) assert.ok(skills.includes(name), `the package bundles ${name}`);
+  for (const name of ["ship-pr", "update-dependencies", "open-issue", "deslopify-refactor", "seo-optimization", "space-cleanup", "performance-pass", "take-screenshots", "take-videos", "optimize-ci"]) assert.ok(skills.includes(name), `the package bundles ${name}`);
   assert.match(run("deslop", "--help"), /agent-tool deslop \[path\.\.\.\]/);
   assert.match(run("seo", "probe", "--help"), /seo probe --sitemap <host>/);
   assert.match(run("ci", "timings", "--help"), /ci timings --job <job-id>/);
@@ -186,12 +186,15 @@ try {
   const space = JSON.parse(run("--repo", cleaned, "space", "--json", "--include-busy"));
   assert.deepEqual([space.applied, space.repos[0].candidates.map((candidate: { path: string }) => candidate.path)], [false, [".turbo"]], "the installed CLI previews disk cleanup");
   assert.ok(existsSync(path.join(cleaned, ".turbo/cache")));
-  // The shared screenshot store: a clone that captures is planned a link into the store MATRIX_ARTIFACTS_DIR names.
-  writeFileSync(path.join(cleaned, "package.json"), JSON.stringify({ scripts: { screenshots: "true" } }));
+  // The shared screenshot and video stores: a clone that captures is planned links into the store MATRIX_ARTIFACTS_DIR names.
+  writeFileSync(path.join(cleaned, ".gitignore"), ".turbo\n.screenshots\n.videos\n");
+  writeFileSync(path.join(cleaned, "package.json"), JSON.stringify({ scripts: { screenshots: "true", videos: "true" } }));
   execFileSync("git", ["-C", cleaned, "remote", "add", "origin", "git@github.com:example/space.git"], { env, stdio: "pipe" });
   const storeEnv = { ...env, MATRIX_ARTIFACTS_DIR: path.join(temporary, "artifacts"), MATRIX_ARTIFACTS_NO_GH: "1" };
   const linkPlan = JSON.parse(execFileSync(executable, ["--repo", cleaned, "screenshots", "link", "--json"], { cwd: consumer, env: storeEnv, encoding: "utf8" }));
   assert.deepEqual([linkPlan.apply, linkPlan.results[0].project, linkPlan.results[0].action], [false, "space", "link"], "the installed CLI plans store links");
+  const videoLinkPlan = JSON.parse(execFileSync(executable, ["--repo", cleaned, "videos", "link", "--json"], { cwd: consumer, env: storeEnv, encoding: "utf8" }));
+  assert.deepEqual([videoLinkPlan.apply, videoLinkPlan.results[0].project, videoLinkPlan.results[0].action], [false, "space", "link"], "the installed CLI plans video store links");
   assert.equal(existsSync(path.join(temporary, "artifacts")), false, "planning a link writes nothing");
   // Pixel diffs need no browser; measuring needs the consumer's own playwright and never fetches one.
   const shot = (name: string, shade: number) => {

@@ -48,7 +48,7 @@ export function alive(id: number): boolean {
  * whose holder died is never removed automatically: two recovering processes
  * could each remove the other's fresh lock, so a person removes it.
  */
-export function acquireLock(file: string, info: LockInfo): () => void {
+export function acquireLock(file: string, info: LockInfo, plural = "screenshots"): () => void {
   mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.${info.pid}.${process.hrtime.bigint()}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(info)}\n`, { flag: "wx", mode: 0o644 });
@@ -59,7 +59,7 @@ export function acquireLock(file: string, info: LockInfo): () => void {
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    throw heldLockError(file, info);
+    throw heldLockError(file, info, plural);
   } finally {
     unlinkSync(temporary);
   }
@@ -69,7 +69,7 @@ export function acquireLock(file: string, info: LockInfo): () => void {
  * Why an existing lock refuses this capture. Only explains: every case leaves
  * the lock in place for a person, whether its holder runs or died.
  */
-export function heldLockError(file: string, info: LockInfo): Error {
+export function heldLockError(file: string, info: LockInfo, plural = "screenshots"): Error {
   const held = readLock(file);
   if (!held) return new Error(`the capture lock ${file} is unreadable; remove it once no capture is running`);
   if (held.host === info.host && !alive(held.pid)) {
@@ -77,7 +77,7 @@ export function heldLockError(file: string, info: LockInfo): Error {
     // The group can also hold the shell or agent that started it, so name it for a person to inspect; never suggest killing it.
     if (held.pgid !== undefined && alive(-held.pgid)) {
       return new Error(
-        `the capture lock ${file} belongs to pid ${held.pid}, which died, but its process group ${held.pgid} still has processes that may be writing screenshots; inspect them with \`ps -o pid,command -g ${held.pgid}\`, stop any leftover capture processes, then remove the lock`,
+        `the capture lock ${file} belongs to pid ${held.pid}, which died, but its process group ${held.pgid} still has processes that may be writing ${plural}; inspect them with \`ps -o pid,command -g ${held.pgid}\`, stop any leftover capture processes, then remove the lock`,
       );
     }
     return new Error(
