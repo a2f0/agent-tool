@@ -279,9 +279,11 @@ export function knownNamespace(target: Target, artifacts: string, kind: StoreKin
       const verifiedAlias = target.verified && target.alias !== undefined && owner.repo.toLowerCase() === target.alias.toLowerCase();
       return canonical || confirmed || verifiedAlias ? [{ entry, owner, canonical }] : [];
     });
-  // Prefer the namespace this clone already links to, then the one its current name owns (its own
-  // directory first), then this project's directory, so an extra --project namespace never takes over.
-  const linked = linkedNamespace(target, artifacts, kind);
+  // Prefer the namespace this clone already links to (for this store or the sibling artifact store), then the
+  // one its current name owns (its own directory first), then this project's directory, so an extra --project
+  // namespace stays shared across screenshots and videos without taking over other clones.
+  const sibling = kind.subdir === VIDEOS_STORE.subdir ? SCREENSHOTS_STORE : VIDEOS_STORE;
+  const linked = linkedNamespace(target, artifacts, kind) ?? linkedNamespace(target, artifacts, sibling);
   // Namespaces made with --project are extras: used implicitly only by a clone already linked to one.
   const primary = matches.filter(match => !match.owner.explicit);
   const chosen =

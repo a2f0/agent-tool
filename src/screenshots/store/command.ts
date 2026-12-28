@@ -211,16 +211,6 @@ export async function screenshotsStore(
   return artifactStore(argv, SCREENSHOTS_STORE, cwd, runner, print, timing);
 }
 
-export async function videosStore(
-  argv: string[],
-  cwd = process.cwd(),
-  runner: Runner = runnerFor(VIDEOS_STORE),
-  print: (text: string) => void = PRINT,
-  timing: Timing = {},
-): Promise<number> {
-  return artifactStore(argv, VIDEOS_STORE, cwd, runner, print, timing);
-}
-
 /** A command over the named repositories, or the current one (every capturing checkout in a workspace). */
 async function selectedCommand(
   cwd: string,

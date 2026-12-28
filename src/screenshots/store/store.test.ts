@@ -1366,5 +1366,17 @@ describe("agent-tool videos status|link|capture", () => {
       code: 2,
       stderr: expect.stringContaining("has no `videos` package script; see the take-videos skill's repository contract"),
     });
+
+    // A clone whose .screenshots already links to a --project namespace shares that same namespace for .videos.
+    const isolated = repo(path.join(home, "isolated"), ".screenshots\n.videos\n", { screenshots: "echo shot", videos: "echo video" });
+    expect(run("screenshots", ["link", "--project", "custom-ns", "--apply"], isolated).code).toBe(0);
+    const linkedVideo = run("videos", ["link", "--apply", "--json"], isolated);
+    expect(linkedVideo.code, linkedVideo.stderr).toBe(0);
+    expect(JSON.parse(linkedVideo.stdout).results[0]).toMatchObject({
+      project: "custom-ns",
+      store: path.join(artifacts, "custom-ns/videos"),
+      action: "link",
+      applied: true,
+    });
   }, 30_000);
 });

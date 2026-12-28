@@ -93,6 +93,8 @@ validation suite, and release procedures.
 - [Screenshots](docs/screenshots.md): the shared capture store, staging
   captured screenshots into a website, and the gallery and carousel web
   components that show them.
+- [Videos](docs/videos.md): the shared marketing video store, capture lock,
+  provenance record, and repository contract.
 - [Permissions](docs/permissions.md): which commands run without approval in
   Claude Code and Codex, and the dependency commands that enforce it.
 - [Dependency maintenance](docs/dependency-upgrades.md): active compatibility

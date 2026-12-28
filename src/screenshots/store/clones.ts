@@ -75,13 +75,13 @@ function checkoutsOf(workspace: string): string[] {
 const OFFLINE = () => undefined;
 
 /**
- * Every clone beside the store that captures screenshots into a namespace the
- * store already holds, named by its path from the store's parent directory. A
- * repository joins the store when one of its clones runs `link` or `capture`;
- * after that, --all finds the rest. Identities come from origin's URL, so a
- * renamed repository's clones are found once one clone has recorded the rename
- * online. A clone of another repository is left out unless it is linked into
- * the store, where status reports it as foreign.
+ * Every clone beside the store that captures this artifact kind into a
+ * namespace the store already holds, named by its path from the store's parent
+ * directory. A repository joins the store when one of its clones runs `link`
+ * or `capture`; after that, --all finds the rest. Identities come from
+ * origin's URL, so a renamed repository's clones are found once one clone has
+ * recorded the rename online. A clone of another repository is left out unless
+ * it is linked into the store, where status reports it as foreign.
  */
 export function clonesSharing(artifacts: string, kind: StoreKind = SCREENSHOTS_STORE): Target[] {
   const store = realStore(artifacts);
