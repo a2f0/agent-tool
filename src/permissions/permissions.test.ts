@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { CATALOG, CLASSES, INVOCATIONS, claudePermissions, codexRules, strictest, type PermissionClass } from "./catalog";
+import { CATALOG, CLASSES, FORBIDDEN_COMMANDS, INVOCATIONS, claudePermissions, codexRules, strictest, type PermissionClass } from "./catalog";
 import { checkInstalledPermissions, checkPermissions, installPermissions, legacyGeminiState, scopeState, scopeTransition, type PermissionChange, type ScopeState } from "./install";
 import metadata from "../../package.json";
 import { HELP } from "../cli";
@@ -20,9 +20,9 @@ function allowed(rules: string[], command: string): boolean {
   return rules.some(rule => new RegExp(`^${rule.slice(5, -1).replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`).test(command));
 }
 
-function codexPrefixes(source: string): string[][] {
+function codexPrefixes(source: string, decision: "allow" | "forbidden" = "allow"): string[][] {
   return source.split("\n").flatMap(line => {
-    const rule = /^prefix_rule\(pattern=(\[.*\]), decision="allow"/.exec(line);
+    const rule = new RegExp(`^prefix_rule\\(pattern=(\\[.*\\]), decision="${decision}"`).exec(line);
     if (!rule) return [];
     const tokens = JSON.parse(rule[1]!) as (string | string[])[];
     return tokens.reduce<string[][]>((rows, token) => rows.flatMap(row => (Array.isArray(token) ? token : [token]).map(value => [...row, value])), [[]]);
@@ -31,7 +31,12 @@ function codexPrefixes(source: string): string[][] {
 
 function codexAllows(source: string, command: string): boolean {
   const words = command.split(" ");
-  return codexPrefixes(source).some(prefix => prefix.every((word, index) => words[index] === word));
+  return codexPrefixes(source, "allow").some(prefix => prefix.every((word, index) => words[index] === word));
+}
+
+function codexForbids(source: string, command: string): boolean {
+  const words = command.split(" ");
+  return codexPrefixes(source, "forbidden").some(prefix => prefix.every((word, index) => words[index] === word));
 }
 
 test("dependency verbs split by class: add asks, update and remove run", () => {
@@ -76,6 +81,20 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
     expect(codexAllows(codex, `${invocation} videos status --all --json`)).toBe(true);
   }
   for (const command of ["gh pr merge 1", "npm publish", "bun publish", "bun add left-pad", "npm install left-pad", "pnpm add left-pad", "yarn add left-pad", "bunx cowsay", "bun x cowsay", "npx cowsay"]) expect(codexAllows(codex, command)).toBe(false);
+  expect(allowed(rules.allow, "agent-tool issue open 'Fix bug' --body-file body.md")).toBe(true);
+  expect(codexAllows(codex, "agent-tool issue open 'Fix bug'")).toBe(true);
+  // Universal hard blocks deny direct merge and publish bypasses in both Claude and Codex.
+  expect(rules.deny).toEqual([
+    "Bash(gh pr merge)", "Bash(gh pr merge *)",
+    "Bash(npm publish)", "Bash(npm publish *)",
+    "Bash(bun publish)", "Bash(bun publish *)",
+  ]);
+  for (const blocked of ["gh pr merge", "gh pr merge 1 --squash", "npm publish", "npm publish --access public", "bun publish", "bun publish --dry-run"]) {
+    expect(allowed(rules.deny, blocked)).toBe(true);
+    expect(codexForbids(codex, blocked)).toBe(true);
+  }
+  expect(codex).toContain("# forbidden:");
+  for (const entry of FORBIDDEN_COMMANDS) expect(codex).toContain(`justification=${JSON.stringify(entry.justification)}`);
 });
 
 test("apply semantics label routine groups while preserving every allow prefix", () => {
@@ -104,7 +123,8 @@ test("apply semantics label routine groups while preserving every allow prefix",
   expect(effective).toEqual(expected);
   const claude = claudePermissions();
   const oldAllow = INVOCATIONS.flatMap(invocation => CATALOG.filter(entry => oldDecision(entry.class, entry.applyClass) === "allow").map(entry => `Bash(${invocation} ${entry.command}${entry.command.startsWith("--") ? "" : " *"})`));
-  expect(claude).toEqual({ allow: oldAllow, ask: [] });
+  const expectedDeny = FORBIDDEN_COMMANDS.flatMap(({ pattern }) => [`Bash(${pattern.join(" ")})`, `Bash(${pattern.join(" ")} *)`]);
+  expect(claude).toEqual({ allow: oldAllow, ask: [], deny: expectedDeny });
   for (const base of Object.keys(CLASSES) as PermissionClass[]) for (const apply of Object.keys(CLASSES) as PermissionClass[]) {
     expect(CLASSES[strictest({ command: "fixture", class: base, applyClass: apply })].decision).toBe(oldDecision(base, apply));
   }
@@ -130,22 +150,56 @@ test("install keeps unrelated Claude settings and replaces only managed rules", 
   installPermissions(root, "all", true);
   const settings = JSON.parse(readFileSync(path.join(root, ".claude/settings.json"), "utf8"));
   expect(settings.env).toEqual({ A: "1" });
-  expect(settings.permissions.deny).toEqual(["Read(.secrets/**)"]);
+  expect(settings.permissions.deny).toEqual(["Read(.secrets/**)", ...claudePermissions().deny]);
   expect(settings.permissions.allow[0]).toBe("Bash(make test)");
   expect(settings.permissions.allow.slice(1)).toEqual(claudePermissions().allow);
   expect(checkPermissions(root, "all").changes.map(item => item.status)).toEqual(["unchanged", "unchanged", "unchanged"]);
-  // A rule dropped from the catalog is removed on reinstall; user rules stay.
+  // A rule dropped from the catalog is removed on reinstall (allow and deny alike); user rules stay.
   const manifestFile = path.join(root, ".agent-tool-permissions.json");
   const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
   manifest.claude.allow.push("Bash(agent-tool retired *)");
+  manifest.claude.deny.push("Bash(retired publish *)");
   writeFileSync(manifestFile, JSON.stringify(manifest));
   settings.permissions.allow.push("Bash(agent-tool retired *)");
+  settings.permissions.deny.push("Bash(retired publish *)");
   writeFileSync(path.join(root, ".claude/settings.json"), JSON.stringify(settings));
   expect(checkPermissions(root, "claude").changes[0]!.status).toBe("outdated");
   installPermissions(root, "claude", true);
   const updated = JSON.parse(readFileSync(path.join(root, ".claude/settings.json"), "utf8"));
   expect(updated.permissions.allow).not.toContain("Bash(agent-tool retired *)");
   expect(updated.permissions.allow).toContain("Bash(make test)");
+  expect(updated.permissions.deny).not.toContain("Bash(retired publish *)");
+  expect(updated.permissions.deny).toEqual(["Read(.secrets/**)", ...claudePermissions().deny]);
+});
+
+test("legacy Claude manifests without deny remain readable, fail check, and upgrade cleanly", () => {
+  const root = project();
+  const current = claudePermissions();
+  mkdirSync(path.join(root, ".claude"));
+  writeFileSync(path.join(root, ".claude/settings.json"), JSON.stringify({
+    permissions: { allow: current.allow, deny: ["Read(.secrets/**)"] },
+  }));
+  writeFileSync(path.join(root, ".agent-tool-permissions.json"), JSON.stringify({
+    schemaVersion: 1,
+    agentToolVersion: metadata.version,
+    scope: ["claude"],
+    claude: { allow: current.allow, ask: [] },
+  }));
+  expect(checkPermissions(root, "claude").changes[0]!.status).toBe("outdated");
+  installPermissions(root, "claude", true);
+  const settings = JSON.parse(readFileSync(path.join(root, ".claude/settings.json"), "utf8"));
+  expect(settings.permissions.deny).toEqual(["Read(.secrets/**)", ...current.deny]);
+  expect(JSON.parse(readFileSync(path.join(root, ".agent-tool-permissions.json"), "utf8")).claude.deny).toEqual(current.deny);
+  expect(checkPermissions(root, "claude").changes.every(item => item.status === "unchanged")).toBe(true);
+  // Malformed permissions.deny in settings or manifest is rejected.
+  writeFileSync(path.join(root, ".claude/settings.json"), JSON.stringify({ permissions: { deny: "Bash(npm publish)" } }));
+  expect(() => checkPermissions(root, "claude")).toThrow("permissions.deny must be a string array");
+  writeFileSync(path.join(root, ".claude/settings.json"), JSON.stringify(settings));
+  writeFileSync(path.join(root, ".agent-tool-permissions.json"), JSON.stringify({
+    schemaVersion: 1,
+    claude: { allow: [], ask: [], deny: "bad" },
+  }));
+  expect(() => checkPermissions(root, "claude")).toThrow("Invalid managed permissions manifest.");
 });
 
 test("reinstalling removes the ask rules earlier versions wrote and keeps user ones", () => {

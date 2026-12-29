@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG, parseConfig } from "./config";
 import { assertMergeChecks } from "./pr/mergeChecks";
+import { KNOWN_SKILLS, SKILL_PROFILES, selectedSkillNames } from "./skills/config";
 
 describe("portable project policy", () => {
   test("merges partial data-only policy with independent defaults", () => {
@@ -64,10 +65,38 @@ describe("portable project policy", () => {
       [{ layers: [{ name: "low", include: ["a/**"] }, { name: "low", include: ["b/**"] }] }, "graph.layers names must be unique."],
     ] as const) expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, graph: value }))).toThrow(message);
   });
-  test("refuses the removed skills.user section", () => {
-    // User-wide skill links were removed once their skills became managed skills.
-    expect(Object.keys(DEFAULT_CONFIG)).not.toContain("skills");
-    expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, skills: { user: ["seo-optimization"] } }))).toThrow("Unknown config setting 'skills'.");
+  test("parses skills profile policy, selects skills, and refuses unknown keys or names", () => {
+    expect(DEFAULT_CONFIG.skills).toBeNull();
+    expect(parseConfig('{"schemaVersion":1,"skills":null}').skills).toBeNull();
+    expect(selectedSkillNames(null, KNOWN_SKILLS)).toEqual([...KNOWN_SKILLS]);
+    const parsed = parseConfig(JSON.stringify({
+      schemaVersion: 1,
+      skills: {
+        profiles: ["core", "web"],
+        include: ["audit-trails"],
+        exclude: ["performance-pass"],
+      },
+    }));
+    expect(parsed.skills).toEqual({
+      profiles: ["core", "web"],
+      include: ["audit-trails"],
+      exclude: ["performance-pass"],
+    });
+    expect(selectedSkillNames(parsed.skills, KNOWN_SKILLS)).toEqual(
+      [...SKILL_PROFILES.core, "seo-optimization", "audit-trails"].sort(),
+    );
+    expect(selectedSkillNames(parseConfig('{"schemaVersion":1,"skills":{}}').skills, KNOWN_SKILLS)).toEqual([]);
+    // Legacy skills.user remains rejected under the new skills section.
+    expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, skills: { user: ["seo-optimization"] } }))).toThrow("Unknown skills setting 'user'.");
+    for (const [skills, message] of [
+      [[], "Invalid config setting 'skills'."],
+      [{ profiles: ["unknown"] }, "Unknown skills profile 'unknown'"],
+      [{ include: ["open-pr"] }, "Unknown skill 'open-pr' in skills.include."],
+      [{ exclude: ["take-screenshots"] }, "Unknown skill 'take-screenshots' in skills.exclude."],
+      [{ profiles: "core" }, "Invalid config setting 'skills.profiles'."],
+      [{ include: [""] }, "Invalid config setting 'skills.include'."],
+      [{ exclude: [1] }, "Invalid config setting 'skills.exclude'."],
+    ] as const) expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, skills }))).toThrow(message);
   });
   test("accepts version preparation and base freshness policy", () => {
     const config = parseConfig(JSON.stringify({

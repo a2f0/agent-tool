@@ -59,8 +59,8 @@ its layers. A test asserts the real configuration passes.
    record, and isolated Git and matrix workspace resolution for commands that
    cover several checkouts, shared by several domains), `workflows/core.ts`
    (process, Git, and `gh` helpers and argument parsing), `workflows/config.ts`,
-   `permissions/catalog.ts`, `images/config.ts`, `screenshots/config.ts`, and
-   `graph/config.ts`. They
+   `permissions/catalog.ts`, `images/config.ts`, `screenshots/config.ts`,
+   `skills/config.ts`, and `graph/config.ts`. They
    import nothing above themselves.
 2. Configuration: `config.ts`, which parses `agent-tool.json` from the primitive
    schemas, and `userConfig.ts`, which reads the per-user

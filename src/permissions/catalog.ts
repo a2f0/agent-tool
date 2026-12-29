@@ -30,7 +30,7 @@ export const CATALOG: CatalogEntry[] = [
   // `deslop --baseline <file> --apply` records the duplication ratchet in this checkout.
   { command: "deslop", class: "read", applyClass: "local" },
   { command: "permissions install", class: "read", applyClass: "policy" },
-  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve"].map(command => ({ command, class: "share" as const })),
+  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve", "issue open"].map(command => ({ command, class: "share" as const })),
   // The one form of `space` with a rule: `--ensure` picks what it removes and refuses every option that would widen it
   // (`--deps`, `--include-busy`, names), so an agent on a full disk can make room and keep working.
   { command: "space --ensure", class: "regenerable" },
@@ -72,11 +72,37 @@ export function strictest(entry: CatalogEntry): PermissionClass {
   return entry.applyClass && rank(entry.applyClass) >= rank(entry.class) ? entry.applyClass : entry.class;
 }
 
-export interface ClaudePermissions { allow: string[]; ask: string[] }
+export interface ForbiddenCommand {
+  pattern: readonly string[];
+  justification: string;
+  match: string;
+}
+
+/** Universal hard blocks: direct bypasses of reviewed-head merges and CI release workflows. */
+export const FORBIDDEN_COMMANDS: readonly ForbiddenCommand[] = [
+  {
+    pattern: ["gh", "pr", "merge"],
+    justification: "Use agent-tool pr merge so preflight and exact reviewed-head binding run.",
+    match: "gh pr merge 1",
+  },
+  {
+    pattern: ["npm", "publish"],
+    justification: "Package publishes run from verified CI release workflows, not directly from an agent shell.",
+    match: "npm publish",
+  },
+  {
+    pattern: ["bun", "publish"],
+    justification: "Package publishes run from verified CI release workflows, not directly from an agent shell.",
+    match: "bun publish",
+  },
+];
+
+export interface ClaudePermissions { allow: string[]; ask: string[]; deny: string[] }
 
 /**
  * Claude Code matches `*` across spaces and splits compound commands before matching.
- * Only allow rules are generated: Claude Code prompts for an explicit ask rule in every
+ * Routine commands receive `allow` rules and direct merge/publish bypasses receive `deny`
+ * rules. No `ask` rules are generated: Claude Code prompts for an explicit ask rule in every
  * mode, bypassPermissions included, so a committed ask rule would override each user's
  * chosen mode. Classes that ask stay unlisted, so Manual mode prompts for them and auto
  * mode leaves them to the classifier. `ask` stays empty so that reinstalling removes the
@@ -92,22 +118,27 @@ export function claudePermissions(project: CatalogEntry[] = []): ClaudePermissio
       allow.push(entry.command.startsWith("--") ? `Bash(${base})` : `Bash(${base} *)`);
     }
   }
-  return { allow, ask: [] };
+  const deny = FORBIDDEN_COMMANDS.flatMap(({ pattern }) => {
+    const base = pattern.join(" ");
+    return [`Bash(${base})`, `Bash(${base} *)`];
+  });
+  return { allow, ask: [], deny };
 }
 
 const quote = (value: string) => JSON.stringify(value);
 const element = (values: string[]) => values.length === 1 ? quote(values[0]!) : `[${values.map(quote).join(", ")}]`;
 
 /**
- * Only allow rules are generated, as for Claude. Codex's explicit prompt rules
+ * Routine commands receive `allow` rules and direct merge/publish bypasses receive
+ * `forbidden` rules. No `prompt` rules are generated: Codex's explicit prompt rules
  * reject commands when approval_policy is never, even with danger-full-access.
  * Asking classes stay unlisted so the user's approval and sandbox policies apply.
  */
 export function codexRules(project: CatalogEntry[] = []): string {
   const lines = [
     "# Managed by agent-tool; regenerate with `agent-tool permissions install --apply`.",
-    "# Only routine commands receive allow rules. Other commands keep the user's",
-    "# approval and sandbox policies; explicit prompts would reject them in never mode.",
+    "# Routine commands receive allow rules; direct merge/publish bypasses receive forbidden rules.",
+    "# Other commands keep the user's approval and sandbox policies; explicit prompts would reject them in never mode.",
     "# A command whose --apply form asks gets no rule, since prefixes also match --apply.",
     "# Equal decisions group under the applied effect, not the read-only preview.",
   ];
@@ -127,6 +158,11 @@ export function codexRules(project: CatalogEntry[] = []): string {
       const pattern = [...rule.prefix.map(quote), element(rule.last)].join(", ");
       lines.push(`prefix_rule(pattern=[${pattern}], decision="allow", match=[${quote([...rule.prefix, rule.last[0]!].join(" "))}])`);
     }
+  }
+  lines.push("", "# forbidden: Direct bypasses of reviewed-head merges and CI release workflows.");
+  for (const rule of FORBIDDEN_COMMANDS) {
+    const pattern = rule.pattern.map(quote).join(", ");
+    lines.push(`prefix_rule(pattern=[${pattern}], decision="forbidden", justification=${quote(rule.justification)}, match=[${quote(rule.match)}])`);
   }
   return `${lines.join("\n")}\n`;
 }

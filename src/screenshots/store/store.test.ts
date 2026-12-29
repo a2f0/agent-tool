@@ -1364,7 +1364,7 @@ describe("agent-tool videos status|link|capture", () => {
     expect(run("videos", [], app)).toMatchObject({ code: 2, stdout: expect.stringMatching(/^Usage: agent-tool videos <status\|link\|capture>/) });
     expect(run("videos", ["capture", "--apply"], shotsOnly)).toMatchObject({
       code: 2,
-      stderr: expect.stringContaining("has no `videos` package script; see the take-videos skill's repository contract"),
+      stderr: expect.stringContaining("has no `videos` package script; see the capture-artifacts skill's repository contract"),
     });
 
     // A clone whose .screenshots already links to a --project namespace shares that same namespace for .videos.

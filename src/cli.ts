@@ -24,6 +24,7 @@ import { checkPermissions, installPermissions, showPermissions } from "./permiss
 import { bumpVersions, checkVersions, planVersions } from "./version/bumpVersions";
 import { prepareVersions } from "./version/prepareVersions";
 import { resolveVersionConflicts } from "./version/resolveVersionConflicts";
+import { openIssue } from "./pr/openIssue";
 import { openPr } from "./pr/openPr";
 import metadata from "../package.json";
 import { runCommand } from "./commands/run";
@@ -84,6 +85,7 @@ Usage: agent-tool [--repo <directory>] [--config <file>] <command>
   pr preflight <reviewed-head> <base-branch> <reviewed-base>
   pr reviews check [--require]           Validate the structured review summary block in the PR body
   pr threads list | reply <comment-id> [--body-file file] | resolve <thread-id>
+  issue open <title> [--body-file file] [--allow-duplicate]  Open a deduplicated, @me-assigned GitHub issue
   versions <plan|bump|check|prepare> <base-oid>
   versions resolve-conflicts
   dependencies check-terraform-plan <json-file>  Read-only destructive-plan check
@@ -300,6 +302,29 @@ export function main(argv = process.argv.slice(2)): number | Promise<number> {
       contextFile,
       sinceReview: parsed.sinceReview,
     });
+  }
+  if (command === "issue") {
+    const action = args.shift();
+    usage(action === "open", "Usage: agent-tool issue open <title> [--body-file <file>] [--allow-duplicate]");
+    let bodyFile: string | undefined;
+    let allowDuplicate = false;
+    const positional: string[] = [];
+    while (args.length) {
+      const arg = args.shift()!;
+      if (arg === "--body-file") {
+        const value = args.shift();
+        usage(bodyFile === undefined && !!value && !value.startsWith("--"), "--body-file requires one path.");
+        bodyFile = path.resolve(invoked, value!);
+      } else if (arg === "--allow-duplicate") {
+        usage(!allowDuplicate, "Duplicate --allow-duplicate.");
+        allowDuplicate = true;
+      } else {
+        usage(!arg.startsWith("--"), `Unknown issue open argument '${arg}'.`);
+        positional.push(arg);
+      }
+    }
+    usage(positional.length === 1, "Usage: agent-tool issue open <title> [--body-file <file>] [--allow-duplicate]");
+    return openIssue(root, positional[0]!, { bodyFile, allowDuplicate });
   }
   if (command === "pr") {
     if (["context", "checks", "cancel-runs", "logs", "preflight", "reviews", "threads"].includes(args[0]!)) return prWorkflowCommand(args, invoked);

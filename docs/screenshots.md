@@ -6,7 +6,7 @@ renders them: `<screenshot-gallery>` for a `/screenshots` page and
 `<screenshot-carousel>` for a home page. The elements are framework-free custom
 elements, so Astro, plain HTML, or any framework can use them. Capturing is a
 separate step: `agent-tool screenshots capture` records a capture in the
-[shared store](#shared-store) every clone links to, and the take-screenshots
+[shared store](#shared-store) every clone links to, and the `capture-artifacts`
 skill runs it; `build` never captures.
 
 ## Configuration
@@ -106,7 +106,7 @@ directory without a record (CI, an unlinked clone) is copied as is.
 
 `agent-tool screenshots status|link|capture` keep one capture per repository
 in a store outside its clones, so a capture taken in any clone is what every
-clone builds and deploys. The take-screenshots skill runs them.
+clone builds and deploys. The `capture-artifacts` skill runs them.
 
 ```sh
 agent-tool screenshots status                 # link state and newest capture

@@ -4,6 +4,7 @@ import { GRAPH_DEFAULTS, parseGraph, type GraphConfig } from "./graph/config";
 import { parseImages, type ImagesConfig } from "./images/config";
 import { CLASSES, type PermissionClass } from "./permissions/catalog";
 import { parseScreenshots, SCREENSHOTS_DEFAULTS, type ScreenshotsConfig } from "./screenshots/config";
+import { parseSkills, type SkillsConfig } from "./skills/config";
 import { WORKFLOW_DEFAULTS, validateWorkflowConfig, type WorkflowConfig } from "./workflows/config";
 
 export interface RequiredCheck {
@@ -24,6 +25,7 @@ export interface AgentToolConfig extends WorkflowConfig {
   pr: { rejectClaudeBranding: boolean };
   images: ImagesConfig;
   screenshots: ScreenshotsConfig;
+  skills: SkillsConfig;
   graph: GraphConfig;
   permissions: { executables: Record<string, PermissionClass> };
   /** Null when the repository declares no push gate. */
@@ -47,6 +49,7 @@ export const DEFAULT_CONFIG: AgentToolConfig = {
   pr: { rejectClaudeBranding: false },
   images: { targets: {} },
   screenshots: structuredClone(SCREENSHOTS_DEFAULTS),
+  skills: null,
   graph: structuredClone(GRAPH_DEFAULTS),
   permissions: { executables: {} },
   pushGate: null,
@@ -121,6 +124,7 @@ export function parseConfig(source: string): AgentToolConfig {
   }
   if (input.images !== undefined) result.images = parseImages(input.images);
   if (input.screenshots !== undefined) result.screenshots = parseScreenshots(input.screenshots);
+  if (input.skills !== undefined) result.skills = parseSkills(input.skills);
   if (input.graph !== undefined) result.graph = parseGraph(input.graph);
   if (input.pushGate !== undefined && input.pushGate !== null) result.pushGate = parsePushGate(input.pushGate);
   if (input.branch !== undefined && !Object.hasOwn(input.branch as object, "enforce")) result.branch.enforce = true;

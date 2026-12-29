@@ -137,6 +137,7 @@ For repository workflow commands added alongside these interfaces, see
 | `reviews stats [--repo owner/name] [--since ISO-date] [--include-backfill] [--json]` | Read-only: summarize review runs by `(reviewer, actualModel, effort)`, blocking rates, failure reasons, duration percentiles, and rounds per branch ([reviews](workflows.md#reviews)) |
 | `reviews sync [--full] [--dry-run] [--timeout ms] [--json]` | Upload pending local v1 review ledger events to the private R2 bucket configured in `telemetry.json` (no-op when absent or disabled; [syncing](workflows.md#syncing-to-private-r2)) |
 | `pr open [title] [--body-file file]` | Open a same-repository PR; body from the file or stdin; appends structured review summary block from local ledger when present; branch already pushed |
+| `issue open <title> [--body-file file] [--allow-duplicate]` | Open a GitHub issue in the resolved repository assigned to `@me`; rejects exact case-insensitive duplicate open titles unless `--allow-duplicate` is set, and verifies assignment |
 | `pr checks [--wait] [--head oid] [--allow-behind] [--timeout seconds] [--interval seconds]` | Report or wait for the PR head's checks and whether the head is behind its live base; stop for that only under `merge.requireStrictBaseFreshness` |
 | `pr cancel-runs --head <oid>` | Cancel the unfinished GitHub Actions runs of a superseded PR head |
 | `pr logs [--head oid] [--max-bytes N] [--tail-lines N]` | Save each failed GitHub Actions job log of the PR head privately and show a bounded tail |
@@ -1060,25 +1061,42 @@ Claude Code, Codex, and OpenCode as independent review providers. There is no
 review and exact-commit guards apply regardless of which harness coordinates the
 work.
 
-The bundle provides `cross-agent-review`, `open-issue`, `open-pr`,
-`squash-merge`, `ship-pr`, `reset`, `update-dependencies`,
-`deslopify-refactor`, which pairs with the `deslop` scanner,
-`explicit-state-machines`, which pairs with the `state-machines` scanner,
-`seo-optimization`, which pairs with [`seo probe`](#seo-probe),
-`app-store-readiness`, `audit-trails`, `space-cleanup`, which runs
-[`space`](#disk-space), `performance-pass`, which runs
-[`perf`](#page-performance), `optimize-ci`, which runs
-[`ci timings`](workflows.md#ci-timings), `take-screenshots`, which runs the
-[screenshot store](screenshots.md#shared-store) commands, and `take-videos`,
-which runs the [video store](videos.md#shared-store) commands. A skill may ship
-Markdown files under `references/` beside its `SKILL.md`, and the
-`agents/openai.yaml` that Codex reads for its display name, description, and
-default prompt; they
-install, update, and check like the skill itself, each with its own ownership
-record, in every harness directory. Other files in a skill's source directory,
-such as scripts, never ship, so a skill links only to files that do (a test
-checks every relative link). `open-issue`
-assigns each issue it opens to the authenticated GitHub user (`--assignee @me`).
+The bundle provides 13 skills grouped into profiles (`skills` in
+`agent-tool.json`):
+
+- `core`: `ship-pr`, `cross-agent-review`, `reset`, `update-dependencies`,
+  `space-cleanup`
+- `code`: `explicit-state-machines` (pairs with `state-machines`)
+- `web`: `seo-optimization` (pairs with [`seo probe`](#seo-probe)),
+  `performance-pass` (pairs with [`perf`](#page-performance))
+- `mobile`: `app-store-readiness`
+- `backend`: `audit-trails`
+- `media`: `capture-artifacts` (runs [screenshot store](screenshots.md#shared-store)
+  and [video store](videos.md#shared-store) commands)
+- `ci`: `optimize-ci` (pairs with [`ci timings`](workflows.md#ci-timings))
+- `refactor`: `deslopify-refactor` (pairs with `deslop`)
+
+A skill may ship Markdown files under `references/` beside its `SKILL.md`, and
+the `agents/openai.yaml` that Codex reads; they install, update, prune, and
+check like the skill itself, each with its own ownership record, in every
+harness directory. Other files in a skill's source directory never ship, so a
+skill links only to files that do (a test checks every relative link).
+
+By default (`skills: null`, or omitted) all bundled skills install. A repository
+can scope its installed set in `agent-tool.json` with `profiles`, `include`, and
+`exclude`:
+
+```json
+{
+  "schemaVersion": 1,
+  "skills": {
+    "profiles": ["core", "code", "web"],
+    "include": ["optimize-ci"],
+    "exclude": ["performance-pass"]
+  }
+}
+```
+
 They make no package-manager or project-layout assumptions:
 
 - Keep validation commands, review-bot rules, and deployment checks in the
@@ -1109,20 +1127,22 @@ installed package is older than the pin: reinstall dependencies first, and
 rerun the install only when the running version matches the pin, as after an
 intentional downgrade.
 The field is additive, so `schemaVersion` stays 1, older manifests remain
-readable, and older releases still read newer ones. The version says which
-release last installed, not that nothing else remains: a skill a release
-retires keeps its files and ownership record, which neither install nor check
-visits, so remove both by hand.
+readable, and older releases still read newer ones. When a release retires a
+skill or `agent-tool.json` deselects one via `skills`, `skills check` flags its
+recorded manifest entries as `outdated` and `skills install --apply` safely
+removes unmodified manifest-owned files, cleans empty parent directories, and
+drops them from `.agent-tool-skills.json` (refusing to delete locally edited
+files).
 `.agent-tool-permissions.json` records and checks the version the same way
 ([permissions](permissions.md#generated-rules)).
 
 A skill every repository should have ships in this bundle, so each repository
 pins and checks it like the rest. Earlier releases, from 0.1.67, could
 instead link skills that `skills.user` declared into personal skill
-directories (`skills link` and `skills check-links`). That section is now
-refused as an unknown setting: remove it and those commands' calls, delete the
-links it made under `~/.agents/skills` and each Claude Code config directory's
-`skills`, and install the managed copies.
+directories (`skills link` and `skills check-links`). `skills.user` remains
+refused as an unknown `skills` setting: remove it and those commands' calls,
+delete the links it made under `~/.agents/skills` and each Claude Code config
+directory's `skills`, and install the managed copies.
 
 ### Dependency upgrades
 

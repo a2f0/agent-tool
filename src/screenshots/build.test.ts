@@ -150,7 +150,7 @@ describe("staging screenshots", () => {
 
   test("refuses a linked, non-empty store without a record", () => {
     const root = repository(captures, { linked: true });
-    expect(() => buildScreenshots(root, config, [])).toThrow("The shared screenshots have no capture record; capture once through the take-screenshots skill.");
+    expect(() => buildScreenshots(root, config, [])).toThrow("The shared screenshots have no capture record; capture once through the capture-artifacts skill.");
     expect(existsSync(path.join(gallery(root), "manifest.json"))).toBe(false);
     // A store linked through a parent directory is linked too.
     const parent = path.join(temporary, "parent-linked");
