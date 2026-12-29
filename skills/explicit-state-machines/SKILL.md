@@ -20,6 +20,7 @@ lifecycle booleans and status fields written with 3+ values from 3+ sites.
 
 Read beyond the scanner in stores, providers, hooks, workers, sync loops,
 connection handlers, wizards, and resumable CLI flows for:
+
 - `loading`/`error`/`data` held separately, nullable values paired with booleans
   or other nullables, or one nullable `error` shared by load and user actions;
 - context vs. component state re-synced by effects, or "already handled" dedupe
@@ -31,6 +32,7 @@ connection handlers, wizards, and resumable CLI flows for:
 ## Decide what to convert
 
 Convert a candidate only when at least one holds:
+
 1. Two or more variables can hold a meaningless combination (`isLoading && isError`,
    `data` set while `status === "failed"`).
 2. Transitions are written in multiple places with no single legal-move table.
@@ -38,6 +40,7 @@ Convert a candidate only when at least one holds:
    proven to fail before the fix, and note it in the PR).
 
 Leave it alone when:
+
 - Flags are independent (theme toggle + sidebar toggle), there is a single
   boolean, a status is read-only (mirrored API response), it is already a closed
   discriminated union with one writer, or the module is slated for deletion.
@@ -50,11 +53,12 @@ Leave it alone when:
 - Standalone effect/promise guards (`cancelled`, `mounted`), a single in-flight
   request plus one "run again" flag from one writer, or a latest-wins request
   counter (`++request` + `request === current`).
-- A ref mirroring state to block double-clicks before re-render (`isSubmitting`
-  + `isSubmittingRef`, written together), flags in parent vs. conditionally
-  mounted child, a one-time focus-return ref, a set-once `isConfigured` flag, a
-  memoized single teardown promise (`closing ??= teardown()`) with a one-way
-  `closed` flag, or a boolean event payload (`interruptionEnded(shouldResume:)`).
+- A ref mirroring state to block double-clicks before re-render
+  (`isSubmitting` + `isSubmittingRef`, written together), flags in parent vs.
+  conditionally mounted child, a one-time focus-return ref, a set-once
+  `isConfigured` flag, a memoized single teardown promise
+  (`closing ??= teardown()`) with a one-way `closed` flag, or a boolean event
+  payload (`interruptionEnded(shouldResume:)`).
 
 Record every candidate left alone and why so future passes skip it.
 

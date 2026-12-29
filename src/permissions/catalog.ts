@@ -8,7 +8,7 @@ export const CLASSES = {
   local: { decision: "allow", description: "Changes only this checkout: files, local branches, lockfile installs, and versions of declared or already-resolved dependencies." },
   share: { decision: "allow", description: "Publishes work for review without changing a shared branch: pushes a feature branch, opens a PR, answers review threads, or prunes a merged PR's feature branch." },
   regenerable: { decision: "allow", description: "Removes only caches and build output that a command rebuilds, on this machine, where no other process is working." },
-  release: { decision: "ask", description: "Merges into a shared branch, publishes a package, or deletes remote state." },
+  release: { decision: "ask", description: "Merges into a shared branch, publishes a package, opens an issue, or deletes remote state." },
   intake: { decision: "ask", description: "Brings new third-party code into the repository." },
   policy: { decision: "ask", description: "Changes the permissions agents run with." },
   exec: { decision: "ask", description: "Runs whatever command or file its arguments name." },
@@ -30,11 +30,13 @@ export const CATALOG: CatalogEntry[] = [
   // `deslop --baseline <file> --apply` records the duplication ratchet in this checkout.
   { command: "deslop", class: "read", applyClass: "local" },
   { command: "permissions install", class: "read", applyClass: "policy" },
-  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve", "issue open"].map(command => ({ command, class: "share" as const })),
+  ...["branch push", "pr open", "pr cancel-runs", "pr threads reply", "pr threads resolve"].map(command => ({ command, class: "share" as const })),
   // The one form of `space` with a rule: `--ensure` picks what it removes and refuses every option that would widen it
   // (`--deps`, `--include-busy`, names), so an agent on a full disk can make room and keep working.
   { command: "space --ensure", class: "regenerable" },
   { command: "pr merge", class: "release" },
+  // Issues are opened only on explicit user request, so `issue open` asks rather than auto-allowing.
+  { command: "issue open", class: "release" },
   // Cleanup acts only after GitHub confirms the PR MERGED and the local and remote
   // feature refs match the shipped head, so pruning them is routine follow-through.
   { command: "repo cleanup", class: "read", applyClass: "share" },

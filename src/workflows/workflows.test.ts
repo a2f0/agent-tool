@@ -8,6 +8,7 @@ import { branchErrors } from "./branch";
 import { binaryPaths, evaluateGate, signatureAccepted } from "./checks";
 import { parseGroup } from "../commands/group";
 import { checkoutRoot, timeoutOptions } from "./core";
+import { normalizeGitRemoteUrl } from "./branchRefs";
 
 const cli = path.resolve(import.meta.dir, "../index.ts");
 const directories: string[] = [];
@@ -534,6 +535,112 @@ test("cleanup prunes a squash-merged local branch after GitHub deleted the remot
   expect(f.git(["branch", "--list", "chore/workflow"])).toBe(""); expect(f.git(["status", "--porcelain"])).toBe("");
   expect(existsSync(f.stateFile + ".deleted")).toBe(false);
 }, 20_000);
+test("normalizeGitRemoteUrl matches SSH, SSH-over-443, HTTPS, and local paths while separating distinct repos", () => {
+  const canonical = "host:github.com/a2f0/agent-tool";
+  for (const url of [
+    "git@github.com:a2f0/agent-tool.git",
+    "git@github.com:A2F0/Agent-Tool",
+    "git@ssh.github.com:a2f0/agent-tool.git",
+    "ssh://git@github.com/a2f0/agent-tool.git",
+    "ssh://git@ssh.github.com:443/A2F0/Agent-Tool.git",
+    "https://github.com/a2f0/agent-tool",
+    "https://github.com/a2f0/agent-tool.git",
+    "https://github.com/A2F0/Agent-Tool/",
+    "https://user@github.com/a2f0/agent-tool.git",
+  ]) expect(normalizeGitRemoteUrl(url)).toBe(canonical);
+  for (const distinct of [
+    "git@github.com:fork-owner/agent-tool.git",
+    "git@gitlab.com:a2f0/agent-tool.git",
+    "git@github-work:a2f0/agent-tool.git",
+  ]) expect(normalizeGitRemoteUrl(distinct)).not.toBe(canonical);
+  expect(normalizeGitRemoteUrl("https://host:8443/o/r")).not.toBe(normalizeGitRemoteUrl("https://host:3000/o/r"));
+  expect(normalizeGitRemoteUrl("https://host:443/o/r")).toBe(normalizeGitRemoteUrl("ssh://git@host:22/o/r.git"));
+  const f = fixture();
+  const bare = path.join(f.root, ".git/bare.git"); f.git(["init", "--bare", bare]);
+  expect(normalizeGitRemoteUrl(`file://${bare}`, f.root)).toBe(normalizeGitRemoteUrl(bare, f.root));
+  expect(normalizeGitRemoteUrl(path.relative(f.root, bare), f.root)).toBe(normalizeGitRemoteUrl(bare, f.root));
+  expect(normalizeGitRemoteUrl(path.join(f.root, ".git/other.git"), f.root)).not.toBe(normalizeGitRemoteUrl(bare, f.root));
+  expect(normalizeGitRemoteUrl("")).toBeNull();
+  expect(normalizeGitRemoteUrl("https://github.com/")).toBeNull();
+});
+test("cleanup syncs matching default tracking refs and prunes stale feature tracking refs without touching unrelated remotes", () => {
+  for (const remoteAlreadyDeleted of [false, true]) {
+    const f = githubFixture();
+    const base = f.git(["rev-parse", "main"]);
+    f.git(["branch", "--set-upstream-to=origin/main", "main"]);
+    writeFileSync(path.join(f.root, "tracked"), "shipped change\n"); f.git(["commit", "-am", "feat: shipped change"]);
+    const shipped = f.git(["rev-parse", "HEAD"]);
+    f.git(["push", "origin", "chore/workflow"]);
+    // Simulate a separate unrelated remote (e.g. a fork) with its own refs at base and shipped.
+    const fork = path.join(f.root, ".git/fork.git"); f.git(["init", "--bare", fork]);
+    f.git(["remote", "add", "fork", fork]); f.git(["push", "fork", "main", "chore/workflow"]);
+    // Simulate a GitHub-side squash merge advancing refs/heads/main on origin without a local fetch,
+    // and optionally GitHub auto-deleting refs/heads/chore/workflow while local refs/remotes/origin/chore/workflow remains.
+    const merge = f.git(["commit-tree", `${shipped}^{tree}`, "-p", base, "-m", "feat: shipped change (#1)"]);
+    const bareRemote = path.join(f.root, ".git/remote.git");
+    execFileSync("git", ["--git-dir=" + bareRemote, "fetch", "--quiet", f.root, `${merge}:refs/heads/main`], { env: f.env });
+    if (remoteAlreadyDeleted) execFileSync("git", ["--git-dir=" + bareRemote, "update-ref", "-d", "refs/heads/chore/workflow"], { env: f.env });
+    // Precondition: local origin/main is still behind the server merge and origin/chore/workflow still exists locally.
+    expect(f.git(["rev-parse", "refs/remotes/origin/main"])).toBe(base);
+    expect(f.git(["rev-parse", "refs/remotes/origin/chore/workflow"])).toBe(shipped);
+
+    f.save({ status: "MERGED", apiHead: shipped, commit: merge, liveBase: merge });
+    const result = f.run(["repo", "cleanup", "1", shipped, "--apply"]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).completed).toEqual(remoteAlreadyDeleted ? ["updated-default", "deleted-local-branch"] : ["updated-default", "deleted-local-branch", "deleted-remote-branch"]);
+    expect(f.git(["branch", "--show-current"])).toBe("main");
+    expect(f.git(["rev-parse", "HEAD"])).toBe(merge);
+    // Remote-tracking origin/main advanced to merge, so main is not ahead of origin/main.
+    expect(f.git(["rev-parse", "refs/remotes/origin/main"])).toBe(merge);
+    expect(f.git(["rev-list", "--count", "origin/main..main"])).toBe("0");
+    expect(f.git(["status", "-sb"])).toBe("## main...origin/main");
+    // Stale origin/chore/workflow tracking ref was pruned in both REST-delete and GitHub-auto-deleted paths.
+    expect(spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/chore/workflow"], { cwd: f.root, env: f.env }).status).toBe(1);
+    // Unrelated fork remote tracking refs were left untouched.
+    expect(f.git(["rev-parse", "refs/remotes/fork/main"])).toBe(base);
+    expect(f.git(["rev-parse", "refs/remotes/fork/chore/workflow"])).toBe(shipped);
+  }
+}, 40_000);
+test("cleanup updates default tracking ref when local default branch is created without upstream and creates it when upstream is configured", () => {
+  // Case 1: local main absent (`--no-track` creation), existing refs/remotes/origin/main still advances.
+  const f1 = githubFixture();
+  const base1 = f1.git(["rev-parse", "main"]);
+  const merge1 = f1.git(["commit-tree", "HEAD^{tree}", "-p", base1, "-m", "feat: merged (#1)"]);
+  execFileSync("git", ["--git-dir=" + path.join(f1.root, ".git/remote.git"), "fetch", "--quiet", f1.root, `${merge1}:refs/heads/main`], { env: f1.env });
+  f1.git(["branch", "-D", "main"]);
+  f1.save({ status: "MERGED", commit: merge1, liveBase: merge1 });
+  expect(f1.run(["repo", "cleanup", "1", f1.commit, "--apply"]).status).toBe(0);
+  expect(f1.git(["rev-parse", "refs/heads/main"])).toBe(merge1);
+  expect(f1.git(["rev-parse", "refs/remotes/origin/main"])).toBe(merge1);
+
+  // Case 2: branch.main tracks origin/main, but refs/remotes/origin/main was absent; cleanup creates it at merge.
+  const f2 = githubFixture();
+  const base2 = f2.git(["rev-parse", "main"]);
+  f2.git(["config", "branch.main.remote", "origin"]);
+  f2.git(["config", "branch.main.merge", "refs/heads/main"]);
+  f2.git(["update-ref", "-d", "refs/remotes/origin/main"]);
+  const merge2 = f2.git(["commit-tree", "HEAD^{tree}", "-p", base2, "-m", "feat: merged (#1)"]);
+  execFileSync("git", ["--git-dir=" + path.join(f2.root, ".git/remote.git"), "fetch", "--quiet", f2.root, `${merge2}:refs/heads/main`], { env: f2.env });
+  f2.save({ status: "MERGED", commit: merge2, liveBase: merge2 });
+  expect(f2.run(["repo", "cleanup", "1", f2.commit, "--apply"]).status).toBe(0);
+  expect(f2.git(["rev-parse", "refs/remotes/origin/main"])).toBe(merge2);
+  expect(f2.git(["status", "-sb"])).toBe("## main...origin/main");
+
+  // Case 3: a concurrent ref lock on tracking refs never aborts cleanup after local/GitHub updates succeed.
+  const f3 = githubFixture();
+  const base3 = f3.git(["rev-parse", "main"]);
+  const merge3 = f3.git(["commit-tree", "HEAD^{tree}", "-p", base3, "-m", "feat: merged (#1)"]);
+  execFileSync("git", ["--git-dir=" + path.join(f3.root, ".git/remote.git"), "fetch", "--quiet", f3.root, `${merge3}:refs/heads/main`], { env: f3.env });
+  mkdirSync(path.join(f3.root, ".git/refs/remotes/origin/chore"), { recursive: true });
+  writeFileSync(path.join(f3.root, ".git/refs/remotes/origin/main.lock"), "");
+  writeFileSync(path.join(f3.root, ".git/refs/remotes/origin/chore/workflow.lock"), "");
+  f3.save({ status: "MERGED", commit: merge3, liveBase: merge3 });
+  const locked = f3.run(["repo", "cleanup", "1", f3.commit, "--apply"]);
+  expect(locked.status).toBe(0);
+  expect(JSON.parse(locked.stdout).completed).toEqual(["updated-default", "deleted-local-branch", "deleted-remote-branch"]);
+  expect(f3.git(["rev-parse", "refs/heads/main"])).toBe(merge3);
+  expect(f3.git(["branch", "--list", "chore/workflow"])).toBe("");
+}, 40_000);
 test("cleanup preserves a shipped branch checked out in another worktree", () => {
   const f = githubFixture(); f.save({ status: "MERGED" }); f.git(["switch", "main"]);
   const linked = path.join(f.root, ".git/linked"); f.git(["worktree", "add", linked, "chore/workflow"]);

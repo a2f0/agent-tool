@@ -24,11 +24,11 @@ and stop it with `agent-tool proc stop`. Always measure both default (40 ms,
 1. **Scope**: name target pages, the `--ready` expression (first frame drawn,
    `aria-busy` cleared, hydration flag), and every downstream consumer embedding
    the package. Read each repo's guidance for validation, versioning, and shipping.
-2. **Baseline**: build the base commit into a scratch directory (`git archive
-   <base> | tar -x -C <dir>`, link `node_modules`), serve it over HTTP/2, and
-   measure both profiles with `--waterfall --profile`. Inspect live deployment
-   headers (`curl -sSI -H 'Accept-Encoding: br, gzip'`) for compression,
-   `cache-control`, and HTTP version.
+2. **Baseline**: build the base commit into a scratch directory
+   (`git archive <base> | tar -x -C <dir>`, link `node_modules`), serve it over
+   HTTP/2, and measure both profiles with `--waterfall --profile`. Inspect live
+   deployment headers (`curl -sSI -H 'Accept-Encoding: br, gzip'`) for
+   compression, `cache-control`, and HTTP version.
 3. **Read the bottleneck**: separate network (chained requests, bytes, queueing)
    from main-thread CPU (inclusive profile table after `network done`).
 4. **Pick one lever, safest first**:
@@ -51,7 +51,8 @@ and stop it with `agent-tool proc stop`. Always measure both default (40 ms,
    measurements in the PR body, then bump each consumer to the published release
    and verify locally when servable.
 8. **Record lessons**: repo-specific findings in that repo's docs; cross-repo
-   lessons in `a2f0/agent-tool`'s [references/lessons.md](references/lessons.md).
+   lessons in `a2f0/agent-tool`'s [references/lessons.md](references/lessons.md)
+   (edit upstream in `a2f0/agent-tool`, not an installed copy).
 
 ## Pitfalls
 

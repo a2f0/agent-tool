@@ -27,6 +27,7 @@ ratings, or unlaunched store links.
 List every public hostname by tier from hosting config (`wrangler.jsonc`, infra,
 deploy workflows, docs), including platform defaults (`*.workers.dev`, preview
 URLs), and classify each:
+
 - **content**: marketing site, landing page, resume, docs, or standalone web
   tool landing page that should rank.
 - **app**: interactive application shell (`app.*`, `demo.*`) whose marketing
@@ -52,6 +53,7 @@ read-only deploy verifiers, plus any pending DB migrations) before deploying.
 
 Follow [references/standard.md](references/standard.md) ("Every host" plus each
 discovered class):
+
 - **Non-production**: `noindex` on every response and page, crawlable, no
   canonical or sitemap. Never noindex production (except error pages and
   explicitly excluded paths).
@@ -72,6 +74,7 @@ robots, sitemaps, status codes, light heading/`alt` fixes); record larger work
 Run full documented validation and inspect built outputs for every changed tier
 (static HTML `<head>`, `_headers`, `robots.txt`, sitemap, preview image). Search
 tests before editing titles/descriptions, and add tests where natural for:
+
 - metadata in static HTML without JS;
 - non-production `noindex` vs. production indexable;
 - every sitemap URL matching its page canonical;
