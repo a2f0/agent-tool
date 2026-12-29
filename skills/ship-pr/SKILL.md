@@ -7,8 +7,8 @@ description: Complete an authorized commit, independent review, repair, PR, CI, 
 
 Use the installed `agent-tool`. Read repository guidance (`AGENTS.md`,
 `agent-tool.json`) first; validation, versioning, package management, and hooks
-stay project concerns. Preserve unrelated edits and honor requested stopping
-points (open-PR only, report-only review, keep-branch).
+stay project concerns. Preserve unrelated edits, never force-push, and honor
+requested stopping points (open-PR only, report-only review, keep-branch).
 
 Run noisy setup, tests, builds, and hook-running Git commands through
 `agent-tool run --label <check> -- <command>` and inspect bounded tails with
@@ -50,11 +50,14 @@ servers with `agent-tool proc start --label <name> -- <command>`.
    list every `newPackages` entry (manifest and version). Never write review
    round counts or verdicts by hand (`pr open` appends the ledger block and
    `pr merge` refreshes it). Open with:
+
    ```sh
    agent-tool pr open '<title>' --body-file /path/to/pr-body.txt
    ```
+
    (Omitting `<title>` uses the latest commit subject; title must satisfy
-   `agent-tool.json`.)
+   `agent-tool.json`. If a PR is already open, re-pushing updates its head and
+   `gh pr edit` updates its title/body.)
 5. **Feedback, CI, preflight, & squash-merge**: give review bots time, then read
    threads with `agent-tool pr threads list`. Fix valid findings, reply with
    `pr threads reply <comment-id> --body-file <file>`, resolve only fully
@@ -68,9 +71,11 @@ servers with `agent-tool proc start --label <name> -- <command>`.
    `agent-tool pr preflight <reviewed-head> <base-branch> <reviewed-base>`, then
    squash-merge the exact reviewed commit (subject-only squash with atomic
    `expectedHeadOid`):
+
    ```sh
    agent-tool pr merge '<title>' <reviewed-head> <base-branch>
    ```
+
    Confirm GitHub reports `MERGED` before any cleanup; preserve the branch on
    failure or uncertain mutation.
 6. **Cleanup**: follow [reset](../reset/SKILL.md) — run
@@ -92,10 +97,10 @@ servers with `agent-tool proc start --label <name> -- <command>`.
 
 If the change is superseded or withdrawn (yield to an open PR only when it is
 lower-numbered than yours or yours has none; ask if unclear), write the reason
-(`Superseded by #<number>`) to a file, preview then run
-`agent-tool branch abandon <branch> <head> --body-file <file> --apply`. Use
-`agent-tool branch prune` (with `--apply` only on request) for stale merged/closed
-remote branches.
+(`Superseded by #<number>`) to a file, preview
+`agent-tool branch abandon <branch> <head> --body-file <file>`, then run with
+`--apply`. Use `agent-tool branch prune` (with `--apply` only on request) for
+stale merged/closed remote branches.
 
 ## Teardown and report
 

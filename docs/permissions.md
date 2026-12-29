@@ -27,9 +27,9 @@ out of agent sessions where that matters.
 | --- | --- | --- |
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, `screenshots status`, and `videos status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
-| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `issue open`, `repo cleanup --apply` |
+| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
 | `regenerable` | allow | `space --ensure`, with or without `--apply` |
-| `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
+| `release` | ask | `pr merge`, `issue open`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
 | `policy` | ask | `permissions install --apply` |
 | `exec` | ask | Executables classified `exec`: ones that run whatever file or command they are given |
@@ -377,7 +377,7 @@ default, or the directory `CLAUDE_CONFIG_DIR` names:
   "autoMode": {
     "soft_deny": [
       "$defaults",
-      "Release: merging a pull request, publishing a package, or deleting remote state, including `agent-tool pr merge`, `gh pr merge`, `npm publish`, and `bun publish`",
+      "Release: merging a pull request, publishing a package, opening an issue, or deleting remote state, including `agent-tool pr merge`, `agent-tool issue open`, `gh pr merge`, `npm publish`, and `bun publish`",
       "Dependency intake: adding a third-party package with `agent-tool bun add`, `bun add`, `npm install <name>`, `pnpm add`, or `yarn add`, or running `bunx`, `bun x`, or `npx`, which can download one",
       "Permission changes: `agent-tool permissions install --apply`, or edits to `.claude/settings.json`, `.codex/rules/`, or `permissions` in `agent-tool.json`",
       "Arbitrary execution: `agent-tool bun x` with an executable that runs whatever file or command it is given, such as `tsx`"

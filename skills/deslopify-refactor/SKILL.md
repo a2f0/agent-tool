@@ -12,6 +12,7 @@ scaffolding; never call a behavior change a refactor.
 ## Simplification bar
 
 Prefer levers in order:
+
 1. **Delete**: dead code, unreachable branches, unused parameters, stale shims,
    redundant wrappers, stale plan comments.
 2. **Flatten or split**: inline one-off non-architectural indirection, reduce
@@ -26,6 +27,7 @@ Never merge paths with boolean mode flags, caller-specific branches, or unsafe
 
 Start read-only with `agent-tool deslop` (use the repo's or workspace's pinned
 CLI; never `@latest`):
+
 - Run `agent-tool deslop --by-dir --include-tests` first on large repos to spot
   directory duplication hotspots, test-to-source ratios, and micro-file clusters.
 - Use `agent-tool deslop [path...] [--limit N] [--min-score N] [--include-tests]
@@ -43,6 +45,7 @@ Pair leads with dead-code (`knip`, compiler unused checks) and graph tools
 
 Simplify only when the lever removes real complexity, the equivalence boundary
 is explicit upfront, and checks prove behavior is unchanged. Leave alone when:
+
 - Similarity is accidental (differing rounding, thresholds, hash-adjacent sort
   order, error prefixes, or key arity).
 - A wrapper is an architectural boundary or public API contract.

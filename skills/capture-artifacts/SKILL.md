@@ -76,6 +76,8 @@ GitHub origin.
 ## Adding capture to a repository
 
 - Screenshots contract, layouts, Playwright/Maestro patterns, deploy guard, and
-  gallery: [adding screenshots](references/adding-screenshots.md) (`bun run audit --rule screenshots-store`).
+  gallery: [adding screenshots](references/adding-screenshots.md) (in a matrix
+  workspace: `bun run audit --rule screenshots-store`).
 - Videos contract, cut layout, and Playwright + `ffmpeg` assembly:
-  [adding videos](references/adding-videos.md) (`bun run audit --rule videos-store`).
+  [adding videos](references/adding-videos.md) (in a matrix workspace:
+  `bun run audit --rule videos-store`).

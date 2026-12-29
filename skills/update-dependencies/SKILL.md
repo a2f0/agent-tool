@@ -50,6 +50,7 @@ Wrangler/D1, static web/Worker asset caching, or Ansible.
 
 Query live registries, official releases, support matrices, and migration guides
 (never remembered versions or prereleases). Inventory every pin across:
+
 - JS/TS manifests, catalogs, overrides, lockfiles, `packageManager`/`engines`,
   and compiler/lint/build/test plugins;
 - Toolchains (`.mise.toml`, `mise.lock`, `.tool-versions`, containers, CI pins);
@@ -73,6 +74,7 @@ run blind audit fixes.
 
 Capture baseline checks/warnings first. Migrate one compatibility group at a
 time using each lockfile's owning manager on the pinned runtime:
+
 - Bun declared dependencies: `agent-tool bun update <name[@version]>`,
   `agent-tool bun remove <name>`, and `agent-tool bun update --catalog
   <default|name> <name@version>...` (keep `catalog:` refs intact). New packages

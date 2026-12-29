@@ -37,6 +37,7 @@ jobs, inbound messages, maintenance scripts, and shared REST/MCP helpers. Flag
 read-only sensitive access only when repo policy or scope requires access logs.
 
 For each workflow, trace:
+
 1. Actor/org resolution, authorization, and validation.
 2. Persisted mutation across success, no-op, and failure paths.
 3. Event writes (direct calls, helpers, DB triggers, provider histories). Read

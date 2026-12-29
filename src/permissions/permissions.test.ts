@@ -81,8 +81,11 @@ test("dependency verbs split by class: add asks, update and remove run", () => {
     expect(codexAllows(codex, `${invocation} videos status --all --json`)).toBe(true);
   }
   for (const command of ["gh pr merge 1", "npm publish", "bun publish", "bun add left-pad", "npm install left-pad", "pnpm add left-pad", "yarn add left-pad", "bunx cowsay", "bun x cowsay", "npx cowsay"]) expect(codexAllows(codex, command)).toBe(false);
-  expect(allowed(rules.allow, "agent-tool issue open 'Fix bug' --body-file body.md")).toBe(true);
-  expect(codexAllows(codex, "agent-tool issue open 'Fix bug'")).toBe(true);
+  // Issues are opened only on explicit user request, so neither Claude nor Codex auto-allows `issue open`.
+  for (const invocation of INVOCATIONS) {
+    expect(allowed(rules.allow, `${invocation} issue open 'Fix bug' --body-file body.md`)).toBe(false);
+    expect(codexAllows(codex, `${invocation} issue open 'Fix bug'`)).toBe(false);
+  }
   // Universal hard blocks deny direct merge and publish bypasses in both Claude and Codex.
   expect(rules.deny).toEqual([
     "Bash(gh pr merge)", "Bash(gh pr merge *)",

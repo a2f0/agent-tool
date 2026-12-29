@@ -26,6 +26,7 @@ review contacts, privacy answers, age ratings, or product claims.
 ## Check applicable platforms
 
 Read only the references for requested platforms:
+
 - [iOS / iPadOS](references/ios.md): Apple review risks, HIG, accessibility, submission.
 - [Android](references/android.md): Play policy, Material/Compose accessibility, console.
 - [Web](references/web.md): WCAG, browser behavior, privacy/support pages, deploy.
@@ -55,6 +56,7 @@ metadata changes without adding inapplicable compliance UI.
 
 Before first submission or whenever the core flow changes, ensure review notes
 proactively answer all six Guideline 2.1 "Information Needed" items:
+
 1. App purpose, audience, problem solved, and differentiation in its category.
 2. Step-by-step path to every main feature from launch, plus demo credentials or
    sample files (or state none needed).
@@ -74,6 +76,7 @@ physical-device check the agent cannot run is an owner prerequisite, never a pas
 ## Deliver the readiness record
 
 Include in the repo's report format or PR attachment:
+
 - Candidate revision/artifact, date, devices, commands, and official source URLs.
 - Per-platform verdict: **ready within tested scope**, **not ready**, or
   **incomplete**.
