@@ -57,7 +57,8 @@ servers with `agent-tool proc start --label <name> -- <command>`.
 
    (Omitting `<title>` uses the latest commit subject; title must satisfy
    `agent-tool.json`. If a PR is already open, re-pushing updates its head and
-   `gh pr edit` updates its title/body.)
+   `gh pr edit` updates its title/body — preserve any existing
+   `agent-tool:reviews` block.)
 5. **Feedback, CI, preflight, & squash-merge**: give review bots time, then read
    threads with `agent-tool pr threads list`. Fix valid findings, reply with
    `pr threads reply <comment-id> --body-file <file>`, resolve only fully

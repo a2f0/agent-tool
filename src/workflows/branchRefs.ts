@@ -42,10 +42,17 @@ function normalizeLocalPath(raw: string, cwd: string): string | null {
   return `local:${canonical === root ? canonical : canonical.replace(/[/\\]+$/, "")}`;
 }
 
+const DEFAULT_PORTS: Readonly<Record<string, string>> = {
+  "https:": "443",
+  "http:": "80",
+  "ssh:": "22",
+  "git:": "9418",
+};
+
 /**
  * Canonical identity for a Git remote URL so SSH, SSH-over-443, HTTPS, and
  * local bare-repo paths referring to the same repository match reliably while
- * distinct forks, hosts, or local paths never collide.
+ * distinct forks, hosts, non-default ports, or local paths never collide.
  */
 export function normalizeGitRemoteUrl(url: string, cwd = process.cwd()): string | null {
   const trimmed = url.trim();
@@ -58,9 +65,11 @@ export function normalizeGitRemoteUrl(url: string, cwd = process.cwd()): string 
       const parsed = new URL(trimmed.replace(/^git\+/i, ""));
       if (!parsed.hostname || parsed.search || parsed.hash) return null;
       const rawHost = parsed.hostname.toLowerCase();
-      const host = parsed.protocol === "ssh:" && rawHost === "ssh.github.com" ? "github.com" : rawHost;
+      const sshOver443 = parsed.protocol === "ssh:" && rawHost === "ssh.github.com" && (parsed.port === "" || parsed.port === "443" || parsed.port === "22");
+      const host = sshOver443 ? "github.com" : rawHost;
+      const port = sshOver443 || !parsed.port || parsed.port === DEFAULT_PORTS[parsed.protocol] ? "" : `:${parsed.port}`;
       const repoPath = normalizeRemotePath(parsed.pathname);
-      return repoPath ? `host:${host}/${repoPath}` : null;
+      return repoPath ? `host:${host}${port}/${repoPath}` : null;
     } catch { return null; }
   }
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return null;
@@ -90,6 +99,13 @@ export function matchingRemotes(expectedUrl: string): string[] {
   });
 }
 
+function tryUpdateRef(args: string[]): void {
+  // Best-effort tracking-ref sync: a concurrent fetch or ref lock in another
+  // worktree must never abort cleanup/prune/abandon after the authoritative
+  // local branch switch or GitHub deletion has already succeeded.
+  spawnSync("git", ["update-ref", ...args], { stdio: ["ignore", "pipe", "pipe"], env: gitEnvironment() });
+}
+
 function syncDefaultTrackingRefs(expectedUrl: string, defaultBranch: string, defaultOid: string): void {
   const upstreamRemote = gitCapture(["config", "--get", "--", `branch.${defaultBranch}.remote`]);
   const upstreamMerge = gitCapture(["config", "--get", "--", `branch.${defaultBranch}.merge`]);
@@ -101,7 +117,7 @@ function syncDefaultTrackingRefs(expectedUrl: string, defaultBranch: string, def
     if (current === null && remote !== trackedRemote) continue;
     if (current === defaultOid) continue;
     if (current !== null && isAncestor(defaultOid, current)) continue;
-    mutateGitCaptured(["update-ref", "--no-deref", trackingRef, defaultOid, current ?? ""]);
+    tryUpdateRef(["--no-deref", trackingRef, defaultOid, current ?? ""]);
   }
 }
 
@@ -110,7 +126,7 @@ function pruneRemoteTrackingRefs(expectedUrl: string, name: string, expected: st
     const trackingRef = `refs/remotes/${remote}/${name}`;
     if (isSymbolicRef(trackingRef)) continue;
     if (refOid(trackingRef) !== expected) continue;
-    mutateGitCaptured(["update-ref", "--no-deref", "-d", trackingRef, expected]);
+    tryUpdateRef(["--no-deref", "-d", trackingRef, expected]);
   }
 }
 

@@ -171,6 +171,9 @@ test("branch prune previews, then deletes only branches whose PR merged or close
   expect(applied.status).toBe(0);
   expect(JSON.parse(applied.stdout).results).toEqual([{ name: "feat/closed", outcome: "deleted" }, { name: "feat/merged", outcome: "deleted" }]);
   expect(f.remoteHeads()).toEqual(["feat/base", "feat/integration", "feat/moved", "feat/open", "feat/unmerged", "feat/unrelated", "main", "production"]);
+  for (const pruned of ["feat/closed", "feat/merged"]) {
+    expect(f.git(["for-each-ref", `refs/remotes/origin/${pruned}`])).toBe("");
+  }
 }, 40_000);
 
 test("branch prune skips a branch that moved or vanished after the scan and reports one it cannot delete", () => {
@@ -210,6 +213,7 @@ test("branch abandon closes the open PR with its reason, deletes both refs, and 
   expect(JSON.parse(applied.stdout).completed).toEqual(["updated-default", "closed-pr", "deleted-remote-branch", "deleted-local-branch"]);
   expect(readFileSync(f.stateFile + ".comment", "utf8")).toBe("Superseded by #8, which shipped the same fix.");
   expect(f.git(["branch", "--show-current"])).toBe("main"); expect(f.git(["branch", "--list", "fix/duplicate"])).toBe("");
+  expect(f.git(["for-each-ref", "refs/remotes/origin/fix/duplicate"])).toBe("");
   expect(f.remoteHeads()).toEqual(["main"]);
 }, 40_000);
 

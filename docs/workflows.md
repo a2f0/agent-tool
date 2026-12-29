@@ -761,11 +761,15 @@ a `branch.exempt` branch, since those are shared rather than feature branches;
 that guard is why the `--apply` form runs without approval (class `share` in
 [permissions](permissions.md)). It preserves dirty or unrelated branches, rejects
 local/remote feature branches that moved, fetches the default branch, verifies
-it contains the merge commit, and only fast-forwards an existing local default.
-`--keep-branch` updates the checkout while preserving both feature refs.
+it contains the merge commit, only fast-forwards an existing local default, and
+advances matching `refs/remotes/<remote>/<default>` tracking refs to the fetched
+tip so the checkout does not appear ahead of its upstream until the next manual
+fetch. `--keep-branch` updates the checkout while preserving both feature refs.
 Otherwise it removes the matching local branch, even after a squash merge or
-when the remote branch is already absent, and deletes the matching remote ref
-through GitHub REST, avoiding pre-push hooks. Local pruning uses the confirmed
+when the remote branch is already absent, deletes the matching remote ref
+through GitHub REST (avoiding pre-push hooks), and prunes stale matching
+`refs/remotes/<remote>/<feature>` tracking refs still pointing at the shipped
+HEAD. Local pruning uses the confirmed
 PR and exact shipped commit rather than Git's ancestry-based merged-branch test.
 If the feature branch is checked out in another worktree, cleanup fails after
 updating the default branch and preserves both feature refs. GitHub's DELETE ref
@@ -827,12 +831,14 @@ visible without admin rights as a rule that forbids deletion), a ruleset
 An open PR needs `--body-file`, which becomes its closing comment, so whoever
 finds the PR later learns what superseded it. With `--apply`, abandon:
 
-1. switches to the updated default branch first, as cleanup does, when the
+1. switches to the updated default branch first (advancing matching
+   `refs/remotes/<remote>/<default>` tracking refs), as cleanup does, when the
    checkout has the branch checked out (clean and at the head), so a switch
    that cannot happen (the default branch checked out in another worktree, or
    a diverged local default) stops it before anything on GitHub changes;
 2. closes the open PR, after checking again that no PR targets the branch;
-3. deletes the GitHub branch;
+3. deletes the GitHub branch and prunes stale matching
+   `refs/remotes/<remote>/<branch>` tracking refs at the abandoned head;
 4. deletes a local branch at the head. A local branch at any other commit,
    whether ahead, behind, or diverged (`localBranch: "moved"`), or checked out
    in another worktree (`"elsewhere"`, naming the `worktree`), is kept.
@@ -878,7 +884,9 @@ including a resend after a failure in transit, it refuses one that an open PR
 now comes from or targets, since GitHub would close that PR. A failed deletion
 is reported for that branch and makes the command exit 1. The report also gives
 `deleteBranchOnMerge`, GitHub's setting that deletes a merged PR's branch on its
-own. Prune changes no local branch. Its `--apply` belongs to the `release`
+own. Prune changes no local branch, though it prunes stale matching
+`refs/remotes/<remote>/<branch>` tracking refs at each deleted branch's tip. Its
+`--apply` belongs to the `release`
 class: unlike cleanup, which acts on the one PR its caller merged, it deletes
 branches across the repository, whoever owns them.
 

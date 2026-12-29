@@ -553,6 +553,8 @@ test("normalizeGitRemoteUrl matches SSH, SSH-over-443, HTTPS, and local paths wh
     "git@gitlab.com:a2f0/agent-tool.git",
     "git@github-work:a2f0/agent-tool.git",
   ]) expect(normalizeGitRemoteUrl(distinct)).not.toBe(canonical);
+  expect(normalizeGitRemoteUrl("https://host:8443/o/r")).not.toBe(normalizeGitRemoteUrl("https://host:3000/o/r"));
+  expect(normalizeGitRemoteUrl("https://host:443/o/r")).toBe(normalizeGitRemoteUrl("ssh://git@host:22/o/r.git"));
   const f = fixture();
   const bare = path.join(f.root, ".git/bare.git"); f.git(["init", "--bare", bare]);
   expect(normalizeGitRemoteUrl(`file://${bare}`, f.root)).toBe(normalizeGitRemoteUrl(bare, f.root));
@@ -623,7 +625,22 @@ test("cleanup updates default tracking ref when local default branch is created 
   expect(f2.run(["repo", "cleanup", "1", f2.commit, "--apply"]).status).toBe(0);
   expect(f2.git(["rev-parse", "refs/remotes/origin/main"])).toBe(merge2);
   expect(f2.git(["status", "-sb"])).toBe("## main...origin/main");
-}, 30_000);
+
+  // Case 3: a concurrent ref lock on tracking refs never aborts cleanup after local/GitHub updates succeed.
+  const f3 = githubFixture();
+  const base3 = f3.git(["rev-parse", "main"]);
+  const merge3 = f3.git(["commit-tree", "HEAD^{tree}", "-p", base3, "-m", "feat: merged (#1)"]);
+  execFileSync("git", ["--git-dir=" + path.join(f3.root, ".git/remote.git"), "fetch", "--quiet", f3.root, `${merge3}:refs/heads/main`], { env: f3.env });
+  mkdirSync(path.join(f3.root, ".git/refs/remotes/origin/chore"), { recursive: true });
+  writeFileSync(path.join(f3.root, ".git/refs/remotes/origin/main.lock"), "");
+  writeFileSync(path.join(f3.root, ".git/refs/remotes/origin/chore/workflow.lock"), "");
+  f3.save({ status: "MERGED", commit: merge3, liveBase: merge3 });
+  const locked = f3.run(["repo", "cleanup", "1", f3.commit, "--apply"]);
+  expect(locked.status).toBe(0);
+  expect(JSON.parse(locked.stdout).completed).toEqual(["updated-default", "deleted-local-branch", "deleted-remote-branch"]);
+  expect(f3.git(["rev-parse", "refs/heads/main"])).toBe(merge3);
+  expect(f3.git(["branch", "--list", "chore/workflow"])).toBe("");
+}, 40_000);
 test("cleanup preserves a shipped branch checked out in another worktree", () => {
   const f = githubFixture(); f.save({ status: "MERGED" }); f.git(["switch", "main"]);
   const linked = path.join(f.root, ".git/linked"); f.git(["worktree", "add", linked, "chore/workflow"]);
