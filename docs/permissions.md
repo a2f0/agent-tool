@@ -65,12 +65,15 @@ file outside the checkout, so an allow rule would still let an untrusted
 directory trigger network uploads without a prompt. `src/permissions/catalog.ts` holds
 the table; a test checks that every entry names a command the CLI accepts.
 
-Direct package-manager and `gh` spellings receive no allow rules. Universal hard
-blocks (`gh pr merge`, `npm publish`, `bun publish`) are generated as `deny`
-rules for Claude Code and `forbidden` rules for Codex so merges go through
-`agent-tool pr merge` and publishes run from CI release workflows; other
-consequential commands keep the harness default. Explicit user or managed rules
-can add further restrictions; agent-tool preserves them.
+Direct package-manager and `gh` spellings receive no allow rules. Guardrails for
+the common direct bypass spellings (`gh pr merge`, `npm publish`, `bun publish`)
+are generated as `deny` rules for Claude Code and `forbidden` rules for Codex so
+merges go through `agent-tool pr merge` and publishes run from CI release
+workflows. Because harness rules match literal command prefixes (so flags placed
+before a subcommand, such as `gh pr -R owner/repo merge` or
+`npm --access public publish`, are outside prefix matching), these are
+guardrails rather than a sandbox; other consequential commands keep the harness
+default, and explicit user or managed rules are preserved.
 
 ## Dependency commands
 

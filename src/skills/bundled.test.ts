@@ -15,10 +15,13 @@ const slug = (heading: string) => heading.toLowerCase().replace(/[^\w\s-]/g, "")
 test("bundled skills match KNOWN_SKILLS and stay within description and body budgets", () => {
   expect(Object.keys(BUNDLED_SKILLS).sort()).toEqual([...KNOWN_SKILLS]);
   for (const [name, source] of Object.entries(BUNDLED_SKILLS)) {
-    const match = /^---\nname: [^\n]+\ndescription: ([^\n]+)\n---\n/.exec(source);
+    const match = /^---\n([\s\S]*?)\n---\n/.exec(source);
     expect({ name, hasFrontmatter: match !== null }).toEqual({ name, hasFrontmatter: true });
-    const description = match![1]!.trim();
-    expect({ name, descriptionLength: description.length, ok: description.length <= MAX_DESCRIPTION_CHARS }).toEqual({
+    const parsed = Bun.YAML.parse(match![1]!) as Record<string, unknown>;
+    expect(parsed.name).toBe(name);
+    expect(typeof parsed.description).toBe("string");
+    const description = (parsed.description as string).trim();
+    expect({ name, descriptionLength: description.length, ok: description.length > 0 && description.length <= MAX_DESCRIPTION_CHARS }).toEqual({
       name,
       descriptionLength: description.length,
       ok: true,

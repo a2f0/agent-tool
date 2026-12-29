@@ -1,6 +1,6 @@
 ---
 name: app-store-readiness
-description: Audit and prepare iOS, Android, and web apps for store release: interface guidance, accessibility, privacy, metadata, and review blockers.
+description: Audit iOS, Android, and web apps for store release, covering interface guidance, accessibility, privacy, metadata, and review blockers.
 ---
 
 # App Store Readiness

@@ -85,17 +85,19 @@ describe("portable project policy", () => {
     expect(selectedSkillNames(parsed.skills, KNOWN_SKILLS)).toEqual(
       [...SKILL_PROFILES.core, "seo-optimization", "audit-trails"].sort(),
     );
-    expect(selectedSkillNames(parseConfig('{"schemaVersion":1,"skills":{}}').skills, KNOWN_SKILLS)).toEqual([]);
+    expect(selectedSkillNames(parseConfig('{"schemaVersion":1,"skills":{"profiles":[]}}').skills, KNOWN_SKILLS)).toEqual([]);
     // Legacy skills.user remains rejected under the new skills section.
     expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, skills: { user: ["seo-optimization"] } }))).toThrow("Unknown skills setting 'user'.");
     for (const [skills, message] of [
       [[], "Invalid config setting 'skills'."],
+      [{}, "skills must declare 'profiles' or 'include'"],
+      [{ exclude: ["audit-trails"] }, "skills must declare 'profiles' or 'include'"],
       [{ profiles: ["unknown"] }, "Unknown skills profile 'unknown'"],
       [{ include: ["open-pr"] }, "Unknown skill 'open-pr' in skills.include."],
-      [{ exclude: ["take-screenshots"] }, "Unknown skill 'take-screenshots' in skills.exclude."],
+      [{ profiles: ["core"], exclude: ["take-screenshots"] }, "Unknown skill 'take-screenshots' in skills.exclude."],
       [{ profiles: "core" }, "Invalid config setting 'skills.profiles'."],
       [{ include: [""] }, "Invalid config setting 'skills.include'."],
-      [{ exclude: [1] }, "Invalid config setting 'skills.exclude'."],
+      [{ profiles: ["core"], exclude: [1] }, "Invalid config setting 'skills.exclude'."],
     ] as const) expect(() => parseConfig(JSON.stringify({ schemaVersion: 1, skills }))).toThrow(message);
   });
   test("accepts version preparation and base freshness policy", () => {

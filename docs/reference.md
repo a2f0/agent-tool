@@ -1084,7 +1084,8 @@ skill links only to files that do (a test checks every relative link).
 
 By default (`skills: null`, or omitted) all bundled skills install. A repository
 can scope its installed set in `agent-tool.json` with `profiles`, `include`, and
-`exclude`:
+`exclude` (`profiles` or `include` must be declared so an `exclude`-only object
+cannot accidentally clear all skills; pass `"profiles": []` to install none):
 
 ```json
 {

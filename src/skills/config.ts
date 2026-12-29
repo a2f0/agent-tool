@@ -43,6 +43,9 @@ export function parseSkills(value: unknown): SkillsConfig {
   for (const key of Object.keys(input)) {
     if (!allowed.includes(key)) throw new Error(`Unknown skills setting '${key}'.`);
   }
+  if (input.profiles === undefined && input.include === undefined) {
+    throw new Error("skills must declare 'profiles' or 'include' (set skills to null to select all bundled skills, or pass profiles: [] to select none).");
+  }
   const profiles: SkillProfile[] = [];
   if (input.profiles !== undefined) {
     for (const profile of stringList(input.profiles, "skills.profiles")) {

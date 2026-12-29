@@ -38,11 +38,14 @@ record exact base and `HEAD` OIDs. Do not move `HEAD` while the review runs.
 Invoke `review` directly (never wrap in `agent-tool run`):
 
 ```sh
-AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> \
-AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
-  agent-tool review <agy|claude|codex|opencode|auto> [effort] \
-    [--model <id>] [--fallback [r1,r2]] [--exclude <r1,r2>] \
-    [--ignore-cooldown] [--context-file <file>] [--since-review <prev-head>]
+AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
+  agent-tool review <agy|claude|codex|opencode> [effort] [--model <id>] [--context-file <file>] [--since-review <prev-head>]
+
+# Automatic selection or single-snapshot fallback (incompatible with --model):
+AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
+  agent-tool review auto [effort] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <prev-head>]
+AGENT_TOOL_REVIEW_BASE_REF=<baseBranch> AGENT_TOOL_REVIEW_BASE_OID=<fetchedBaseOid> \
+  agent-tool review <primary> [effort] --fallback [r1,r2] [--exclude <r1,r2>] [--ignore-cooldown] [--context-file <file>] [--since-review <prev-head>]
 ```
 
 - `AGENT_TOOL_REVIEW_BASE_REF` is the bare branch name (`main`, never

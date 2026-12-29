@@ -15,11 +15,13 @@ export interface OpenIssueOptions {
 function readBody(file?: string): string {
   if (file !== undefined) return readFileSync(file, "utf8");
   if (process.stdin.isTTY) return "";
-  try {
-    return readFileSync(0, "utf8");
-  } catch {
-    return "";
-  }
+  return readFileSync(0, "utf8");
+}
+
+/** Quote the title as a literal title phrase so qualifiers, quotes, and leading `-` stay plain text. */
+export function buildIssueSearchQuery(title: string): string {
+  const sanitized = title.replaceAll('"', " ").replace(/\s+/g, " ").trim();
+  return `"${sanitized}" in:title`;
 }
 
 interface ListedIssue {
@@ -37,7 +39,7 @@ function findDuplicateIssue(repo: string, title: string): ListedIssue | undefine
     "--state",
     "open",
     "--search",
-    title,
+    buildIssueSearchQuery(title),
     "--json",
     "number,title,url",
     "--limit",
@@ -69,6 +71,9 @@ export function openIssue(
 ): number {
   const title = singleLineSubject(titleArg, "", "Issue title");
   const body = readBody(options.bodyFile);
+  if (!body.trim()) {
+    throw new Error("Issue body is required; pass --body-file <file> or pipe the body on stdin.");
+  }
   if (loadConfig(rootDir).pr.rejectClaudeBranding) assertNoClaudeBranding(body);
 
   const repo = repository().nameWithOwner;

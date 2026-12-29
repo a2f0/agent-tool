@@ -41,6 +41,8 @@ if (args[0] === "repo" && args[1] === "view") {
 } else if (args[0] === "issue" && args[1] === "list") {
   if (scenario === "duplicate") {
     reply([{ number: 42, title: "  Fix Widget  ", url: "https://github.com/owner/repo/issues/42" }]);
+  } else if (scenario === "special-duplicate") {
+    reply([{ number: 43, title: '-label:bug breaks "quotes"', url: "https://github.com/owner/repo/issues/43" }]);
   } else {
     reply([{ number: 7, title: "Unrelated issue", url: "https://github.com/owner/repo/issues/7" }]);
   }
@@ -99,7 +101,7 @@ describe("agent-tool issue open", () => {
     expect(created.args).toEqual(["issue", "create", "-R", "owner/repo", "--title", "Fix widget crash", "--body-file", "-", "--assignee", "@me"]);
     expect(created.body).toBe("Observed: crash.\nExpected: no crash.\n");
     const calls = readFileSync(path.join(fixture, "gh-calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
-    expect(calls).toContainEqual(["issue", "list", "-R", "owner/repo", "--state", "open", "--search", "Fix widget crash", "--json", "number,title,url", "--limit", "20"]);
+    expect(calls).toContainEqual(["issue", "list", "-R", "owner/repo", "--state", "open", "--search", '"Fix widget crash" in:title', "--json", "number,title,url", "--limit", "20"]);
     expect(calls).toContainEqual(["issue", "view", "https://github.com/owner/repo/issues/99", "-R", "owner/repo", "--json", "url,number,assignees"]);
   }, 20_000);
 
@@ -123,11 +125,20 @@ describe("agent-tool issue open", () => {
     const calls = readFileSync(path.join(fixture, "gh-calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
     // Second invocation skipped `gh issue list`.
     expect(calls.filter(call => call[0] === "issue" && call[1] === "list")).toHaveLength(1);
+    // Titles with search qualifiers, leading dashes, or quotes are quoted safely as plain title phrases.
+    const special = invoke("special-duplicate", ["issue", "open", '-label:bug breaks "quotes"'], "Body\n");
+    expect(special.status).toBe(1);
+    expect(special.stderr).toContain("#43 (https://github.com/owner/repo/issues/43)");
+    const specialCalls = readFileSync(path.join(fixture, "gh-calls.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
+    expect(specialCalls).toContainEqual(["issue", "list", "-R", "owner/repo", "--state", "open", "--search", '"-label:bug breaks quotes" in:title', "--json", "number,title,url", "--limit", "20"]);
   }, 20_000);
 
-  test("rejects empty or multiline titles, Claude branding, and unassigned issues", () => {
-    expect(invoke("ok", ["issue", "open", "   "]).status).toBe(1);
-    expect(invoke("ok", ["issue", "open", "Line one\nLine two"]).status).toBe(1);
+  test("rejects empty or multiline titles, missing or blank body, Claude branding, and unassigned issues", () => {
+    expect(invoke("ok", ["issue", "open", "   "], "Details\n").status).toBe(1);
+    expect(invoke("ok", ["issue", "open", "Line one\nLine two"], "Details\n").status).toBe(1);
+    const emptyBody = invoke("ok", ["issue", "open", "Missing body"], "   \n");
+    expect(emptyBody.status).toBe(1);
+    expect(emptyBody.stderr).toContain("Issue body is required");
     expect(invoke("ok", ["issue", "open", "Clean title"], "Generated with Claude Code").status).toBe(1);
     expect(existsSync(path.join(fixture, "created-issue.json"))).toBe(false);
 
