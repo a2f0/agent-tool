@@ -27,7 +27,7 @@ out of agent sessions where that matters.
 | --- | --- | --- |
 | `read` | allow | Context, checks, listings, previews, diagnostics, logs, and read-only scans such as `deslop`, `state-machines`, `push-gate hook\|check`, `repo base-health`, `ci timings`, `review carry` (read-only against the repository and GitHub; appends a non-fatal local ledger event on `ok: true`), `reviews list\|stats`, `pr reviews check`, `perf diff`, `screenshots status`, and `videos status` |
 | `local` | allow | `bun install\|update\|remove\|test`, `bun x` for executables classified `local`, `branch create`, `versions`, `images build`, `screenshots build`, `review` (other than `review carry`), `teardown --apply`, `deslop --baseline <file> --apply`, and applied skill or hook installs |
-| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `repo cleanup --apply` |
+| `share` | allow | `branch push`, `pr open`, `pr cancel-runs`, `pr threads reply\|resolve`, `issue open`, `repo cleanup --apply` |
 | `regenerable` | allow | `space --ensure`, with or without `--apply` |
 | `release` | ask | `pr merge`, `branch prune --apply`, `branch abandon --apply`, and executables classified `release` |
 | `intake` | ask | `bun add` and executables classified `intake` |
@@ -65,9 +65,15 @@ file outside the checkout, so an allow rule would still let an untrusted
 directory trigger network uploads without a prompt. `src/permissions/catalog.ts` holds
 the table; a test checks that every entry names a command the CLI accepts.
 
-Direct package-manager and `gh` spellings receive no generated rules either.
-Both raw and wrapped consequential commands keep the harness default. Explicit
-user or managed rules can still restrict them; agent-tool never edits those rules.
+Direct package-manager and `gh` spellings receive no allow rules. Guardrails for
+the common direct bypass spellings (`gh pr merge`, `npm publish`, `bun publish`)
+are generated as `deny` rules for Claude Code and `forbidden` rules for Codex so
+merges go through `agent-tool pr merge` and publishes run from CI release
+workflows. Because harness rules match literal command prefixes (so flags placed
+before a subcommand, such as `gh pr -R owner/repo merge` or
+`npm --access public publish`, are outside prefix matching), these are
+guardrails rather than a sandbox; other consequential commands keep the harness
+default, and explicit user or managed rules are preserved.
 
 ## Dependency commands
 
@@ -236,28 +242,34 @@ agent-tool permissions check              # CI: the recorded scope
 and records what it owns in `.agent-tool-permissions.json`:
 
 - `.claude/settings.json` gains `permissions.allow` entries for the classes that
-  allow, for the `bun run agent-tool`, `node_modules/.bin/agent-tool`, and
-  `agent-tool` spellings. Commands in classes that ask get no rule, because
-  Claude Code prompts for an explicit `ask` rule in every mode, including
-  `bypassPermissions`, so a committed one would override each user's chosen
-  mode. In Manual mode an unlisted command prompts; for auto mode, see
-  [Auto mode](#auto-mode). A command whose `--apply` form asks, such as
-  `permissions install`, gets no rule either, since an allow rule would also match
-  `--apply`. Other settings and rules in the file are kept; reinstalling
-  replaces only entries a previous install recorded, including the `ask`
-  entries that versions before 0.1.28 wrote.
-- `.codex/rules/agent-tool.rules` holds only `allow` prefix rules. Consequential
-  commands get no rule: an explicit `prompt` overrides a broader user allow and
-  is rejected when `approval_policy = "never"`, even with `danger-full-access`.
-  Prefix rules cannot match a trailing flag, so a command whose `--apply` form
-  asks gets no rule in either form. When both forms allow, they still allow.
-  Generated grouping uses
-  the stricter decision and, on a decision tie, the applied effect: cleanup is
-  grouped under `share`, teardown, `deslop --apply`, and applied skill/hook installs under `local`,
-  not their read-only previews. These labels are descriptive, not additional
-  permission ranks. Reinstalling replaces the managed file and removes the
-  forced prompts written by older versions. A locally edited rules file is
-  refused rather than overwritten; other `.rules` files are left alone.
+  allow (for `bun run agent-tool`, `node_modules/.bin/agent-tool`, and
+  `agent-tool`) and `permissions.deny` entries for direct merge/publish bypasses
+  (`gh pr merge`, `npm publish`, `bun publish`, both exact and `*` arg forms).
+  Commands in classes that ask get no rule, because Claude Code prompts for an
+  explicit `ask` rule in every mode, including `bypassPermissions`, so a
+  committed one would override each user's chosen mode. In Manual mode an
+  unlisted command prompts; for auto mode, see [Auto mode](#auto-mode). A
+  command whose `--apply` form asks, such as `permissions install`, gets no rule
+  either, since an allow rule would also match `--apply`. Other settings and
+  user rules (including custom `permissions.deny` entries) are kept;
+  reinstalling replaces only entries a previous install recorded, including the
+  `ask` entries that versions before 0.1.28 wrote. Legacy manifests without
+  `claude.deny` stay readable and fail `permissions check` until `permissions
+  install --apply` upgrades them.
+- `.codex/rules/agent-tool.rules` holds `allow` prefix rules for routine
+  commands and `forbidden` prefix rules (with justifications) for `gh pr merge`,
+  `npm publish`, and `bun publish`. Other consequential commands get no rule: an
+  explicit `prompt` overrides a broader user allow and is rejected when
+  `approval_policy = "never"`, even with `danger-full-access`. Prefix rules
+  cannot match a trailing flag, so a command whose `--apply` form asks gets no
+  rule in either form. When both forms allow, they still allow. Generated
+  grouping uses the stricter decision and, on a decision tie, the applied
+  effect: cleanup is grouped under `share`, teardown, `deslop --apply`, and
+  applied skill/hook installs under `local`, not their read-only previews. These
+  labels are descriptive, not additional permission ranks. Reinstalling replaces
+  the managed file and removes the forced prompts written by older versions. A
+  locally edited rules file is refused rather than overwritten; other `.rules`
+  files are left alone.
 
 Legacy Gemini CLI policy files (`.gemini/policies/agent-tool.toml`, generated
 by releases 0.1.78–0.1.82) are retired. When a repository upgrades from those

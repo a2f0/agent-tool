@@ -35,7 +35,7 @@ export function checkCapture(root: string, source: string, raw: string | undefin
     const linked = resolved(source) !== path.join(resolved(root), path.relative(root, source));
     let contents: string[] = [];
     try { contents = readdirSync(source); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    if (linked && contents.length > 0) throw new Error("The shared screenshots have no capture record; capture once through the take-screenshots skill.");
+    if (linked && contents.length > 0) throw new Error("The shared screenshots have no capture record; capture once through the capture-artifacts skill.");
     return null;
   }
   let record: CaptureRecord;

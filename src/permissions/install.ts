@@ -22,12 +22,14 @@ const hash = (source: string) => createHash("sha256").update(source).digest("hex
 interface OwnedFile { file: string; sha256: string }
 /** The harnesses installs asked for: `all`, which follows every harness it covers, or those single installs added up. */
 type Scope = "all" | Harness[];
+/** Legacy manifests before `claude.deny` remain readable and show as outdated until reinstalled. */
+type RecordedClaudePermissions = Omit<ClaudePermissions, "deny"> & { deny?: string[] };
 /**
  * What an install owns, the scope it was asked for, and the agent-tool version that wrote it.
- * Manifests from releases before the version or scope field, or from 0.1.78–0.1.82 with a
- * retired `gemini` entry, stay readable; `schemaVersion` stays 1.
+ * Manifests from releases before the version, scope, or `claude.deny` field, or from 0.1.78–0.1.82
+ * with a retired `gemini` entry, stay readable; `schemaVersion` stays 1.
  */
-interface Manifest { schemaVersion: 1; agentToolVersion?: string; scope?: Scope; claude?: ClaudePermissions; codex?: OwnedFile; gemini?: OwnedFile }
+interface Manifest { schemaVersion: 1; agentToolVersion?: string; scope?: Scope; claude?: RecordedClaudePermissions; codex?: OwnedFile; gemini?: OwnedFile }
 /**
  * Retired Gemini CLI state in a manifest from 0.1.78–0.1.82:
  * - `none`: manifest records neither a `gemini` entry nor `"gemini"` in `scope`.
@@ -127,7 +129,7 @@ function readManifest(root: string): Recorded {
   // Present ownership and scope entries must be well formed; a falsy one must not drop a harness from the check.
   if (!object(parsed) || parsed.schemaVersion !== 1
     || (parsed.scope !== undefined && !scope(parsed.scope))
-    || (parsed.claude !== undefined && !(object(parsed.claude) && strings(parsed.claude.allow) && strings(parsed.claude.ask)))
+    || (parsed.claude !== undefined && !(object(parsed.claude) && strings(parsed.claude.allow) && strings(parsed.claude.ask) && (parsed.claude.deny === undefined || strings(parsed.claude.deny))))
     || (Object.keys(GENERATED) as FileHarness[]).some(harness => parsed[harness] !== undefined && !owned(parsed[harness]))
     || (parsed.gemini !== undefined && !owned(parsed.gemini))) throw new Error("Invalid managed permissions manifest.");
   const rawScope = parsed.scope as "all" | string[] | undefined;
@@ -180,7 +182,7 @@ function parseSettings(source: string | undefined): Settings {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${CLAUDE_SETTINGS} is not a JSON object.`);
   const permissions = (value as Settings).permissions;
   if (permissions !== undefined && (typeof permissions !== "object" || Array.isArray(permissions))) throw new Error(`${CLAUDE_SETTINGS} has an invalid permissions object.`);
-  for (const key of ["allow", "ask"]) {
+  for (const key of ["allow", "ask", "deny"]) {
     const list = permissions?.[key];
     if (list !== undefined && !(Array.isArray(list) && list.every(item => typeof item === "string"))) throw new Error(`${CLAUDE_SETTINGS} permissions.${key} must be a string array.`);
   }
@@ -188,9 +190,9 @@ function parseSettings(source: string | undefined): Settings {
 }
 
 /** Replace only entries this installer owns, keeping every other setting and rule in place. */
-function mergedSettings(settings: Settings, previous: ClaudePermissions | undefined, current: ClaudePermissions): Settings {
+function mergedSettings(settings: Settings, previous: RecordedClaudePermissions | undefined, current: ClaudePermissions): Settings {
   const permissions: Record<string, unknown> = { ...settings.permissions };
-  for (const key of ["allow", "ask"] as const) {
+  for (const key of ["allow", "ask", "deny"] as const) {
     const owned = new Set(previous?.[key] ?? []);
     const kept = ((permissions[key] as string[] | undefined) ?? []).filter(item => !owned.has(item) && !current[key].includes(item));
     const merged = [...kept, ...current[key]];

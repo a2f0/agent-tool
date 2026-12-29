@@ -32,7 +32,7 @@ export const SCREENSHOTS_STORE: StoreKind = {
   outputEnv: "SCREENSHOT_OUTPUT_DIR",
   supersededPrefix: "",
   command: "screenshots",
-  skill: "take-screenshots",
+  skill: "capture-artifacts",
   plural: "screenshots",
 };
 
@@ -44,7 +44,7 @@ export const VIDEOS_STORE: StoreKind = {
   outputEnv: "VIDEO_OUTPUT_DIR",
   supersededPrefix: "videos-",
   command: "videos",
-  skill: "take-videos",
+  skill: "capture-artifacts",
   plural: "videos",
 };
 

@@ -4,7 +4,7 @@
 capture per repository in the shared `matrix-artifacts` store outside its
 clones, so videos captured and assembled in one checkout are immediately
 available through `.videos` in every other clone on the machine. Capturing is a
-separate step run through the `take-videos` skill; builds and deploys never
+separate step run through the `capture-artifacts` skill; builds and deploys never
 capture.
 
 ## Shared store

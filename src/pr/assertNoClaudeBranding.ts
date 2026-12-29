@@ -47,6 +47,6 @@ export function assertNoClaudeBranding(body: string): void {
     `PR body contains Claude Code branding:\n${labels}\n\n` +
       "Remove every Claude Code attribution line, co-author trailer, and " +
       "claude.com/claude-code or claude.ai/code link from the PR description, " +
-      "then re-run open-pr.",
+      "then re-run agent-tool pr open.",
   );
 }

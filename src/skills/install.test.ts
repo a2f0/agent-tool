@@ -276,3 +276,106 @@ test("references update when managed and refuse local edits, unmanaged files and
   expect(readdirSync(elsewhere)).toEqual([]);
   expect(existsSync(path.join(linked, ".agent-tool-skills.json"))).toBe(false);
 });
+
+test("skills profiles filter installed skills and safely prune deselected or retired entries", () => {
+  const root = fixture();
+  installSkills(root, "all", true);
+  // Seed a retired skill recorded in the manifest alongside all bundled skills.
+  const retiredRelative = ".agents/skills/open-pr/SKILL.md";
+  const retiredFile = path.join(root, retiredRelative);
+  mkdirSync(path.dirname(retiredFile), { recursive: true });
+  writeFileSync(retiredFile, "# Retired Open PR\n");
+  const manifestFile = path.join(root, MANIFEST);
+  const manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+  manifest.files[retiredRelative] = createHash("sha256").update("# Retired Open PR\n").digest("hex");
+  writeFileSync(manifestFile, JSON.stringify(manifest, null, 2));
+
+  // Narrow the repo to core + web minus performance-pass, plus audit-trails.
+  writeFileSync(path.join(root, "agent-tool.json"), JSON.stringify({
+    schemaVersion: 1,
+    skills: {
+      profiles: ["core", "web"],
+      include: ["audit-trails"],
+      exclude: ["performance-pass"],
+    },
+  }));
+
+  // checkSkills flags retired and deselected manifest entries as outdated without touching disk.
+  const beforeCheck = checkSkills(root, "all");
+  expect(beforeCheck.find(item => item.path === retiredRelative)?.status).toBe("outdated");
+  expect(beforeCheck.find(item => item.path === ".agents/skills/performance-pass/SKILL.md")?.status).toBe("outdated");
+  expect(beforeCheck.find(item => item.path === ".claude/skills/capture-artifacts/SKILL.md")?.status).toBe("outdated");
+  expect(existsSync(retiredFile)).toBe(true);
+
+  // Preview reports removals without deleting files.
+  const preview = installSkills(root, "all");
+  expect(preview.find(item => item.path === retiredRelative)).toEqual({ path: retiredRelative, status: "remove" });
+  expect(preview.find(item => item.path === ".agents/skills/performance-pass/SKILL.md")).toEqual({ path: ".agents/skills/performance-pass/SKILL.md", status: "remove" });
+  expect(existsSync(retiredFile)).toBe(true);
+
+  // Apply removes unmodified retired/deselected files and cleans empty parent directories.
+  const applied = installSkills(root, "all", true);
+  expect(applied.find(item => item.path === retiredRelative)).toEqual({ path: retiredRelative, status: "remove" });
+  expect(existsSync(path.join(root, ".agents/skills/open-pr"))).toBe(false);
+  expect(existsSync(path.join(root, ".agents/skills/performance-pass"))).toBe(false);
+  expect(existsSync(path.join(root, ".claude/skills/capture-artifacts"))).toBe(false);
+  expect(existsSync(path.join(root, ".agents/skills/ship-pr/SKILL.md"))).toBe(true);
+  expect(existsSync(path.join(root, ".agents/skills/seo-optimization/SKILL.md"))).toBe(true);
+  expect(existsSync(path.join(root, ".agents/skills/audit-trails/SKILL.md"))).toBe(true);
+
+  const updatedManifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+  expect(updatedManifest.files[retiredRelative]).toBeUndefined();
+  expect(updatedManifest.files[".agents/skills/performance-pass/SKILL.md"]).toBeUndefined();
+  expect(checkSkills(root, "all").every(item => item.status === "unchanged")).toBe(true);
+
+  // A missing stale file still shows outdated until install cleans its manifest record.
+  const staleMissing = ".agents/skills/squash-merge/SKILL.md";
+  updatedManifest.files[staleMissing] = "a".repeat(64);
+  writeFileSync(manifestFile, JSON.stringify(updatedManifest, null, 2));
+  expect(checkSkills(root, "codex").find(item => item.path === staleMissing)?.status).toBe("outdated");
+  expect(installSkills(root, "codex", true).find(item => item.path === staleMissing)).toEqual({ path: staleMissing, status: "remove" });
+  expect(checkSkills(root, "all").every(item => item.status === "unchanged")).toBe(true);
+});
+
+test("pruning refuses locally edited retired or deselected skills and preserves sibling files", () => {
+  const root = fixture();
+  installSkills(root, "codex", true);
+  // Keep a user-owned sibling file beside a deselected skill's directory.
+  const userNote = path.join(root, ".agents/skills/audit-trails/local-note.md");
+  writeFileSync(userNote, "keep me");
+  writeFileSync(path.join(root, "agent-tool.json"), JSON.stringify({
+    schemaVersion: 1,
+    skills: { profiles: ["core"] },
+  }));
+
+  // Editing a deselected skill blocks both check and install before any removal occurs.
+  const edited = path.join(root, ".agents/skills/seo-optimization/SKILL.md");
+  const original = readFileSync(edited, "utf8");
+  writeFileSync(edited, "custom edit");
+  expect(() => checkSkills(root, "codex")).toThrow("Locally edited");
+  expect(() => installSkills(root, "codex", true)).toThrow("Locally edited");
+  expect(existsSync(path.join(root, ".agents/skills/audit-trails/SKILL.md"))).toBe(true);
+  expect(readFileSync(edited, "utf8")).toBe("custom edit");
+
+  // Restoring original content allows pruning; non-empty directory with userNote stays intact.
+  writeFileSync(edited, original);
+  installSkills(root, "codex", true);
+  expect(existsSync(path.join(root, ".agents/skills/seo-optimization"))).toBe(false);
+  expect(existsSync(path.join(root, ".agents/skills/audit-trails/SKILL.md"))).toBe(false);
+  expect(readFileSync(userNote, "utf8")).toBe("keep me");
+  expect(checkSkills(root, "codex").every(item => item.status === "unchanged")).toBe(true);
+});
+
+test("single-harness pruning touches only that harness directory", () => {
+  const root = fixture();
+  installSkills(root, "all", true);
+  writeFileSync(path.join(root, "agent-tool.json"), JSON.stringify({
+    schemaVersion: 1,
+    skills: { profiles: ["core"] },
+  }));
+  installSkills(root, "codex", true);
+  expect(existsSync(path.join(root, ".agents/skills/seo-optimization"))).toBe(false);
+  expect(existsSync(path.join(root, ".claude/skills/seo-optimization/SKILL.md"))).toBe(true);
+  expect(checkSkills(root, "codex").every(item => item.status === "unchanged")).toBe(true);
+  expect(checkSkills(root, "claude").some(item => item.path === ".claude/skills/seo-optimization/SKILL.md" && item.status === "outdated")).toBe(true);
+});

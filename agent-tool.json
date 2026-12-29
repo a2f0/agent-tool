@@ -27,6 +27,7 @@
           "src/graph/config.ts",
           "src/images/config.ts",
           "src/screenshots/config.ts",
+          "src/skills/config.ts",
           "src/permissions/catalog.ts"
         ]
       },
